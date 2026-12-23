@@ -1,5 +1,7 @@
 namespace pulse
 
+priv const MCP_MOST_BYTES: u64 = 16777216
+
 pub linear struct McpClient {
     /// Put these in `Agent.tools`. A tool that you take out cannot be called.
     pub tools: Vec<ToolSpec>
@@ -125,32 +127,46 @@ priv fn linked(request: http.ClientRequest, link: Link, method: str) -> http.Cli
 
 priv fn unfit_header() -> Failure { Failure { kind: .Rejected, message: "A header for the MCP server holds characters that cannot be sent." } }
 
-priv fn post_message(request: http.ClientRequest, link: Link, method: str, body: str, id: str) -> (u16, http.ClientHeaders, Option<Rpc>) needs { http.Client } fails { Failure } {
+priv fn open_message(request: http.ClientRequest, link: Link, method: str, body: str) -> (u16, http.ClientHeaders, http.BodyHandle) needs { http.Client } fails { Failure } {
     let ready = linked(request, link, method)?.with_json_body(body).with_header("accept", "application/json, text/event-stream") ?? fail unfit_header()
-    let sent = try http.Client.open(ready.with_max_response_bytes(MOST_BYTES))
-    let opened = match move sent {
-        .Ok(o) => move o
+    let sent = try http.Client.open(ready.with_max_response_bytes(MCP_MOST_BYTES))
+    match move sent {
+        .Ok(o) => http.OpenedResponse.into_parts(move o)
         .Err(e) => fail unreachable(e)
     }
-    let (status, headers, handle) = http.OpenedResponse.into_parts(move opened)
+}
+
+/// A server that gets no reply gives up on the call by itself, and what it says to a reply is never
+/// read, because it could ask again there.
+priv fn send_reply(request: http.ClientRequest, link: Link, body: str) needs { http.Client } {
+    let went = try { let (_, _, handle) = open_message(request, link, "", body)?; http.Client.close_body_quiet(move handle) }
+    let _ = went
+}
+
+priv fn post_message(request: http.ClientRequest, link: Link, method: str, body: str, id: str) -> (u16, http.ClientHeaders, Option<Rpc>) needs { http.Client } fails { Failure } {
+    let (status, headers, handle) = open_message(request, link, method, body)?
     defer http.Client.close_body_quiet(move handle)
     let streams = (headers.get("content-type") ?? "").contains("text/event-stream")
     let sse = http.SseParser.new()
     let whole = std.bytes.Bytes.new()
+    let came: u64 = 0
     loop {
         let got = try http.Client.read_body(mut handle, http.CLIENT_READ_CHUNK_BYTES)
         let chunk = match got { .Ok(c) => c, .Err(e) => fail unreachable(e) }
+        came += chunk.data.len()
+        if came > MCP_MOST_BYTES { fail mcp_too_long() }
         if streams {
             let at: u64 = 0
             loop {
-                let event = try { sse.step(chunk.data, mut at)? } catch { _ => fail broken("it is not a valid event stream") }
+                let event = try { sse.step(chunk.data, mut at)? } catch { _ => fail bad_reply("it is not a valid event stream") }
                 let .Some(e) = event else { break }
                 if rpc_reply(e.data, id) is .Some(r) { return (status, headers.clone(), .Some(r)) }
+                if reply_to(e.data) is .Some(reply) { send_reply(request, link, reply) }
             }
         } else { whole.push_bytes(chunk.data) }
         if chunk.done { break }
     }
-    if streams { fail broken("the MCP server closed the connection before it answered") }
+    if streams { fail cut_off("the MCP server closed the connection before it answered") }
     (status, headers.clone(), rpc_reply(whole.to_str() ?? "", id))
 }
 

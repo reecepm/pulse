@@ -20,7 +20,13 @@ priv fn serve_talk(listener: std.os.Fd, steps: Vec<(u64, Vec<str>)>, until: u64)
             let .Some(text) = read_text_frame(mut sock, mut bytes, until)? else { return got }
             got.push(text)
         }
-        for a in answers { sock.write_all(http.ws_encode_frame(true, http.WS_OPCODE_TEXT, a, .None).view_of(), until)? }
+        for a in answers {
+            if a == HANG_UP {
+                sock.write_all(http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, "", .None).view_of(), until)?
+                continue
+            }
+            sock.write_all(http.ws_encode_frame(true, http.WS_OPCODE_TEXT, a, .None).view_of(), until)?
+        }
     }
     while read_text_frame(mut sock, mut bytes, until)? is .Some(text) { got.push(text) }
     got
@@ -73,6 +79,7 @@ priv fn talk_with(steps: Vec<(u64, Vec<str>)>, mut chat: Chat, hold: (mut Talk<O
     }
 }
 
+const HANG_UP: str = "hang up"
 const READY: str = r#"{"type":"session.updated","session":{}}"#
 
 test "a conversation goes from the first word to a call and its answer" {
@@ -83,7 +90,7 @@ test "a conversation goes from the first word to a call and its answer" {
         let events: Vec<str> = []
         let (went, got) = talk_with(steps, mut chat, { (mut t: Talk<OpenAI>, mut c: Chat) -> Result<bool, Failure> =>
             try {
-                t.hear([0, 0])?
+                t.send_audio([0, 0])?
                 loop {
                     let event = t.next(mut c, 2000)?
                     events.push(event_text(event))
@@ -127,5 +134,68 @@ test "settings that the provider refuses end the conversation before it begins" 
         let chat = Chat.new()
         let (went, _) = talk_with(steps, mut chat, { (mut _t: Talk<OpenAI>, mut _c: Chat) -> Result<bool, Failure> => .Ok(true) })?
         assert went is .Err(f) && f.message == "No such voice."
+    }
+}
+
+test "the chat from before is told to the provider when the conversation starts" {
+    provide { std.sys.Host, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let chat = Chat.new()
+        chat.user("My name is Ada.")
+        chat.messages.push(Message { role: .Assistant, parts: [.Text { text: "Hello Ada." }] })
+        let (went, got) = talk_with([(1, [READY.clone()])], mut chat, { (mut _t: Talk<OpenAI>, mut _c: Chat) -> Result<bool, Failure> => .Ok(true) })?
+        assert went is .Ok(true) && got.len() == 4
+        assert got[1].contains("session.update")
+        assert got[2] == r#"{"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":"My name is Ada."}]}}"#
+        assert got[3] == r#"{"type":"conversation.item.create","item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Hello Ada."}]}}"#
+        assert chat_lines(chat) == ["user: My name is Ada.", "model: Hello Ada."]
+    }
+}
+
+test "say and interrupt stop the model, and only say asks for a reply" {
+    let still: Vec<u8> = [0u8 for _ in 0..480000]
+    let sound = std.enc.base64_str(still, .Standard)
+    for says in [true, false] {
+        provide { std.sys.Host, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+            let steps: Vec<(u64, Vec<str>)> = [
+                (1, [READY.clone(), r#"{"type":"response.created"}"#, "{\"type\":\"response.output_audio.delta\",\"item_id\":\"a1\",\"delta\":\"$sound\"}", r#"{"type":"response.output_audio_transcript.delta","item_id":"a1","delta":"Tremendously long stories begin somewhere."}"#])
+                (if says { 3 } else { 2 }, [r#"{"type":"response.done","response":{"status":"cancelled","output":[]}}"#])
+            ]
+            let chat = Chat.new()
+            let (went, got) = talk_with(steps, mut chat, { (mut t: Talk<OpenAI>, mut c: Chat) -> Result<bool, Failure> =>
+                try {
+                    while !(t.next(mut c, 2000)? is .Words { .. }) {}
+                    if says { t.say(mut c, "Stop. Who wrote it?")? } else { t.interrupt(mut c)? }
+                    t.next(mut c, 300)? is .Quiet
+                }
+            })?
+            assert went is .Ok(true)
+            assert got[2].starts_with(r#"{"type":"conversation.item.truncate","event_id":"cut","item_id":"a1""#)
+            assert got[3] == r#"{"type":"response.cancel","event_id":"cancel"}"#
+            let cut = "model: [The user interrupted before hearing this.]"
+            if says {
+                assert got[4].contains("Stop. Who wrote it?") && got[5] == r#"{"type":"response.create","event_id":"reply"}"# && got.len() == 6
+                assert chat_lines(chat) == [cut.clone(), "user: Stop. Who wrote it?"]
+            } else {
+                assert got.len() == 4 && chat_lines(chat) == [cut.clone()]
+            }
+        }
+    }
+}
+
+test "a provider that hangs up ends the conversation" {
+    provide { std.sys.Host, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let chat = Chat.new()
+        let (went, _) = talk_with([(1, [READY.clone(), HANG_UP.clone()])], mut chat, { (mut t: Talk<OpenAI>, mut c: Chat) -> Result<bool, Failure> => try { t.next(mut c, 2000)? is .Over } })?
+        assert went is .Ok(true)
+    }
+}
+
+test "a key does not go over plain HTTP to another computer" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        for url in ["http://192.0.2.1:1", "http://voice.example", "http://127.0.0.1.voice.example"] {
+            let chat = Chat.new()
+            let went = try { talk(OpenAI { base_url: url.clone(), ..openai("m", "k") }, Voice {}, mut chat)?.hang_up() }
+            assert went is .Err(f) && f.kind is .Rejected && f.message.contains("plain HTTP")
+        }
     }
 }

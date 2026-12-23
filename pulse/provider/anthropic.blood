@@ -51,7 +51,7 @@ impl Provider for Anthropic {
 
     fn request(p: Self, r: Request) -> http.ClientRequest fails { Failure } {
         let body = try { anthropic_body(p, r)? } catch { std.json.Bad { expected, .. } => fail unwritable(expected), _ => ? }
-        let post = signed_post("${p.base_url}/v1/messages", "x-api-key", p.key, body)?
+        let post = signed_post(address(p.base_url, "/v1/messages"), "x-api-key", p.key, body)?
         try {
             post = post.with_header("anthropic-version", "2026-10-21")?
             for (name, value) in p.headers { post = post.with_header(name, value)? }
@@ -67,7 +67,7 @@ impl Provider for Anthropic {
 
     fn read(_p: Self, data: [u8], mut reply: Draft) fails { Failure } {
         try { anthropic_event(data, mut reply)? } catch {
-            std.json.Bad { expected, .. } => fail broken("expected $expected")
+            std.json.Bad { expected, .. } => fail bad_reply("expected $expected")
             _ => ?
         }
     }

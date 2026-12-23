@@ -1,13 +1,13 @@
 namespace pulse
 
 @derive(std.Json, Copy, Eq, Show)
-pub enum AskKind { Choice, Score, Chance }
+pub enum DecisionKind { Choice, Score, Chance }
 
 @derive(std.Json, Eq, Show)
-pub struct Ask {
+pub struct DecisionQuestion {
     pub name: str
     pub about: str
-    pub kind: AskKind = .Chance
+    pub kind: DecisionKind = .Chance
     /// The answers of a `.Choice`, or the steps of a `.Score` from the lowest up.
     pub options: Vec<Named> = []
 }
@@ -17,7 +17,7 @@ pub struct Ask {
 pub struct Odds<T> { pub value: T, pub chance: f64 }
 
 @derive(std.Json, Eq, Show)
-pub struct RawAnswer {
+pub struct DecisionAnswer {
     pub name: str
     pub refused: bool = false
     pub choice: str = ""
@@ -29,9 +29,9 @@ pub struct RawAnswer {
 }
 
 @derive(std.Json, Eq, Show)
-pub struct Answers {
+pub struct DecisionAnswers {
     /// In the order of the questions.
-    pub answers: Vec<RawAnswer>
+    pub answers: Vec<DecisionAnswer>
     pub usage: Usage = Usage {}
     pub model: str = ""
 }
@@ -55,9 +55,9 @@ impl AsSubject for Subject { fn subject(x: Self) -> Subject { x.clone() } }
 pub fn data<T: std.Json>(value: T) -> Subject { .Data(std.json.encode(value)) }
 
 pub trait Decider {
-    fn request(p: Self, about: Subject, asks: [Ask]) -> http.ClientRequest fails { Failure }
+    fn request(p: Self, about: Subject, asks: [DecisionQuestion]) -> http.ClientRequest fails { Failure }
     /// In any order.
-    fn read(p: Self, body: [u8]) -> Answers fails { Failure }
+    fn read(p: Self, body: [u8]) -> DecisionAnswers fails { Failure }
     fn refused(p: Self, status: u16, headers: http.ClientHeaders, body: [u8]) -> Failure
 }
 
@@ -86,14 +86,14 @@ pub struct Rate<T> {
 pub struct Likely { pub chance: f64 }
 
 /// An answer in an `Option` is `.None` when the model refused to answer.
-pub trait Answer {
-    fn ask(name: str, about: str) -> Ask
-    fn answer(raw: RawAnswer) -> Self fails { Failure }
+pub trait DecisionValue {
+    fn question(name: str, about: str) -> DecisionQuestion
+    fn from_answer(raw: DecisionAnswer) -> Self fails { Failure }
 }
 
-priv fn refusal(raw: RawAnswer) -> Failure { Failure { kind: .Output, message: "The model refused to answer `${raw.name}`." } }
+priv fn refusal(raw: DecisionAnswer) -> Failure { Failure { kind: .Output, message: "The model refused to answer `${raw.name}`." } }
 
-priv fn chances_of<T: std.Json + Schema>(raw: RawAnswer, by_number: bool) -> Vec<Odds<T>> fails { Failure } {
+priv fn chances_of<T: std.Json + Schema>(raw: DecisionAnswer, by_number: bool) -> Vec<Odds<T>> fails { Failure } {
     let options: Vec<Named> = []
     Schema.options<T>(mut options)
     let out: Vec<Odds<T>> = []
@@ -105,28 +105,28 @@ priv fn chances_of<T: std.Json + Schema>(raw: RawAnswer, by_number: bool) -> Vec
 }
 
 priv fn variant<T: std.Json>(name: str) -> T fails { Failure } {
-    try { std.json.decode<T>(std.json.encode(name))? } catch { _ => fail broken("`$name` is not an option") }
+    try { std.json.decode<T>(std.json.encode(name))? } catch { _ => fail bad_reply("`$name` is not an option") }
 }
 
-impl<T: std.Json + Schema> Answer for Pick<T> {
-    fn ask(name: str, about: str) -> Ask {
+impl<T: std.Json + Schema> DecisionValue for Pick<T> {
+    fn question(name: str, about: str) -> DecisionQuestion {
         let options: Vec<Named> = []
         Schema.options<T>(mut options)
-        Ask { name: name.clone(), about: about.clone(), kind: .Choice, options }
+        DecisionQuestion { name: name.clone(), about: about.clone(), kind: .Choice, options }
     }
-    fn answer(raw: RawAnswer) -> Self fails { Failure } {
+    fn from_answer(raw: DecisionAnswer) -> Self fails { Failure } {
         if raw.refused { fail refusal(raw) }
         Pick { value: variant<T>(raw.choice)?, chances: chances_of<T>(raw, false)? }
     }
 }
 
-impl<T: std.Json + Schema> Answer for Rate<T> {
-    fn ask(name: str, about: str) -> Ask {
+impl<T: std.Json + Schema> DecisionValue for Rate<T> {
+    fn question(name: str, about: str) -> DecisionQuestion {
         let options: Vec<Named> = []
         Schema.options<T>(mut options)
-        Ask { name: name.clone(), about: about.clone(), kind: .Score, options }
+        DecisionQuestion { name: name.clone(), about: about.clone(), kind: .Score, options }
     }
-    fn answer(raw: RawAnswer) -> Self fails { Failure } {
+    fn from_answer(raw: DecisionAnswer) -> Self fails { Failure } {
         if raw.refused { fail refusal(raw) }
         let options: Vec<Named> = []
         Schema.options<T>(mut options)
@@ -136,41 +136,42 @@ impl<T: std.Json + Schema> Answer for Rate<T> {
     }
 }
 
-impl Answer for Likely {
-    fn ask(name: str, about: str) -> Ask { Ask { name: name.clone(), about: about.clone() } }
-    fn answer(raw: RawAnswer) -> Self fails { Failure } {
+impl DecisionValue for Likely {
+    fn question(name: str, about: str) -> DecisionQuestion { DecisionQuestion { name: name.clone(), about: about.clone() } }
+    fn from_answer(raw: DecisionAnswer) -> Self fails { Failure } {
         if raw.refused { fail refusal(raw) }
+        if raw.chances.len() == 0 { fail Failure { kind: .Output, message: "The answer to `${raw.name}` has no probability." } }
         Likely { chance: raw.chances[0].chance }
     }
 }
 
-impl<T: Answer> Answer for Option<T> {
-    fn ask(name: str, about: str) -> Ask { Answer.ask<T>(name, about) }
-    fn answer(raw: RawAnswer) -> Self fails { Failure } { if raw.refused { .None } else { .Some(Answer.answer<T>(raw)?) } }
+impl<T: DecisionValue> DecisionValue for Option<T> {
+    fn question(name: str, about: str) -> DecisionQuestion { DecisionValue.question<T>(name, about) }
+    fn from_answer(raw: DecisionAnswer) -> Self fails { Failure } { if raw.refused { .None } else { .Some(DecisionValue.from_answer<T>(raw)?) } }
 }
 
-/// `@derive(pulse.Questions)` writes it for a struct. The doc comment of each field is what the
+/// `@derive(pulse.Decision)` writes it for a struct. The doc comment of each field is what the
 /// model is asked.
-@deriver(pulse.derive_questions, uses: [pulse.internal.push_ask, pulse.internal.take_answer])
-pub trait Questions {
-    fn write_asks(mut out: Vec<Ask>)
-    fn from_answers(answers: Vec<RawAnswer>) -> Self fails { Failure }
+@deriver(pulse.derive_decision, uses: [pulse.internal.push_question, pulse.internal.take_answer])
+pub trait Decision {
+    fn write_questions(mut out: Vec<DecisionQuestion>)
+    fn from_answers(answers: Vec<DecisionAnswer>) -> Self fails { Failure }
 }
 
-pub fn pulse.internal.push_ask<T: Answer>(name: str, about: str, mut out: Vec<Ask>) { out.push(Answer.ask<T>(name, about)) }
+pub fn pulse.internal.push_question<T: DecisionValue>(name: str, about: str, mut out: Vec<DecisionQuestion>) { out.push(DecisionValue.question<T>(name, about)) }
 
-pub fn pulse.internal.take_answer<T: Answer>(answers: Vec<RawAnswer>, name: str) -> T fails { Failure } {
-    for a in answers { if a.name == name { return Answer.answer<T>(a)? } }
-    fail broken("`$name` has no answer")
+pub fn pulse.internal.take_answer<T: DecisionValue>(answers: Vec<DecisionAnswer>, name: str) -> T fails { Failure } {
+    for a in answers { if a.name == name { return DecisionValue.from_answer<T>(a)? } }
+    fail bad_reply("`$name` has no answer")
 }
 
-priv fn questions_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+priv fn decision_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let fields = match std.meta.def_info(s, s.target).shape {
         .Struct { linear: false, fields } => fields
-        _ => fail std.meta.Refused { field: "", reason: "pulse.Questions derives on a struct with one field per question" }
+        _ => fail std.meta.Refused { field: "", reason: "pulse.Decision derives on a struct with one field per question" }
     }
     let b = std.meta.builder(s)
-    let push = std.meta.declared_use(s, "pulse.internal.push_ask")?
+    let push = std.meta.declared_use(s, "pulse.internal.push_question")?
     let take = std.meta.declared_use(s, "pulse.internal.take_answer")?
     let list = std.meta.param(mut b, 0)
     let asks: Vec<std.meta.Expr> = []
@@ -185,32 +186,35 @@ priv fn questions_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
     let asked = std.meta.block_stmts(mut b, asks)
     let made = std.meta.quote_record(mut b, s.target, inits)
     std.meta.emit(b, [
-        std.meta.ImplFn { name: "write_asks", overflow: .Default, body: asked },
+        std.meta.ImplFn { name: "write_questions", overflow: .Default, body: asked },
         std.meta.ImplFn { name: "from_answers", overflow: .Default, body: made },
     ])
 }
 
 @budget(max_steps: 4000000)
-pub fn derive_questions(s: std.meta.Schema) -> std.meta.DerivePlan {
-    try { questions_plan(s)? } catch {
+pub fn derive_decision(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { decision_plan(s)? } catch {
         std.meta.Refused { field, reason } => .Refuse { field, reason }
     }
 }
 
-pub fn asks_of<Q: Questions>() -> Vec<Ask> {
-    let out: Vec<Ask> = []
-    Questions.write_asks<Q>(mut out)
+pub fn questions_of<Q: Decision>() -> Vec<DecisionQuestion> {
+    let out: Vec<DecisionQuestion> = []
+    Decision.write_questions<Q>(mut out)
     out
 }
 
-pub fn decide<Q: Questions, S: AsSubject, D: Decider>(model: D, subject: S) -> Q needs { http.Client, std.sys.Clock } fails { Failure } {
-    decide_these(model, subject, asks_of<Q>())?.read<Q>()?
+pub fn decide<Q: Decision, S: AsSubject, D: Decider>(model: D, subject: S) -> Answer<Q> needs { http.Client, std.sys.Clock } fails { Failure } {
+    let got = decide_these(model, subject, questions_of<Q>())?
+    Answer { value: got.read<Q>()?, usage: got.usage }
 }
 
-pub fn Answers.read<Q: Questions>(r: Answers) -> Q fails { Failure } { Questions.from_answers<Q>(r.answers)? }
+pub fn DecisionAnswers.read<Q: Decision>(r: DecisionAnswers) -> Q fails { Failure } {
+    try { Decision.from_answers<Q>(r.answers)? } catch { f => fail Failure { usage: r.usage, ..f } }
+}
 
 /// Fails when the numbers of an answer contradict each other.
-pub fn decide_these<S: AsSubject, D: Decider>(model: D, subject: S, asks: [Ask]) -> Answers needs { http.Client, std.sys.Clock } fails { Failure } {
+pub fn decide_these<S: AsSubject, D: Decider>(model: D, subject: S, asks: [DecisionQuestion]) -> DecisionAnswers needs { http.Client, std.sys.Clock } fails { Failure } {
     if asks.len() == 0 { fail Failure { kind: .Rejected, message: "There is no question." } }
     for i in 0..asks.len() {
         if !(asks[i].kind is .Chance) && asks[i].options.len() < 2 { fail Failure { kind: .Rejected, message: "The question `${asks[i].name}` needs at least two options." } }
@@ -218,10 +222,15 @@ pub fn decide_these<S: AsSubject, D: Decider>(model: D, subject: S, asks: [Ask])
     }
     let request = Decider.request(model, AsSubject.subject(subject), asks)?
     let got = ask_once(request, 2, { (s: u16, h: http.ClientHeaders, b: [u8]) -> Failure => Decider.refused(model, s, h, b) }, { b: [u8] => try Decider.read(model, b) })?
-    let answers: Vec<RawAnswer> = []
+    let answers = try { in_order(asks, got.answers)? } catch { f => fail Failure { usage: got.usage, ..f } }
+    DecisionAnswers { answers, usage: got.usage, model: got.model.clone() }
+}
+
+priv fn in_order(asks: [DecisionQuestion], given: Vec<DecisionAnswer>) -> Vec<DecisionAnswer> fails { Failure } {
+    let answers: Vec<DecisionAnswer> = []
     for ask in asks {
-        let found: Option<RawAnswer> = .None
-        for a in got.answers {
+        let found: Option<DecisionAnswer> = .None
+        for a in given {
             if a.name == ask.name {
                 if found is .Some(_) { fail contradicts(ask, "it was answered twice") }
                 found = .Some(a.clone())
@@ -231,18 +240,18 @@ pub fn decide_these<S: AsSubject, D: Decider>(model: D, subject: S, asks: [Ask])
         if !raw.refused { fits(ask, raw)? }
         answers.push(raw)
     }
-    if got.answers.len() > asks.len() { fail Failure { kind: .Output, message: "The model answered a question that nobody asked." } }
-    Answers { answers, usage: got.usage, model: got.model.clone() }
+    if given.len() > asks.len() { fail Failure { kind: .Output, message: "The model answered a question that nobody asked." } }
+    answers
 }
 
-priv fn contradicts(ask: Ask, why: str) -> Failure { Failure { kind: .Output, message: "The answer to `${ask.name}` makes no sense: $why." } }
+priv fn contradicts(ask: DecisionQuestion, why: str) -> Failure { Failure { kind: .Output, message: "The answer to `${ask.name}` makes no sense: $why." } }
 
 /// The services round to two decimals, so each number can be off by this much.
 priv const ROUNDING: f64 = 0.005
 
 priv const SLACK: f64 = 0.000001
 
-priv fn fits(ask: Ask, raw: RawAnswer) fails { Failure } {
+priv fn fits(ask: DecisionQuestion, raw: DecisionAnswer) fails { Failure } {
     let names: Vec<str> = []
     match ask.kind {
         .Chance => names.push("true")

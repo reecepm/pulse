@@ -20,9 +20,12 @@ pub struct Failure {
     pub message: str
     pub retryable: bool = false
     pub status: u16 = 0
-    /// The provider's own name for the error.
+    /// The provider's own name for the error. Like `message`, it can hold text of the provider's, so
+    /// treat both as you treat a reply.
     pub code: str = ""
     pub retry_after_ms: Option<u64> = .None
+    /// What the run had cost when it failed, as far as the provider said.
+    pub usage: Usage = Usage {}
 }
 
 @derive(std.Json, Copy, Eq, Show)
@@ -123,7 +126,7 @@ priv fn draft_at(d: Draft, key: u64) -> u64 fails { Failure } {
         i -= 1
         if d.blocks[i].key == key { return i }
     }
-    fail broken("a piece of block $key arrived before the block began")
+    fail bad_reply("a piece of block $key arrived before the block began")
 }
 
 pub fn Draft.has(d: Draft, key: u64) -> bool { (try draft_at(d, key)) is .Ok(_) }
@@ -185,7 +188,7 @@ pub fn Draft.set_state(mut d: Draft, key: u64, state: str) fails { Failure } {
 pub fn Draft.merge_state(mut d: Draft, key: u64, json: str) fails { Failure } {
     let i = draft_at(d, key)?
     d.blocks[i].state = try { overlaid(d.blocks[i].state, json)? } catch {
-        std.json.Bad { expected, .. } => fail broken("expected $expected")
+        std.json.Bad { expected, .. } => fail bad_reply("expected $expected")
     }
 }
 
@@ -252,6 +255,7 @@ priv fn draft_parts(move d: Draft, finish: Finish) -> Vec<Part> {
     out
 }
 
-pub fn broken(why: str) -> Failure {
-    Failure { kind: .Network, message: "The reply was cut short or garbled: $why.", retryable: true }
-}
+/// The provider would most likely write the same again, at the same price, so this is final.
+pub fn bad_reply(why: str) -> Failure { Failure { kind: .Network, message: "The reply could not be read: $why." } }
+
+priv fn cut_off(why: str) -> Failure { Failure { kind: .Network, message: "The reply was cut short: $why.", retryable: true } }

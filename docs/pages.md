@@ -6,7 +6,7 @@ library expects:
 
 | Protocol | Read what the page posts | Write the response stream | Load a stored chat |
 |---|---|---|---|
-| UI message stream | `Chat.take_ui` | `UiStream` | `Chat.ui_messages` |
+| UI message stream | `Chat.take_ui` | The `UiStream` that `take_ui` returns | `Chat.ui_messages` |
 | [AG-UI](https://docs.ag-ui.com) | `AgUiInput.read`, `Chat.take_ag_ui` | `AgUiStream` | `Chat.ag_ui_messages` |
 
 If the interface is written in Blood too, use [`pulse.ui`](../pulse/ui/README.md), which reads AG-UI and keeps the
@@ -18,20 +18,23 @@ Load the user's chat, add what the page posted, run the agent, and write each ev
 UI message stream:
 
 ```blood
-    chat.take_ui(body)?
-    let page = pulse.UiStream.new(chat)
+    let page = chat.take_ui(body)?
     write(page.start())
-    let reply = pulse.run(pulse.Agent { model: pulse.anthropic("claude-opus-5-6", key) }, mut chat, { e => write(page.event(e)) }, { _: pulse.NoTools, _ => .Ok("") })?
+    let reply = pulse.reply(pulse.Agent { model: pulse.anthropic("claude-opus-5-6", key) }, mut chat, { e => write(page.event(e)) })?
     write(page.finish(chat, reply))
 ```
 
-`write` is your function that sends text to the response. Store the chat before and after the run.
+`write` is your function that sends text to the response. An agent with tools uses `pulse.run` in place of
+`pulse.reply`. Store the chat before and after the run, also when it failed.
 
 Send the header `content-type: text/event-stream` and the headers in `UI_STREAM_HEADERS` or
 `AG_UI_STREAM_HEADERS`, so that no proxy holds the stream back.
 
 If the run fails, write `page.fail()`. The page shows "Something went wrong.", or the text that you pass, and
 learns nothing else about the failure.
+
+When the user then asks for another try, the run goes on from the last tool result that you stored, so those
+tools do not run again. If the last run ended well, the last reply is made again from its start.
 
 [`examples/chat`](../examples/chat/main.blood) is a complete server for both protocols. It writes to the
 socket itself, because Blood's `http.App` cannot stream a response.

@@ -1,0 +1,98 @@
+namespace local
+
+fn dial(l: std.os.Fd) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(l)?), .None)?
+}
+
+fn ask(raw: str, ends: bool = true) -> (Option<Request>, str) needs { std.sys.Host } fails { std.sys.IoError } {
+    let l = http.listen(0)?
+    defer std.sys.Net.close_quiet(move l)
+    let page = dial(l)?
+    defer std.sys.Net.close_quiet(move page)
+    std.sys.Net.send(page, raw.replace("PORT", "${std.sys.Net.local_port(l)?}"))?
+    if ends { std.sys.Net.shutdown_write(page)? }
+    let fd = std.sys.Net.accept(l)?
+    let got = receive(fd, 200)
+    std.sys.Net.close_quiet(move fd)
+    let said = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(page, mut said, 65536)? > 0 {}
+    (got, std.text.from_utf8_lossy(said.view_of()[0..std.num.min<u64>(said.len(), 12)]))
+}
+
+fn refusal(raw: str, ends: bool = true) -> str needs { std.sys.Host, std.test.Asserts } fails { std.sys.IoError } {
+    let (got, said) = ask(raw, ends)?
+    assert got is .None
+    said
+}
+
+test "a request from the server's own page arrives whole" {
+    provide { std.sys.Host } {
+        for host in ["localhost", "127.0.0.1", "[::1]", "LocalHost"] {
+            let (got, _) = ask("POST /ui/a?b=1 HTTP/1.1\r\nHost: $host:PORT\r\nOrigin: http://$host:PORT\r\nContent-Length: 3\r\n\r\né!")?
+            assert got is .Some(r) && r.method == .Post && r.path == "/ui/a?b=1" && r.body == "é!"
+        }
+        let (got, _) = ask("GET / HTTP/1.1\r\nHost: localhost:PORT\r\n\r\n")?
+        assert got is .Some(r) && r.method == .Get && r.body == ""
+    }
+}
+
+test "a length that the body does not have is refused" {
+    provide { std.sys.Host } {
+        let post = "POST / HTTP/1.1\r\nHost: localhost:PORT\r\nContent-Length: "
+        assert refusal("${post}18446744073709551615\r\n\r\n{}")? == "HTTP/1.1 413"
+        assert refusal("${post}4194305\r\n\r\n{}")? == "HTTP/1.1 413"
+        assert refusal("${post}99999999999999999999999\r\n\r\n{}")?.starts_with("HTTP/1.1 4")
+        assert refusal("${post}1\r\n\r\né")? == "HTTP/1.1 400"
+        assert refusal("${post}5\r\n\r\n{}")? == "HTTP/1.1 400"
+        assert refusal("POST / HTTP/1.1\r\nHost: localhost:PORT\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")? == "HTTP/1.1 411"
+    }
+}
+
+test "a broken head is refused" {
+    provide { std.sys.Host } {
+        for line in ["POST", "POST ", "GET  HTTP/1.1", "\u{0}\u{1}", "GET / HTTP/1.1 x"] { assert refusal("$line\r\nHost: localhost:PORT\r\n\r\n")? == "HTTP/1.1 400" }
+        assert refusal("")? == "HTTP/1.1 400"
+        assert refusal("GET /${std.text.repeat("a", 70000)}")? == "HTTP/1.1 431"
+    }
+}
+
+test "a web page elsewhere cannot reach the server, whatever name it gives it" {
+    provide { std.sys.Host } {
+        for host in ["evil.test", "evil.test:PORT", "localhost", "localhost:1", "localhost.evil.test:PORT", "127.0.0.1.evil.test:PORT", "192.168.0.7:PORT"] {
+            assert refusal("GET / HTTP/1.1\r\nHost: $host\r\n\r\n")? == "HTTP/1.1 403"
+        }
+        for origin in ["http://evil.test", "null", "https://localhost:PORT", "http://localhost:1", "http://localhost:PORT.evil.test"] {
+            assert refusal("POST / HTTP/1.1\r\nHost: localhost:PORT\r\nOrigin: $origin\r\nContent-Length: 2\r\n\r\n{}")? == "HTTP/1.1 403"
+        }
+        assert refusal("GET / HTTP/1.0\r\n\r\n")? == "HTTP/1.1 403"
+    }
+}
+
+test "a connection that says nothing, or stops halfway, is given up" {
+    provide { std.sys.Host } {
+        let from = std.sys.Clock.now()
+        assert refusal("", false)? == ""
+        for raw in ["GET / HT", "POST / HTTP/1.1\r\nHost: localhost:PORT\r\nContent-Length: 9\r\n\r\n{}"] {
+            assert refusal(raw, false)? == "HTTP/1.1 408"
+        }
+        assert std.sys.Clock.now() - from < 2000000000
+    }
+}
+
+test "a connection that is not used is given up after a second, and no other page can frame an answer" {
+    provide { std.sys.Host } {
+        let l = http.listen(0)?
+        defer std.sys.Net.close_quiet(move l)
+        let page = dial(l)?
+        defer std.sys.Net.close_quiet(move page)
+        let fd = std.sys.Net.accept(l)?
+        let from = std.sys.Clock.now()
+        assert receive(fd) is .None
+        assert std.sys.Clock.now() - from < 3000000000
+        reply(fd, 200, "text/html", std.bytes.of_str("hi"))
+        std.sys.Net.close_quiet(move fd)
+        let said = std.bytes.Bytes.new()
+        while std.sys.Net.recv_upto(page, mut said, 65536)? > 0 {}
+        assert std.text.from_utf8_lossy(said.view_of()).contains("x-frame-options: DENY\r\n")
+    }
+}

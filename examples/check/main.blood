@@ -19,9 +19,10 @@ struct City {
 fn say(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$text\n") }
 
 fn check<M: pulse.Provider + std.Clone>(model: M) needs { http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { pulse.Failure } {
-    say("text:   ${pulse.text(model, "Say only the word ready.")?}")
-    let city: City = pulse.object(model, "Paris, France.")?
-    say("object: ${std.json.encode(city)}")
+    let plain = pulse.Agent { model: model.clone() }
+    say("text:   ${pulse.text(plain, "Say only the word ready.")?.text}")
+    let city: pulse.Answer<City> = pulse.object(plain, "Paris, France.")?
+    say("object: ${std.json.encode(city.value)}")
     let chat = pulse.Chat.new()
     chat.user("Look up the secret numbers of Ada and of Grace, both at once. Then look up the number of the person whose name is the word for their sum in lower case. Tell me that last number.")
     let agent = pulse.Agent { model: model.clone(), max_steps: 6 }

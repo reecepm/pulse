@@ -31,7 +31,8 @@ pub fn AgUiInput.tools_beside(i: AgUiInput, own: Vec<ToolSpec>) -> Vec<ToolSpec>
 ///
 /// Of all that the client sends, only the user's last message and the answers to `Chat.asking` are
 /// used, so it cannot make up what the model or a tool said. When it sends the user's last message
-/// once more, the reply to it is made again.
+/// once more, the reply to it is made again, or goes on when it broke off after a tool ran. The same
+/// answers once more go on too when the run broke off after them.
 pub fn Chat.take_ag_ui(mut c: Chat, input: AgUiInput) fails { BadPost } {
     let next = c.clone()
     let settled: u64 = 0
@@ -39,15 +40,17 @@ pub fn Chat.take_ag_ui(mut c: Chat, input: AgUiInput) fails { BadPost } {
         if h.external {
             let .Some(i) = input.results.find_index({ r => r.id == h.call.id }) else { continue }
             let r = input.results[i]
-            if r.error.len() > 0 { next.refuse(r.id, r.error) } else { next.answer_with(r.id, Output { text: r.text.clone(), files: r.files.clone() }) }
+            settle_call(mut next, r.id, if r.error.len() > 0 { r.error } else { r.text }, r.error.len() > 0, r.files)
         } else {
-            let .Some(i) = input.resume.find_index({ a => a.id == h.id }) else { continue }
+            let .Some(i) = input.resume.find_index({ a => a.id == h.id.text }) else { continue }
             settle_ag_ui(mut next, h, input.resume[i])?
         }
         settled += 1
     }
     if input.said is .Some(s) { take_said(mut next, Said { users_shown: input.users, again: true, ..s.clone() })? } else if settled == 0 {
-        fail if input.count == 0 && input.resume.len() == 0 { BadPost { reason: "There are no messages." } } else { stale_post() }
+        if input.count == 0 && input.resume.len() == 0 { fail BadPost { reason: "There are no messages." } }
+        let repeated = (input.resume.len() > 0 || input.results.len() > 0) && c.holds.len() == 0 && broke_off(c)
+        if !repeated { fail stale_post() }
     }
     c = next
 }

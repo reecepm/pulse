@@ -178,7 +178,7 @@ test "a cancelled run starts no further call" {
             let chat = Chat.new()
             chat.user("Go.")
             let out = try go(way, claude(), mut chat, ran, { _ => () })
-            assert out is .Err(Failure { kind: .Cancelled, .. }) && ran.load(.SeqCst) == 1
+            assert out is .Err(Failure { kind: .Cancelled, usage: Usage { input: 10, output: 5, .. }, .. }) && ran.load(.SeqCst) == 1
             assert chat.waiting().len() == 1 && chat.waiting()[0].name == "finish"
         }
     }
@@ -232,11 +232,12 @@ test "a failure that can pass is told and tried again, in every way of running" 
 test "a turn that the provider paused goes on by itself" {
     for way in WAYS {
         let ran: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
-        provide { http.Client.Stub(replies([ended_with("Searching.", "pause_turn"), says("Found it.")])), Steps.Counted, std.sys.Clock.Fixed, Clock.Ticking, std.tasks.PoolTasks, Wire.Direct } {
+        provide { http.Client.Stub(replies([ended_with("Searching. ", "pause_turn"), says("Found it.")])), Steps.Counted, std.sys.Clock.Fixed, Clock.Ticking, std.tasks.PoolTasks, Wire.Direct } {
             let chat = Chat.new()
             chat.user("Go.")
             let reply = go(way, claude(), mut chat, ran, { _ => () })?
-            assert reply.text == "Found it." && reply.steps == 2 && chat.messages.len() == 3
+            assert reply.text == "Searching. Found it." && reply.steps == 2 && chat.messages.len() == 3
+            assert chat.text() == reply.text
         }
     }
 }
@@ -245,7 +246,7 @@ test "text that was cut off or refused is not returned as whole" {
     for stop in ["max_tokens", "refusal"] {
         provide { http.Client.Stub(replies([ended_with("Half of", stop)])), Steps.Counted, std.sys.Clock.Fixed } {
             let seen: str = ""
-            let out = try stream(anthropic("m", "k"), "Hi", { t => seen.push(t) })
+            let out = try stream(Agent { model: anthropic("m", "k") }, "Hi", { t => seen.push(t) })
             assert out is .Err(Failure { kind: .Output, .. }) && seen == "Half of"
         }
     }
@@ -280,4 +281,117 @@ test "a second summary still knows the first request, and archives nothing twice
         for m in second { for p in m.parts { assert !(p is .Text { text, .. } && (text.contains("Notes") || text.contains("green"))) } }
         assert second.len() == 3
     }
+}
+
+test "a chat that is finished is not asked about again, also after it was stored" {
+    for (stop, finish) in [("end_turn", Finish.Stop), ("max_tokens", .Length)] {
+        for way in WAYS {
+            let ran: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+            provide { http.Client.Stub(replies([ended_with("Hello.", stop)])), Steps.Counted, std.sys.Clock.Fixed, Clock.Ticking, std.tasks.PoolTasks, Wire.Direct } {
+                let chat = Chat.new()
+                chat.user("Hi")
+                assert go(way, claude(), mut chat, ran, { _ => () })?.finish == finish
+                let stored = std.json.decode<Chat>(std.json.encode(chat))?
+                let again = go(way, claude(), mut stored, ran, { _ => () })?
+                assert again.text == "Hello." && again.finish == finish && again.steps == 0 && again.usage == Usage {}
+                assert stored == chat && http.ClientStubCtrl.request_count() == 1
+            }
+        }
+    }
+}
+
+test "a paused chat that was stored goes on, and its text is whole" {
+    provide { http.Client.Stub(replies([says("Two.")])), Steps.Counted, std.sys.Clock.Fixed } {
+        let chat = Chat.new()
+        chat.user("Go.")
+        chat.messages.push(Message { role: .Assistant, provider: "anthropic", parts: [.Text { text: "One. " }], finish: .Some(.Paused) })
+        assert reply(claude(), mut chat, { _ => () })?.text == "One. Two."
+    }
+}
+
+test "with no tools allowed, a call that waits does not run" {
+    let mute = Agent<Anthropic> { choice: .None, ..claude() }
+    for way in WAYS {
+        let ran: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        provide { http.Client.Stub(replies([says("Done.")])), Steps.Counted, std.sys.Clock.Fixed, Clock.Ticking, std.tasks.PoolTasks, Wire.Direct } {
+            let chat = Chat.new()
+            chat.user("Go.")
+            chat.messages.push(Message { role: .Assistant, provider: "anthropic", parts: [.Call { id: "c0", name: "balance", input: "{}" }] })
+            assert go(way, mute, mut chat, ran, { _ => () })?.text == "Done."
+            assert ran.load(.SeqCst) == 0
+        }
+    }
+}
+
+test "each step has its own two retries" {
+    let busy: (u16, str) = (529, r#"{"type":"error","error":{"type":"overloaded_error","message":"Busy"}}"#)
+    let ran: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let script: Vec<(u16, str)> = [busy.clone(), busy.clone(), (200, wants_all([("balance", "{}")])), busy.clone(), busy.clone(), (200, says("Done."))]
+    provide { http.Client.Stub(answered_in_turn(script)), Steps.Counted, std.sys.Clock.Fixed, Clock.Ticking, std.tasks.PoolTasks, Wire.Direct } {
+        let chat = Chat.new()
+        chat.user("Go.")
+        assert go(.Plain, claude(), mut chat, ran, { _ => () })?.text == "Done."
+    }
+    provide { http.Client.Stub(answered_in_turn([busy.clone(), busy.clone(), busy.clone(), busy.clone()])), Steps.Counted, std.sys.Clock.Fixed, Clock.Ticking } {
+        assert (try text(claude(), "Hi")) is .Err(Failure { kind: .Server, .. }) && http.ClientStubCtrl.request_count() == 3
+    }
+}
+
+test "a last reply without words ends the chat too" {
+    let silent = events_of([r#"{"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}"#, r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}"#, r#"{"type":"message_stop"}"#])
+    for way in WAYS {
+        let ran: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        provide { http.Client.Stub(replies([wants_all([("balance", "{}")]), silent.clone()])), Steps.Counted, std.sys.Clock.Fixed, Clock.Ticking, std.tasks.PoolTasks, Wire.Direct } {
+            let chat = Chat.new()
+            chat.user("Go.")
+            for _ in 0..2 {
+                let reply = go(way, claude(), mut chat, ran, { _ => () })?
+                assert reply.finish == .Stop && reply.text == ""
+            }
+            assert http.ClientStubCtrl.request_count() == 2
+            chat.user("Well?")
+            assert !body_for(anthropic("m", "k"), chat)?.contains(r#""content":[]"#)
+        }
+    }
+}
+
+test "a cancelled run of many chats keeps the replies that came" {
+    provide { http.Client.Stub(replies([says("One."), wants_all([("stop", "{}")])])), Steps.Counted, std.sys.Clock.Fixed, Clock.Ticking, std.tasks.PoolTasks, Wire.Direct } {
+        let ran: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        let chats: Vec<Chat> = [Chat.new(), Chat.new(), Chat.new()]
+        for i in 0..3 { chats[i].user("Go.") }
+        let out: Vec<Result<Reply, Failure>> = scope {
+            let stop = std.tasks.scope_token()
+            run_all(claude(), mut chats, 0, { _, _ => () }, { (_: u64, c: Till, i: ToolCall) -> Result<str, ToolError> => till(c, i, ran, stop) })?
+        }
+        assert out[0] is .Ok(r) && r.text == "One."
+        assert out[1] is .Err(Failure { kind: .Cancelled, usage: Usage { input: 10, output: 5, .. }, .. })
+        assert out[2] is .Err(Failure { kind: .Cancelled, usage: Usage { input: 0, .. }, .. })
+    }
+}
+
+test "a refusal that never ends is read as far as 64 KB" {
+    let agent = claude()
+    let chat = Chat.new()
+    chat.user("Hi")
+    let run = Run.new<Kit>()
+    assert run.next(agent, mut chat)? is .Send(_)
+    run.began(400, http.ClientHeaders.new())
+    run.feed(agent, std.bytes.of_str("a".repeat(65535)))
+    assert !is_settled(run)
+    run.feed(agent, std.bytes.of_str("a"))
+    assert is_settled(run)
+    run.feed(agent, std.bytes.of_str("a"))
+    assert run.refusal.len() == 65536
+}
+
+test "a reply that stops half way counts what it cost so far" {
+    let agent = claude()
+    let chat = Chat.new()
+    chat.user("Hi")
+    let run = Run.new<Kit>()
+    assert run.next(agent, mut chat)? is .Send(_)
+    run.began(200, http.ClientHeaders.new())
+    run.feed(agent, std.bytes.of_str(events_of([r#"{"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}"#])))
+    assert with_cost(run, cancelled()).usage.input == 10
 }

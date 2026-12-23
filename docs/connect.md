@@ -19,9 +19,13 @@ tools to the agent, and let the connection answer the calls:
     pulse.run(agent, mut chat, { _ => () }, { call: pulse.AnyCall, _ => try docs.answer(call) })?
 ```
 
-For a server that is a program on your machine, use `pulse.mcp_start` with the command that starts it. If you
-use two servers, give each a `prefix`, which goes before its tool names, so that two tools cannot have the
-same name. A tool that no model can be offered is listed in `unusable_tools`, with the reason.
+For a server that is a program on your machine, use `pulse.mcp_start` with the command that starts it. The
+program does not get your environment variables, because they may hold keys. It gets only basic ones such as
+`PATH`, `HOME` and `LANG`. Put what else it needs in `Command.env`. A program that does not answer within
+`wait_ms`, 10 minutes by default, fails the call.
+
+If you use two servers, give each a `prefix`, which goes before its tool names, so that two tools cannot have
+the same name. A tool that no model can be offered is listed in `unusable_tools`, with the reason.
 
 Calls to a server over HTTP can run in `pulse.run_parallel`. Calls to a local program cannot.
 

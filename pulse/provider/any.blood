@@ -24,7 +24,7 @@ pub fn any_model(name: str, key: str, base_url: str = "") -> AnyModel fails { Fa
         _ => fail Failure { kind: .Rejected, message: "`$name` does not begin with a provider that Pulse knows, such as `openai/`." }
     }
     if base_url == "" { return found }
-    let base_url = without_slash(base_url)
+    let base_url = base_url.clone()
     match move found {
         .Anthropic(m) => .Anthropic(Anthropic { base_url, ..m })
         .OpenAI(m) => .OpenAI(OpenAI { base_url, ..m })

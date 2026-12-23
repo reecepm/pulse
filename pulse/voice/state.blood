@@ -2,6 +2,10 @@ namespace pulse
 
 priv fn bytes_per_ms(f: AudioFormat) -> u64 { match f { .Pcm24k => 48, .Pcm16k => 32, .Pcmu | .Pcma => 8 } }
 
+/// Sound that was given to play and may not have played yet. `message` is the place in the chat of
+/// the words that go with it, when they have come.
+priv struct Sound { item: str, message: Option<u64>, bytes: u64 = 0 }
+
 priv struct TalkState {
     priv format: AudioFormat = .Pcm24k
     priv events: Vec<VoiceEvent> = []
@@ -18,7 +22,8 @@ priv struct TalkState {
     priv unseen: u64 = 0
     priv given: Vec<str> = []
     priv usage: Usage = Usage {}
-    priv bytes: u64 = 0
+    priv sounds: Vec<Sound> = []
+    priv sound_goes_on: bool = false
     priv plays_until: u64 = 0
 }
 
@@ -45,7 +50,7 @@ priv fn talk_apply(mut t: TalkState, mut chat: Chat, message: VoiceMessage, now:
         .Audio { item, bytes } => {
             if t.muted { return out }
             t.speak(mut chat, item)
-            t.bytes += bytes.len()
+            t.sounded(bytes.len(), now)
             t.plays_until = std.num.max<u64>(t.plays_until, now) + bytes.len() * 1000000 / bytes_per_ms(t.format)
             t.events.push(.Audio(bytes.clone()))
         }
@@ -62,6 +67,7 @@ priv fn talk_apply(mut t: TalkState, mut chat: Chat, message: VoiceMessage, now:
                 t.speaking_at = .Some(chat.messages.len() - 1)
             }
             if t.speaking_at is .Some(i) { chat_text(mut chat, i, { old => "$old$text" }) }
+            if t.sound_goes_on { t.sounds[t.sounds.len() - 1].message = t.speaking_at }
             t.events.push(.Words { role, text: text.clone() })
         }
         .UserStarted => {
@@ -105,13 +111,22 @@ priv fn TalkState.begin(mut t: TalkState) {
     t.user_speaks = false
     t.user_sent = false
     t.speaking_at = .None
+    t.sound_goes_on = false
 }
 
 priv fn TalkState.open(mut t: TalkState, mut chat: Chat) {
     if t.user_sent && !t.asked && !t.wanted { t.place_user(mut chat, "") }
     t.unseen = 0
     t.begin()
-    t.bytes = 0
+}
+
+priv fn TalkState.sounded(mut t: TalkState, bytes: u64, now: u64) {
+    if !t.sound_goes_on {
+        if t.plays_until <= now { t.sounds.clear() }
+        t.sounds.push(Sound { item: t.item.clone(), message: t.speaking_at })
+        t.sound_goes_on = true
+    }
+    t.sounds[t.sounds.len() - 1].bytes += bytes
 }
 
 /// Some providers do not say that a reply begins.
@@ -119,7 +134,7 @@ priv fn TalkState.speak(mut t: TalkState, mut chat: Chat, item: str) {
     if item.len() == 0 && (t.asked || t.wanted || !t.active) { t.open(mut chat) }
     if item != t.item {
         t.item = item.clone()
-        t.bytes = 0
+        t.sound_goes_on = false
         t.speaking_at = .None
     }
 }
@@ -159,24 +174,29 @@ priv fn TalkState.put_calls(mut t: TalkState, mut chat: Chat, calls: Vec<ToolCal
     t.events.push(.Calls(chat.waiting()))
 }
 
-/// No provider says which words were heard, so the text is cut in proportion to the sound.
+/// No provider says which words were heard, so the text is cut in proportion to the sound. A reply
+/// can still be playing when the sound of the next one is already there.
 priv fn TalkState.hush(mut t: TalkState, mut chat: Chat, now: u64, mut out: Vec<VoiceCommand>) {
-    if t.plays_until <= now || t.bytes == 0 { return }
-    let whole = t.bytes / bytes_per_ms(t.format)
-    let left = (t.plays_until - now) / 1000000
-    let ms = if left < whole { whole - left } else { 0 }
+    let left = if t.plays_until > now { (t.plays_until - now) / 1000000 } else { 0 }
+    let sounds = std.mem.replace(mut t.sounds, [])
     t.plays_until = now
-    t.bytes = 0
-    out.push(.Cut { item: t.item.clone(), ms })
-    let i = chat.messages.len()
-    while i > 0 && !(chat.messages[i - 1].role is .Assistant) { i -= 1 }
-    if i == 0 || whole == 0 { return }
-    chat_text(mut chat, i - 1, { old =>
-        let to = old.floor_char_boundary(old.len() * ms / whole)
-        let kept: str = old[0..to].clone()
-        if to < old.len() { kept = kept[0..kept.rfind(" ") ?? 0].clone() }
-        if kept.len() > 0 { kept } else { "[The user interrupted before hearing this.]" }
-    })
+    t.sound_goes_on = false
+    let i = sounds.len()
+    while i > 0 && left > 0 {
+        i -= 1
+        let whole = sounds[i].bytes / bytes_per_ms(t.format)
+        let ms = if left < whole { whole - left } else { 0 }
+        left -= std.num.min<u64>(left, whole)
+        out.push(.Cut { item: sounds[i].item.clone(), ms })
+        if sounds[i].message is .Some(at) && whole > 0 { chat_text(mut chat, at, { old => heard(old, ms, whole) }) }
+    }
+}
+
+priv fn heard(text: str, ms: u64, whole: u64) -> str {
+    let to = text.floor_char_boundary(text.len() * ms / whole)
+    let kept: str = text[0..to].clone()
+    if to < text.len() { kept = kept[0..kept.rfind(" ") ?? 0].clone() }
+    if kept.len() > 0 { kept } else { "[The user interrupted before hearing this.]" }
 }
 
 priv fn talk_stop(mut t: TalkState, mut chat: Chat, now: u64, mut out: Vec<VoiceCommand>) {
@@ -198,7 +218,7 @@ priv fn talk_ask(mut t: TalkState, mut out: Vec<VoiceCommand>) {
 priv fn talk_settle(mut t: TalkState, mut chat: Chat, mut out: Vec<VoiceCommand>) {
     if t.given.len() == 0 { return }
     let given = std.mem.replace(mut t.given, [])
-    for call in chat.waiting() { if given.contains(call.id) { chat.refuse(call.id, "This did not run. It has to wait for a person, which a spoken conversation cannot do.") } }
+    for call in chat.waiting() { if given.contains(call.id) { settle_call(mut chat, call.id, "This did not run. It has to wait for a person, which a spoken conversation cannot do.", true, []) } }
     let parts: Vec<Part> = []
     let i = chat.messages.len()
     while i > 0 && parts.len() < given.len() {

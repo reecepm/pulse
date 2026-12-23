@@ -7,17 +7,20 @@ pub linear struct Talk<M> {
     priv input: AudioFormat
 }
 
+/// Experimental: it can change, and it uses Blood's own TLS, which has had no outside audit.
+///
 /// Returns when the provider accepted `voice`. What `chat` holds was said before, and all that is
 /// said is added to it.
 pub fn talk<M: VoiceProvider + std.Clone>(model: M, voice: Voice, mut chat: Chat) -> Talk<M>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Failure }
 {
-    for call in chat.waiting() { chat.refuse(call.id, "The conversation went on before this ran.") }
+    for call in chat.waiting() { settle_call(mut chat, call.id, "The conversation went on before this ran.", true, []) }
     let before: Vec<Message> = if chat.compaction is .Some(s) { compacted(s, chat.messages) } else { chat.messages.clone() }
     let first = VoiceProvider.start(model, voice, before.len() > 0)?
     let past = VoiceProvider.history(model, before)?
     let endpoint = VoiceProvider.endpoint(model)?
-    let plain = endpoint.url.starts_with("http://")
+    let plain = is_local(endpoint.url)
+    if !plain && !endpoint.url.starts_with("https://") { fail Failure { kind: .Rejected, message: "A spoken conversation goes over plain HTTP only to this computer. Use an HTTPS address." } }
     let url: str = if plain { "ws://${endpoint.url[7..endpoint.url.len()]}" } else { endpoint.url.replace("https://", "wss://") }
     let config = http.WsDialConfig { allow_insecure: plain, allow_private_ips: plain, client: http.WsClientConfig { max_frame_bytes: 16777216, max_message_bytes: 16777216 } }
     let dialed = try http.WsConn.connect(url, endpoint.headers, .None, config)
@@ -96,7 +99,7 @@ priv fn line_failure(e: http.WsConnError) -> Failure {
 
 /// `sound` is in the form `Voice.input`. Send silence too: the provider finds the end of a sentence
 /// by it.
-pub fn Talk.hear<M: VoiceProvider>(mut t: Talk<M>, sound: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Failure } {
+pub fn Talk.send_audio<M: VoiceProvider>(mut t: Talk<M>, sound: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Failure } {
     if sound.len() == 0 { return }
     t.state.user_sent = true
     t.send([.Audio { data: std.enc.base64_str(sound, .Standard), format: t.input }])?
@@ -175,6 +178,6 @@ pub fn talk_secret<M: Provider + VoiceProvider>(model: M, voice: Voice) -> str n
     let (request, name) = VoiceProvider.secret(model, voice)?
     ask_once<str>(request, 2, { (status: u16, headers: http.ClientHeaders, body: [u8]) -> Failure => Provider.refused(model, status, headers, body) }, { (b: [u8]) -> Result<str, Failure> =>
         let found = try { std.json.Cursor.new(b).str_or(name, "")? } catch { std.json.Bad { .. } => "" }
-        if found.len() > 0 { .Ok(found) } else { .Err(broken("the answer has no key")) }
+        if found.len() > 0 { .Ok(found) } else { .Err(bad_reply("the answer has no key")) }
     })?
 }

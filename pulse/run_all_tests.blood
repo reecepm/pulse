@@ -59,3 +59,33 @@ test "many chats run at once, each to its own end" {
         assert chats[0].messages.len() == 4 && chats[1].messages.len() == 1
     }
 }
+
+layer Wire.Endless(move bodies: Vec<Vec<str>>): Wire {
+    let state: std.sync.Mutex<Script> = script(move bodies)
+    fn send(tag: u64, move _request: http.ClientRequest) {
+        state.with { mut s =>
+            let n = s.sent[tag]
+            s.sent[tag] = n + 1
+            s.news.push((tag, .Began { status: 200, headers: http.ClientHeaders.new() }))
+            s.news.push((tag, .Bytes(std.bytes.of_str(s.bodies[tag][n]))))
+        }
+    }
+    fn hear(_within_ms: u64) -> Vec<(u64, WireEvent)> {
+        state.with { mut s =>
+            s.open += 1
+            assert s.open < 5000
+            std.mem.replace(mut s.news, [])
+        }
+    }
+    fn drop(_tag: u64) {}
+}
+
+test "many chats go on when a server never ends its response" {
+    let c = Chat.new()
+    c.user("Go.")
+    let chats: Vec<Chat> = [c]
+    provide { Wire.Endless([[calls("a", "roll_die", ""), says("four")]]), std.sys.Clock.Fixed, Clock.Awake } {
+        let out = run_all(claude(), mut chats, 1, { _, _ => () }, { (_: u64, _: Kit, _: ToolCall) -> Result<str, ToolError> => .Ok("4") })?
+        assert out[0] is .Ok(r) && r.text == "four" && r.steps == 2
+    }
+}

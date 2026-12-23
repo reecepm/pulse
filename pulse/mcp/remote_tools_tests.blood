@@ -54,5 +54,5 @@ test "every provider can take the name of a tool" {
     let cases: Vec<(str, str)> = [("find", "find"), ("shelf/find.v2", "shelf_find_v2"), ("2nd", "_2nd"), ("-x", "_-x"), ("Straße", "Stra_e")]
     for (name, shown) in cases { assert fitting_name(name) == shown }
     let long = "find".repeat(40)
-    assert fitting_name(long).len() == 128 && fitting_name("${long}a") != fitting_name("${long}b")
+    assert fitting_name(long).len() == 64 && fitting_name("${long}a") != fitting_name("${long}b")
 }

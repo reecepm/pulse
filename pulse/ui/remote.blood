@@ -1,6 +1,6 @@
 namespace pulse.ui
 
-/// `Line.follow` drives it in a desktop app, and `Remote.post` and `Remote.took` in a web page.
+/// `Line.follow` drives it in a desktop app, and `Remote.post` and `Remote.receive` in a web page.
 pub struct Remote {
     pub url: str
     /// Where to post for the stored chat. The server answers with `pulse.AgUiStream.load`.
@@ -12,7 +12,7 @@ pub struct Remote {
     priv said: pulse.Chat = pulse.Chat.new()
     priv runs: u64 = 0
     priv status: u16 = 0
-    priv reader: AgUiReader = AgUiReader.new()
+    priv reader: AgUiReader = AgUiReader {}
     priv outbox: str = ""
 }
 
@@ -20,13 +20,13 @@ pub struct Remote {
 pub fn Remote.new(url: str, thread: str) -> Remote { Remote { url: url.clone(), thread: thread.clone() } }
 
 @derive(Eq, Show)
-pub struct Post { pub url: str, pub headers: Vec<(str, str)>, pub body: str }
+priv struct Post { url: str, headers: Vec<(str, str)>, body: str }
 
 /// `.None` for `.Stop`.
-pub fn Remote.start(mut r: Remote, order: Order) -> Option<Post> {
+priv fn remote_start(mut r: Remote, order: Order) -> Option<Post> {
     r.runs += 1
     r.status = 0
-    r.reader = AgUiReader.new()
+    r.reader = AgUiReader {}
     let url = r.url.clone()
     let messages: str = "[]"
     let resume: str = "[]"
@@ -54,11 +54,11 @@ pub fn Remote.start(mut r: Remote, order: Order) -> Option<Post> {
     .Some(Post { url, headers, body: w.finish() })
 }
 
-pub fn Remote.began(mut r: Remote, status: u16) { r.status = status }
+priv fn remote_began(mut r: Remote, status: u16) { r.status = status }
 
-pub fn Remote.feed(mut r: Remote, bytes: [u8]) -> Vec<News> {
+priv fn remote_feed(mut r: Remote, bytes: [u8]) -> Vec<News> {
     if r.status < 200 || r.status > 299 { return [] }
-    let news = r.reader.feed(bytes)
+    let news = reader_feed(mut r.reader, bytes)
     for n in news {
         let .Chat { messages } = n else { continue }
         r.said = pulse.Chat.new()
@@ -67,46 +67,46 @@ pub fn Remote.feed(mut r: Remote, bytes: [u8]) -> Vec<News> {
     news
 }
 
-pub fn Remote.ended(mut r: Remote) -> Vec<News> {
+priv fn remote_ended(mut r: Remote) -> Vec<News> {
     if r.status == 409 { return [.Failed { why: "This chat has changed. Try again to load it.", stale: true }] }
     if r.status < 200 || r.status > 299 { return [.Failed { why: "The server answered with status ${r.status}." }] }
-    r.reader.ended()
+    reader_ended(mut r.reader)
 }
 
-pub fn Remote.lost(mut r: Remote) -> Vec<News> {
-    if r.status == 0 { [.Failed { why: "The server could not be reached." }] } else { r.ended() }
+priv fn remote_lost(mut r: Remote) -> Vec<News> {
+    if r.status == 0 { [.Failed { why: "The server could not be reached." }] } else { remote_ended(mut r) }
 }
 
 /// Runs until the window closes. Call it on the thread beside the window.
 pub fn Line.follow(line: Line, move remote: Remote) needs { http.Client, std.sys.Net, std.tasks.Tasks } {
     let r = move remote
-    while line.take_order() is .Some(order) {
-        let .Some(post) = r.start(order) else { continue }
-        line.stoppable({ => line.fetch(mut r, post) })
+    while line_take_order(line) is .Some(order) {
+        let .Some(post) = remote_start(mut r, order) else { continue }
+        line_stoppable(line, { => line.fetch(mut r, post) })
     }
 }
 
-fn Line.fetch(line: Line, mut r: Remote, post: Post) needs { http.Client, std.sys.Net } {
-    let request = http.ClientRequest.post(post.url).with_json_body(post.body).with_timeout(pulse.PATIENT)
+priv fn Line.fetch(line: Line, mut r: Remote, post: Post) needs { http.Client, std.sys.Net } {
+    let request = http.ClientRequest.post(post.url).with_json_body(post.body).with_timeout(pulse.DEFAULT_TIMEOUT)
     for (name, value) in post.headers {
         request = try { request.with_header(name, value)? } catch {
-            _ => { line.push(.Failed { why: "The header $name holds characters that cannot be sent." }); return }
+            _ => { line_push(line, .Failed { why: "The header $name holds characters that cannot be sent." }); return }
         }
     }
     let opened = try http.Client.open(request)
-    let .Ok(o) = move opened else { line.push_all(r.lost()); return }
+    let .Ok(o) = move opened else { line.push_all(remote_lost(mut r)); return }
     let (status, _, body) = http.OpenedResponse.into_parts(move o)
     defer http.Client.close_body_quiet(move body)
-    r.began(status)
+    remote_began(mut r, status)
     loop {
         let got = try http.Client.read_body(mut body, http.CLIENT_READ_CHUNK_BYTES)
-        let .Ok(chunk) = got else { line.push_all(r.lost()); break }
-        line.push_all(r.feed(chunk.data))
-        if chunk.done { line.push_all(r.ended()); break }
+        let .Ok(chunk) = got else { line.push_all(remote_lost(mut r)); break }
+        line.push_all(remote_feed(mut r, chunk.data))
+        if chunk.done { line.push_all(remote_ended(mut r)); break }
     }
 }
 
-fn Line.push_all(line: Line, news: Vec<News>) needs { std.sys.Net } { for n in news { line.push(n.clone()) } }
+priv fn Line.push_all(line: Line, news: Vec<News>) needs { std.sys.Net } { for n in news { line_push(line, n.clone()) } }
 
 priv fn said_parts(m: Message) -> Vec<pulse.Part> {
     let out: Vec<pulse.Part> = []

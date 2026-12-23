@@ -1,7 +1,7 @@
 namespace pulse
 
 impl Embedder for OpenAI {
-    fn request_limits(_p: Self) -> (u64, u64) { (2048, 300000) }
+    fn request_limits(_p: Self) -> EmbedLimits { EmbedLimits { texts: 2048, bytes: 300000 } }
 
     fn request(p: Self, texts: [str], _purpose: EmbedFor, size: u64) -> http.ClientRequest fails { Failure } {
         let w = std.json.Writer.new()
@@ -10,15 +10,16 @@ impl Embedder for OpenAI {
         put_strings(mut w, "input", texts)
         w.field_str("encoding_format", "base64")
         if size > 0 { w.field_u64("dimensions", size) }
-        with_headers(finished_post(move w, p.extra, "${p.base_url}/embeddings", p.key)?, p.headers)?
+        with_headers(finished_post(move w, p.extra, address(p.base_url, "/embeddings"), p.key)?, p.headers)?
     }
 
     fn read(_p: Self, body: [u8]) -> Embedded fails { Failure } {
+        let spent = Usage {}
         try {
             let c = std.json.Cursor.new(body)
-            let usage = if c.opt_field("usage")? is .Some(u) { Usage { input: u.u64_or("prompt_tokens", 0)? } } else { Usage {} }
-            Embedded { vectors: indexed_vectors(c.field("data")?)?, usage }
-        } catch { std.json.Bad { expected, .. } => fail broken("expected $expected"), _ => ? }
+            spent = if c.opt_field("usage")? is .Some(u) { Usage { input: u.u64_or("prompt_tokens", 0)? } } else { Usage {} }
+            Embedded { vectors: indexed_vectors(c.field("data")?)?, usage: spent }
+        } catch { std.json.Bad { expected, .. } => fail Failure { usage: spent, ..bad_reply("expected $expected") }, f => fail Failure { usage: spent, ..f } }
     }
 
     fn refused(p: Self, status: u16, headers: http.ClientHeaders, body: [u8]) -> Failure { copied_refusal(p.host, status, headers, body) }

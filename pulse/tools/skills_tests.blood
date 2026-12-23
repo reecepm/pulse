@@ -168,3 +168,11 @@ test "a description with a colon is read although it is no valid YAML" {
         assert load_skills("/lib")?.all[0].about == "Use this: when bread is wanted"
     }
 }
+
+test "a SKILL.md may begin with a byte order mark" {
+    provide { std.sys.MemFs } {
+        lay_file("/lib/a/SKILL.md", "\u{feff}---\r\nname: sew\r\ndescription: Mends coats.\r\n---\r\nThread first.")?
+        let s = load_skills("/lib")?
+        assert s.all.len() == 1 && s.all[0].name == "sew" && s.all[0].text == "Thread first."
+    }
+}

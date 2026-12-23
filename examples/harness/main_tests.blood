@@ -1,0 +1,47 @@
+namespace harness
+
+fn reply(text: str, command: str) -> str {
+    let lines: Vec<str> = [
+        r#"{"type":"message_start","message":{"usage":{"input_tokens":1,"output_tokens":1}}}"#
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#
+        "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":${std.json.encode(text)}}}"
+        r#"{"type":"content_block_stop","index":0}"#
+        r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t1","name":"shell","input":{}}}"#
+        "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":${std.json.encode("{\"command\":${std.json.encode(command)}}")}}}"
+        r#"{"type":"content_block_stop","index":1}"#
+        r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":1}}"#
+        r#"{"type":"message_stop"}"#
+    ]
+    "data: ${std.text.join(lines, "\n\ndata: ")}\n\n"
+}
+
+fn screen(text: str, command: str) -> str needs { std.sys.Env, std.sys.Process, std.test.Asserts } {
+    let script = http.ClientStubConfig.empty().with_route(http.StubRoute.text(.Post, .Exact("/v1/messages"), 200, reply(text, command)))
+    provide { http.Client.Stub(script), std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let model = pulse.anthropic("m", "none")
+        model.base_url = "http://script"
+        let chat = pulse.Chat.new()
+        chat.user("Clean up.")
+        let went: Option<bool> = try turn("chat.json", pulse.Agent { model }, mut chat)
+        assert went == Option.Some(false)
+        std.sys.Stdio.Capture.stdout_text() ?? "not text"
+    }
+}
+
+test "the person sees the whole command that would run, on one line" {
+    provide { std.sys.Host } {
+        assert screen("Sure.", "rm -rf ~\r\u{1b}[2Kls\n\t#\u{8}\u{7f}\u{9b}\u{202e}\u{2066}é") == "Sure.\nwants to run: rm -rf ~<U+000D><U+001B>[2Kls<U+000A><U+0009>#<U+0008><U+007F><U+009B><U+202E><U+2066>é\n"
+    }
+}
+
+test "the model's text cannot move the cursor or turn the writing direction" {
+    provide { std.sys.Host } {
+        assert screen("One\n\ttwo ✓\r\u{1b}]0;x\u{7}\u{85}\u{200f}\u{61c}\u{2069}", "ls") == "One\n\ttwo ✓<U+000D><U+001B>]0;x<U+0007><U+0085><U+200F><U+061C><U+2069>\nwants to run: ls\n"
+    }
+}
+
+test "a command does not see the API key" {
+    provide { std.sys.SystemProcess, std.sys.Env.Fixed(std.sys.EnvMap.from([("PATH", "/usr/bin:/bin"), ("ANTHROPIC_API_KEY", "secret")])?) } {
+        assert shell("echo [$$PATH] [$$ANTHROPIC_API_KEY]")? == "[/usr/bin:/bin] []\n"
+    }
+}

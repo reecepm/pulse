@@ -59,7 +59,7 @@ priv fn copied_refusal(host: str, status: u16, headers: http.ClientHeaders, body
     }
     let shown = std.text.from_utf8_lossy(body).trim().clone()
     if shown.len() > 0 && shown.len() <= 500 && found.message.contains("answered with status") {
-        found.message = "$host answered with status $status: $shown"
+        found.message = printable("$host answered with status $status: $shown")
     }
     found.with_retry_headers(headers)
 }

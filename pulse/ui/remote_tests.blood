@@ -9,17 +9,17 @@ struct Shopfront {
 
 fn Shopfront.serve(mut f: Shopfront, bodies: Vec<str> = []) fails { pulse.Failure } {
     let .Some(order) = f.window.next_order() else { return }
-    let .Some(post) = f.remote.start(order) else { return }
+    let .Some(post) = remote_start(mut f.remote, order) else { return }
     let (status, stream) = f.answer(post, bodies)?
-    f.remote.began(status)
+    remote_began(mut f.remote, status)
     let bytes: [u8] = stream
     let at: u64 = 0
     while at < bytes.len() {
         let to = std.num.min<u64>(at + f.cut, bytes.len())
-        for n in f.remote.feed(bytes[at..to]) { f.window.take(n) }
+        for n in remote_feed(mut f.remote, bytes[at..to]) { f.window.take(n) }
         at = to
     }
-    for n in f.remote.ended() { f.window.take(n) }
+    for n in remote_ended(mut f.remote) { f.window.take(n) }
 }
 
 fn Shopfront.answer(mut f: Shopfront, post: Post, bodies: Vec<str>) -> (u16, str) fails { pulse.Failure } {
@@ -63,8 +63,8 @@ test "an approval and a denial go back to the server" {
     assert f.window.status is .Asking
     let asks = f.window.asking()
     assert asks.len() == 2 && asks[0].state is .Asking(a) && a.why == "Buy hat?" && a.kind is .Approval
-    if asks[0].state is .Asking(a) { f.window.approve(a.id) }
-    if asks[1].state is .Asking(a) { f.window.deny(a.id, "Too far away.") }
+    if asks[0].state is .Asking(a) { let _ = f.window.approve(a.id) }
+    if asks[1].state is .Asking(a) { let _ = f.window.deny(a.id, "Too far away.") }
     f.serve([model("One of two.")])?
     assert f.window.status is .Ready
     assert f.window.messages[1].parts[0] == call("c1", "buy", "{\"item\":\"hat\"}", .Done { output: "Bought hat." })
@@ -78,10 +78,10 @@ test "a question and a call of the app are answered" {
     let _ = f.window.send("Which one?")
     f.serve([model("", [("c1", "size", "{}")])])?
     assert f.window.asking()[0].state is .Asking(a) && a.kind == .Question { schema: "" } && a.why == "Which size?"
-    if f.window.asking()[0].state is .Asking(a) { f.window.respond(a.id, "large \"L\"") }
+    if f.window.asking()[0].state is .Asking(a) { let _ = f.window.respond(a.id, "large \"L\"") }
     f.serve([model("", [("c2", "where", "{}")])])?
     assert f.window.asking().len() == 1 && f.window.asking()[0].id == "c2"
-    if f.window.asking()[0].state is .Asking(a) { assert a.kind is .External; f.window.respond(a.id, "Lisbon") }
+    if f.window.asking()[0].state is .Asking(a) { assert a.kind is .External; let _ = f.window.respond(a.id, "Lisbon") }
     f.serve([model("Done.")])?
     assert f.window.status is .Ready
     assert shown(f.chat)[1].parts == [
@@ -101,10 +101,10 @@ test "a page that is loaded again shows the same and can go on" {
     assert again.window.status is .Asking
     assert again.window.messages == f.window.messages
     assert again.window.messages[0] == shown(f.chat)[0] && again.window.messages[1].parts[0..2] == shown(f.chat)[1].parts[0..2]
-    if again.window.asking()[0].state is .Asking(a) { again.window.approve(a.id) }
+    if again.window.asking()[0].state is .Asking(a) { let _ = again.window.approve(a.id) }
     again.serve([])?
     assert again.window.asking().len() == 1 && again.window.asking()[0].id == "c2"
-    if again.window.asking()[0].state is .Asking(a) { again.window.respond(a.id, "Lisbon") }
+    if again.window.asking()[0].state is .Asking(a) { let _ = again.window.respond(a.id, "Lisbon") }
     again.serve([model("Bought.")])?
     assert again.window.status is .Ready
     assert again.window.send("Thanks.")
@@ -140,11 +140,11 @@ fn heard_from(status: u16, stream: str) -> ChatState {
     let s = ChatState.new()
     let r = Remote { url: "/chat", thread: "t" }
     let _ = s.send("Hi")
-    if s.next_order() is .Some(o) { let _ = r.start(o) }
-    r.began(status)
+    if s.next_order() is .Some(o) { let _ = remote_start(mut r, o) }
+    remote_began(mut r, status)
     let bytes: [u8] = stream
-    for n in r.feed(bytes) { s.take(n) }
-    for n in r.ended() { s.take(n) }
+    for n in remote_feed(mut r, bytes) { s.take(n) }
+    for n in remote_ended(mut r) { s.take(n) }
     s
 }
 

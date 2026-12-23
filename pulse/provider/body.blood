@@ -67,6 +67,10 @@ priv fn label(c: std.json.Cursor, name: str) -> str fails { std.json.Bad } {
     }
 }
 
+priv fn address(base_url: str, path: str) -> str {
+    if base_url.ends_with("/") { "${base_url[0..base_url.len() - 1]}$path" } else { "$base_url$path" }
+}
+
 priv fn signed_post(url: str, name: str, key: str, body: str) -> http.ClientRequest fails { Failure } {
     try {
         let r = http.ClientRequest.post(url).with_header("accept", "text/event-stream")?
@@ -79,7 +83,7 @@ priv fn signed_post(url: str, name: str, key: str, body: str) -> http.ClientRequ
 
 priv fn json_post(url: str, name: str, key: str, body: str) -> http.ClientRequest fails { Failure } {
     let r = signed_post(url, name, key, body)?
-    try { r.with_header("accept", "application/json")? } catch { _ => fail broken("a header could not be written") }
+    try { r.with_header("accept", "application/json")? } catch { _ => fail bad_reply("a header could not be written") }
 }
 
 priv fn put_strings(mut w: std.json.Writer, name: str, items: [str]) {

@@ -28,8 +28,8 @@ pub fn on(mut m: Model, move msg: Msg) {
         .Say(text) => { let _ = m.chat.send(text) }
         .Stop => m.chat.stop()
         .Retry => m.chat.retry()
-        .Approve(ask) => m.chat.approve(ask)
-        .Deny(ask) => m.chat.deny(ask)
+        .Approve(ask) => { let _ = m.chat.approve(ask) }
+        .Deny(ask) => { let _ = m.chat.deny(ask) }
     }
 }
 

@@ -24,10 +24,12 @@ with a model name and a key.
 function as the reply grows. Each time, `part` is a `Recipe` with what has arrived so far:
 
 ```blood
-    let r: Recipe = pulse.object_live(pulse.anthropic("claude-opus-5-6", key), "A quick soup.", { part: Recipe =>
+    let soup: pulse.Answer<Recipe> = pulse.object_live(pulse.Agent { model: pulse.anthropic("claude-opus-5-6", key) }, "A quick soup.", { part: Recipe =>
         std.sys.Stdio.eprintln("${part.steps.len()} steps so far")
     })?
 ```
+
+The finished recipe is `soup.value`, and `soup.usage` says what it cost.
 
 The first `part` comes once every field without a default has arrived. Give a field a default to see partial
 values sooner.
@@ -46,7 +48,7 @@ moderate content or decide what needs approval. You write the questions as a str
 the question text:
 
 ```blood
-@derive(pulse.Questions)
+@derive(pulse.Decision)
 struct Triage {
     /// Which desk should answer?
     desk: pulse.Pick<Desk>
@@ -57,10 +59,11 @@ struct Triage {
 }
 ```
 
-One request answers all of them:
+One request answers all of them. `value` holds the answers, and `usage` what they cost:
 
 ```blood
-    let t: Triage = pulse.decide(pulse.typesafe("jev-latest", key), ticket)?
+    let asked: pulse.Answer<Triage> = pulse.decide(pulse.typesafe("jev-latest", key), ticket)?
+    let t = asked.value
     if t.refund.chance > 0.9 { "refunds" } else if t.desk.chance(t.desk.value) < 0.6 { "a person" } else { "${t.desk.value}" }
 ```
 
@@ -93,21 +96,26 @@ question, keep the texts whose vectors are close, then let a reranking model put
 To change existing images, put them in `ImageRequest.images`. Only OpenAI takes a `mask`, which marks the part
 that may change. With Gemini, describe the place in the prompt.
 
-If you ask for several images and the provider refuses some, you get the rest, and `Images.refused` says why.
-If a request fails for another reason, `pulse.image` fails, and you also lose the images that were finished.
+If you ask for several images and some cannot be made, you get the rest, and `Images.missing` says why. The
+kind of the failure is `.Output` when the provider refused to draw. `pulse.image` fails only when there is no
+image at all.
 
 OpenAI needs a `voice` for speech.
 
 ## Live voice
 
+**Live voice is experimental, and its API can change.** Your key and the sound travel over Blood's own TLS,
+which has had no outside audit. Its documentation says not to use it in production. `pulse.curl` cannot carry
+a live conversation. See [Transport](transport.md#why-libcurl).
+
 In a live conversation, sound goes both ways over one connection while the model listens, speaks and calls
-your tools. You send microphone audio with `hear` and handle what `next` returns:
+your tools. You send microphone audio with `send_audio` and handle what `next` returns:
 
 ```blood
     let talk = pulse.talk(pulse.openai("gpt-realtime-2.1", key), pulse.Voice { system: "Be brief.", tools: pulse.specs_of<Kit>() }, mut chat)?
     defer talk.hang_up()
     loop {
-        talk.hear(microphone())?
+        talk.send_audio(microphone())?
         match talk.next(mut chat, 20)? {
             .Audio(sound) => play(sound)
             .Interrupted => stop_playing()
@@ -127,8 +135,8 @@ your tools. You send microphone audio with `hear` and handle what `next` returns
 unless you set `Voice.input` and `Voice.output`. Keep sending audio when the user is silent, because the
 provider detects the end of a sentence by it.
 
-The program needs network capabilities and `http.HostLookup`, which `http.DnsLookup` provides. The connection
-uses Blood's own TLS, which has had no outside audit: see [Transport](transport.md#why-libcurl).
+The program needs network capabilities and `http.HostLookup`, which `http.DnsLookup` provides. An address
+without TLS works only for a server on the same computer.
 
 The words of both sides are added to the `Chat`, so you can continue the conversation as text with any
 provider. Differences from a text agent:
@@ -137,6 +145,7 @@ provider. Differences from a text agent:
 - A call cannot wait for a person's approval. Pulse refuses it and tells the model why.
 - When the user interrupts, the chat keeps only the part of the reply that was played. No provider says which
   words those were, so Pulse estimates from the length of the audio.
+- `gemini-live-1` cannot be given an earlier conversation. Start it with an empty `Chat`.
 
 To let a web page talk to the provider directly, `pulse.talk_secret` makes a short-lived key. Check who asks
 for it: whoever holds the key can spend your money. With an OpenAI key, the page can also change every setting

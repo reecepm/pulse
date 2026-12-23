@@ -8,11 +8,28 @@ pub fn failure_of(status: u16, code: str, message: str) -> Failure {
         else { .Rejected }
     Failure {
         kind
-        message: if message.len() > 0 { message.clone() } else if status == 0 { "The provider reported an error and gave no reason." } else { "The provider answered with status $status." }
+        message: if message.len() > 0 { printable(message) } else if status == 0 { "The provider reported an error and gave no reason." } else { "The provider answered with status $status." }
         retryable: kind is .RateLimited | .Server
         status
         code: code.clone()
     }
+}
+
+/// `text` with each character that steers a terminal or hides other text shown as its code, such as
+/// `<U+001B>`. Use it before you print what a model, a tool or a server wrote.
+pub fn printable(text: str, one_line: bool = false) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in text.replace("\r\n", "\n").chars() {
+        if !steers(c) || (!one_line && (c == '\n' || c == '\t')) { let _ = out.push_scalar(c); continue }
+        out.push_str("<U+")
+        out.push_hex(c.to_u64(), 4, .Upper)
+        out.push_str(">")
+    }
+    out.to_str() ?? ""
+}
+
+priv fn steers(c: u32) -> bool {
+    c < 0x20 || (c >= 0x7f && c <= 0x9f) || c == 0x61c || c == 0x200e || c == 0x200f || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)
 }
 
 /// Follows what the response's headers say about trying again.
@@ -49,11 +66,14 @@ priv fn what_broke(e: http.ClientError) -> str {
             .Tls { detail, .. } => "its certificate or TLS was not accepted ($detail)"
             .Dns { detail, .. } => "its address was not found ($detail)"
             .Timeout { .. } => "it took too long"
-            .Insecure => "plain HTTP is not allowed"
+            .Insecure => "plain HTTP is allowed only with `allow_http: true` in the settings of the client"
             .Connect { detail } | .Transport { detail } | .BodyRead { detail } => detail.clone()
-            _ => e.describe()
+            .InvalidUrl { .. } => "its address is not valid"
+            .InvalidHeader { .. } => "a header or the key holds characters that cannot be sent"
+            _ => "the request could not be sent"
         }
-        .Response { .. } => e.describe()
+        .Response { kind: .BodyTooLarge { max, .. }, .. } => "the answer is longer than $max bytes"
+        .Response { .. } => "the answer is not valid HTTP"
     }
 }
 

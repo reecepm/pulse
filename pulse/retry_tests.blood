@@ -1,0 +1,64 @@
+namespace pulse
+
+priv fn busy(after: Option<u64>) -> Failure { Failure { kind: .Server, message: "Busy", retryable: true, retry_after_ms: after } }
+
+test "each wait is about twice the one before, and stops growing" {
+    let seed: u64 = 7
+    for (tried, base) in [(0u64, 500u64), (1, 1000), (2, 2000), (3, 4000), (6, 32000), (60, 32000)] {
+        let wait = retry_wait(busy(.None), tried, mut seed) ?? 0
+        assert wait >= base * 3 / 4 && wait <= base * 5 / 4
+    }
+}
+
+test "a provider may ask for a wait of up to a minute" {
+    let seed: u64 = 7
+    assert retry_wait(busy(.Some(60000)), 0, mut seed) == .Some(60000)
+    assert retry_wait(busy(.Some(60001)), 0, mut seed) is .None
+    assert retry_wait(Failure { retryable: false, ..busy(.Some(1)) }, 0, mut seed) is .None
+}
+
+test "a provider's message cannot steer a terminal" {
+    assert failure_of(400, "", "bad\u{1b}[2J\r\u{9b}31m key\u{7f}\nline é").message == "bad<U+001B>[2J<U+000D><U+009B>31m key<U+007F>\nline é"
+}
+
+test "numbers that a provider made up do not stop the program" {
+    let most = Usage { input: 18446744073709551615, output: 18446744073709551615 }
+    assert most.plus(most) == most
+    assert Usage { input: 5, cache_read: 18446744073709551615, cache_write: 2 }.cost(Price { input: 1.0, cache_read: 0.0, cache_write: 0.0, output: 0.0 }) == 0.0
+    let huge = says("Hi").replace(r#""input_tokens":10"#, r#""input_tokens":18446744073709551615,"cache_read_input_tokens":18446744073709551615"#)
+    let (_, chat) = replay(huge, 1000)?
+    chat.user("More.")
+    assert chat.tokens() == 18446744073709551615
+    let far = events_of([r#"{"choices":[{"delta":{"tool_calls":[{"index":18446744073709551615,"id":"a","function":{"name":"roll_die","arguments":"{}"}}]}}]}"#, "[DONE]"])
+    assert (try replay_as(compatible("m", "k", "http://x/v1"), far, 1000)) is .Err(_)
+}
+
+test "text for a person shows what would hide in it" {
+    let sly = "ls\r\n\trm\u{202e}\u{2028}\u{2066}\u{61c}é✓"
+    assert printable(sly) == "ls\n\trm<U+202E><U+2028><U+2066><U+061C>é✓"
+    assert printable(sly, true) == "ls<U+000A><U+0009>rm<U+202E><U+2028><U+2066><U+061C>é✓"
+}
+
+test "an error does not repeat the address, which can hold a password" {
+    let url = "https://me:secret@example.com/v1"
+    let kinds: Vec<http.ClientError> = [
+        .Response { method: .Post, url: url.clone(), status: 200, headers: http.ClientHeaders.new(), body: [], kind: .BodyTooLarge { seen: 9, max: 8 } }
+        .Response { method: .Post, url: url.clone(), status: 200, headers: http.ClientHeaders.new(), body: [], kind: .Malformed { detail: url.clone() } }
+        .Request { method: .Post, url: url.clone(), kind: .InvalidUrl { detail: "bad url: $url" } }
+        .Request { method: .Post, url, kind: .TooManyRedirects { max: 1 } }
+    ]
+    assert [network_failure(e).message.clone() for e in kinds] == ["The connection to the provider failed: the answer is longer than 8 bytes.", "The connection to the provider failed: the answer is not valid HTTP.", "The connection to the provider failed: its address is not valid.", "The connection to the provider failed: the request could not be sent."]
+}
+
+test "no error repeats what steers a terminal, whoever wrote it" {
+    let sly = "no\u{1b}[2J"
+    let said: Vec<str> = [
+        mcp_refused(sly).message.clone()
+        mcp_unfit(sly).message.clone()
+        token_refused(400, r#"{"error":"x","error_description":"no\u001b[2J"}"#).message.clone()
+        token_refused(400, r#"{"error":"no\u001b[2J"}"#).message.clone()
+        copied_refusal("Host", 404, http.ClientHeaders.new(), std.bytes.of_str(sly)).message.clone()
+    ]
+    if (try whole(Reply { text: "", finish: .Refusal, usage: Usage {}, wasted: Usage {}, steps: 1, why: sly })) is .Err(f) { said.push(f.message.clone()) }
+    assert said.len() == 6 && said.all({ m => m.contains("no<U+001B>[2J") })
+}

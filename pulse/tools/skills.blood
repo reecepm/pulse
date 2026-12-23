@@ -47,7 +47,9 @@ priv fn read_skill(folder: str) -> Skill needs { std.sys.Fs } fails { BadCall } 
         std.sys.IoError { kind, .. } => fail BadCall { reason: "SKILL.md cannot be read ($kind)" }
         std.Malformed { .. } => fail BadCall { reason: "SKILL.md is not text" }
     }
-    let text = raw.replace("\r\n", "\n").trim()
+    let mark = "\u{feff}"
+    let bare: str = if raw.starts_with(mark) { raw[mark.len()..raw.len()].clone() } else { raw.clone() }
+    let text = bare.replace("\r\n", "\n").trim()
     if !text.starts_with("---\n") { fail BadCall { reason: "SKILL.md has to begin with a line of three dashes" } }
     let end = text.find("\n---") ?? fail BadCall { reason: "the front matter of SKILL.md needs a line of three dashes after it" }
     let front: str = text[4..(if end < 4 { 4 } else { end })].clone()

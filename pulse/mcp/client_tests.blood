@@ -125,3 +125,69 @@ test "an answer can come as a stream, after news about the work" {
         assert http.ClientStubCtrl.open_body_count() == 0
     }
 }
+
+test "a ping of the server is answered while a call waits, and its other questions are refused" {
+    let stream = "data: {\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":\"q\",\"method\":\"roots/list\"}\n\ndata: ${mcp_said("Found.")}\n\n"
+    let sse: Vec<(str, str)> = [("content-type", "text/event-stream")]
+    let hello = mcp_result(r#"{"protocolVersion":"2025-06-18"}"#)
+    provide { http.Client.Stub(mcp_stub([
+        mcp_turn("/mcp/1", 400, "")?, mcp_turn("/mcp/2", 200, hello, [("mcp-session-id", "s-1")])?, mcp_turn("/mcp/3", 202, "")?, mcp_turn("/mcp/4", 200, mcp_result(SHELF_TOOLS))?
+        mcp_turn("/mcp/5", 200, stream, sse)?, mcp_turn("/mcp/6", 202, "")?, mcp_turn("/mcp/7", 500, "")?
+    ])), McpTurns, std.sys.Clock.Fixed } {
+        let s = mcp_connect(shelf())?
+        defer s.close()
+        assert s.answer(find_book())?.text == "Found."
+        let sent = mcp_sent("/mcp")
+        assert sent.len() == 7
+        assert mcp_body(sent[5]) == r#"{"jsonrpc":"2.0","id":7,"result":{}}"# && sent[5].headers.get("mcp-session-id") is .Some("s-1")
+        assert mcp_body(sent[6]).starts_with(r#"{"jsonrpc":"2.0","id":"q","error":{"code":-32601"#)
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "an answer of more than 16 MB is refused, whole or as a stream" {
+    let sse: Vec<(str, str)> = [("content-type", "text/event-stream")]
+    let much = std.text.repeat("a", 17000000)
+    let news = std.text.repeat("data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"message\":\"${std.text.repeat("a", 1000000)}\"}}\n\n", 17)
+    provide { http.Client.Stub(mcp_stub([
+        mcp_turn("/mcp/1", 200, mcp_result(SHELF_TOOLS))?, mcp_turn("/mcp/2", 200, mcp_said(much))?
+        mcp_turn("/mcp/3", 200, "${news}data: ${mcp_said("Found.")}\n\n", sse)?
+    ])), McpTurns, std.sys.Clock.Fixed } {
+        let s = mcp_connect(shelf())?
+        defer s.close()
+        for _ in 0..2 { assert (try s.answer(find_book())) is .Err(e) && e.message.contains("longer than 16 MB") }
+        assert http.ClientStubCtrl.request_count() == 3 && http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+layer McpBySession: http.Client needs { http.Client } {
+    let both: std.sync.Latch = std.sync.Latch.new(2)
+    let hellos: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let body = mcp_body(req)
+        let session = req.headers.get("mcp-session-id") ?? "none"
+        let path: str = if body.contains("\"initialize\"") { "initialize/${hellos.fetch_add(1, .SeqCst) + 1}" } else if body.contains("\"tools/list\"") { "list/$session" } else if body.contains("\"tools/call\"") { "call/$session" } else { "note" }
+        if path == "call/s-1" {
+            both.count_down()
+            let _ = both.wait_timeout(std.time.seconds(5))
+        }
+        http.Client.open(http.ClientRequest { url: "https://shelf.test/$path", ..req.clone() })?
+    }
+    ..
+}
+
+test "calls at the same time that find the session forgotten greet the server once" {
+    let hello = mcp_result(r#"{"protocolVersion":"2025-11-25"}"#)
+    provide { http.Client.Stub(mcp_stub([
+        mcp_turn("/list/none", 400, "")?, mcp_turn("/initialize/1", 200, hello, [("mcp-session-id", "s-1")])?, mcp_turn("/initialize/2", 200, hello, [("mcp-session-id", "s-2")])?, mcp_turn("/initialize/3", 200, hello, [("mcp-session-id", "s-3")])?
+        mcp_turn("/note", 202, "")?, mcp_turn("/list/s-1", 200, mcp_result(SHELF_TOOLS))?, mcp_turn("/call/s-1", 404, "")?, mcp_turn("/call/s-2", 200, mcp_said("Done."))?, mcp_turn("/call/s-3", 200, mcp_said("Done."))?
+    ])), McpBySession, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let s = mcp_connect(shelf())?
+        defer s.close()
+        let (_, chat) = replay(two_calls(), 4096)?
+        let run = Run.new<AnyCall>()
+        run.answer_together(mut chat, chat.waiting(), { _ => () }, |c: AnyCall, i: ToolCall| -> Result<Output, ToolError> { try s.answer(c, i.key) })
+        assert mcp_sent("/initialize/1").len() == 1 && mcp_sent("/initialize/2").len() == 1 && mcp_sent("/initialize/3").len() == 0
+        assert mcp_sent("/call/s-1").len() == 2 && mcp_sent("/call/s-2").len() == 2
+    }
+}

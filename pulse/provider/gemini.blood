@@ -40,7 +40,7 @@ pub fn pulse.gemini.file_search(stores: Vec<str>) -> str { "{\"type\":\"file_sea
 
 priv fn gemini_post(p: Gemini, body: str) -> http.ClientRequest fails { Failure } {
     let vertex = p.token.len() > 0
-    with_headers(signed_post("${p.base_url}/interactions", if vertex { "authorization" } else { "x-goog-api-key" }, if vertex { "Bearer ${p.token}" } else { p.key.clone() }, body)?, p.headers)?
+    with_headers(signed_post(address(p.base_url, "/interactions"), if vertex { "authorization" } else { "x-goog-api-key" }, if vertex { "Bearer ${p.token}" } else { p.key.clone() }, body)?, p.headers)?
 }
 
 impl Provider for Gemini {
@@ -52,7 +52,7 @@ impl Provider for Gemini {
     }
 
     fn read(_p: Self, data: [u8], mut reply: Draft) fails { Failure } {
-        try { gemini_event(data, mut reply)? } catch { std.json.Bad { expected, .. } => fail broken("expected $expected"), _ => ? }
+        try { gemini_event(data, mut reply)? } catch { std.json.Bad { expected, .. } => fail bad_reply("expected $expected"), _ => ? }
     }
 
     fn refused(_p: Self, status: u16, headers: http.ClientHeaders, body: [u8]) -> Failure { copied_refusal("Gemini", status, headers, body) }
@@ -225,7 +225,7 @@ priv fn gemini_event(data: [u8], mut reply: Draft) fails { std.json.Bad, Failure
                 "completed" | "requires_action" => reply.end(if reply.has_calls() { .ToolCalls } else { .Stop })
                 "incomplete" => reply.end(.Length)
                 "failed" => gemini_failed(i, mut reply)?
-                "" | "in_progress" | "queued" => fail broken("it ended while still in progress")
+                "" | "in_progress" | "queued" => fail cut_off("it ended while still in progress")
                 _ => reply.end(.Other)
             }
         }
@@ -312,8 +312,8 @@ priv fn gemini_delta(d: std.json.Cursor, index: u64, mut reply: Draft) fails { s
 }
 
 priv fn gemini_usage(u: std.json.Cursor, mut out: Usage) fails { std.json.Bad } {
-    out.input = u.u64_or("total_input_tokens", 0)? + u.u64_or("total_tool_use_tokens", 0)?
+    out.input = std.u64.saturating_add(u.u64_or("total_input_tokens", 0)?, u.u64_or("total_tool_use_tokens", 0)?)
     out.cache_read = u.u64_or("total_cached_tokens", 0)?
     out.reasoning = u.u64_or("total_thought_tokens", 0)?
-    out.output = u.u64_or("total_output_tokens", 0)? + out.reasoning
+    out.output = std.u64.saturating_add(u.u64_or("total_output_tokens", 0)?, out.reasoning)
 }

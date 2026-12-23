@@ -32,6 +32,22 @@ priv fn message_text(m: Message) -> str {
 
 priv fn user_places(c: Chat) -> Vec<u64> { [i for i in 0..c.messages.len() if c.messages[i].role is .User && !stands_in(c, i)] }
 
+/// The last run stopped before its end and a step of it stays, so making the whole reply again would
+/// repeat what the tools did.
+priv fn broke_off(c: Chat) -> bool {
+    let n = c.messages.len()
+    while n > 0 && c.messages[n - 1].role is .System { n -= 1 }
+    if n == 0 { return false }
+    let last = c.messages[n - 1]
+    let asks = c.asking()
+    match last.role {
+        .Tool if last.finish is .None => true
+        .Assistant if last.finish is .Some(.Paused) => true
+        // Nothing of a reply runs while a call in it waits for a yes.
+        _ => c.waiting().len() > asks.len() && !asks.any({ h => !h.external })
+    }
+}
+
 priv struct Said {
     text: str = ""
     files: Vec<File> = []
@@ -47,6 +63,7 @@ priv fn take_said(mut c: Chat, s: Said) fails { BadPost } {
         let at = users[s.users_shown - 1]
         let repeated = s.users_shown == users.len() && said_same(c.messages[at], s) && (s.again || at + 1 == c.messages.len())
         if !repeated && !s.edited { fail stale_post() }
+        if repeated && s.again && broke_off(c) { return }
         c.back_to(at)
     }
     c.user_with(s.text, s.files)

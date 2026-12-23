@@ -5,36 +5,43 @@ priv const MOST_BYTES: u64 = 268435456
 
 priv fn ask_once<R>(request: http.ClientRequest, retries: u64, refused: (u16, http.ClientHeaders, [u8]) -> Failure, read: [u8] -> Result<R, Failure>) -> R needs { http.Client, std.sys.Clock } fails { Failure } {
     let out: Option<R> = .None
-    ask_many([request.clone()], 1, retries, { (s: u16, h: http.ClientHeaders, b: [u8]) -> Result<bool, Failure> => .Err(refused(s, h, b)) }, { (_: u64, b: [u8]) -> Result<bool, Failure> => match read(b) {
+    ask_many([request.clone()], 1, retries, refused, { (_: u64, b: [u8]) -> Result<bool, Failure> => match read(b) {
         .Ok(r) => { out = .Some(r); .Ok(true) }
         .Err(f) => .Err(f)
-    } })?
-    let .Some(r) = move out else { fail broken("nothing came back") }
+    } }, { (_: u64, why: Failure) -> Result<bool, Failure> => .Err(why.clone()) })?
+    let .Some(r) = move out else { fail bad_reply("nothing came back") }
     r
 }
 
-priv fn ask_many(requests: [http.ClientRequest], at_once: u64, retries: u64, refused: (u16, http.ClientHeaders, [u8]) -> Result<bool, Failure>, read: (u64, [u8]) -> Result<bool, Failure>) needs { http.Client, std.sys.Clock } fails { Failure } {
+/// `lost` hears of each request that gives nothing in the end, and its failure ends the work, once
+/// all that was sent with it is read.
+priv fn ask_many(requests: [http.ClientRequest], at_once: u64, retries: u64, refused: (u16, http.ClientHeaders, [u8]) -> Failure, read: (u64, [u8]) -> Result<bool, Failure>, lost: (u64, Failure) -> Result<bool, Failure>) needs { http.Client, std.sys.Clock } fails { Failure } {
     let left: Vec<u64> = [i for i in 0..requests.len()]
     let seed = std.sys.Clock.now()
     let tried: u64 = 0
     loop {
         let sent: Vec<http.ClientRequest> = []
-        for i in left { sent.push(requests[i].clone().with_timeout(PATIENT).with_max_response_bytes(MOST_BYTES)) }
+        for i in left { sent.push(requests[i].clone().with_timeout(DEFAULT_TIMEOUT).with_max_response_bytes(MOST_BYTES)) }
         let got: Vec<Result<http.ClientResponse, http.ClientError>> = if sent.len() == 1 { [try http.Client.execute(sent[0])] } else { http.Client.execute_all(sent, at_once) }
         let again: Vec<u64> = []
         let wait_ms: u64 = 0
+        let end: Option<Failure> = .None
         for n in 0..got.len() {
             let went: Result<bool, Failure> = match got[n] {
-                .Ok(r) => if r.status >= 200 && r.status < 300 { read(left[n], r.body) } else { refused(r.status, r.headers, r.body) }
+                .Ok(r) => if r.status >= 200 && r.status < 300 { as_final(read(left[n], r.body)) } else { .Err(refused(r.status, r.headers, r.body)) }
                 .Err(e) => .Err(network_failure(e))
             }
             if went is .Err(why) {
-                if tried >= retries { fail why }
-                let .Some(ms) = retry_wait(why, tried, mut seed) else { fail why }
-                wait_ms = std.num.max<u64>(wait_ms, ms)
-                again.push(left[n])
+                let ms: Option<u64> = if tried >= retries { .None } else { retry_wait(why, tried, mut seed) }
+                if ms is .Some(ms) {
+                    wait_ms = std.num.max<u64>(wait_ms, ms)
+                    again.push(left[n])
+                } else if lost(left[n], why) is .Err(f) {
+                    end = .Some(if end is .Some(first) { Failure { usage: first.usage.plus(f.usage), ..first.clone() } } else { f.clone() })
+                }
             }
         }
+        if end is .Some(f) { fail f }
         if again.len() == 0 { return }
         left = again
         tried += 1
@@ -42,11 +49,16 @@ priv fn ask_many(requests: [http.ClientRequest], at_once: u64, retries: u64, ref
     }
 }
 
+/// A reply that came whole is paid for, so the request is not sent again when it cannot be read.
+priv fn as_final<T>(move r: Result<T, Failure>) -> Result<T, Failure> {
+    match move r { .Ok(x) => .Ok(x), .Err(f) => .Err(Failure { retryable: false, ..f }) }
+}
+
 @derive(Copy)
 priv enum Took { Nothing, Shown, Whole }
 
 priv fn follow(request: http.ClientRequest, retries: u64, refused: (u16, http.ClientHeaders, [u8]) -> Failure, take: (Option<http.ClientHeaders>, [u8]) -> Result<Took, Failure>) needs { http.Client, std.sys.Clock } fails { Failure } {
-    let ready = request.clone().with_timeout(PATIENT).with_max_response_bytes(MOST_BYTES)
+    let ready = request.clone().with_timeout(DEFAULT_TIMEOUT).with_max_response_bytes(MOST_BYTES)
     let seed = std.sys.Clock.now()
     let tried: u64 = 0
     let shown = false
@@ -78,8 +90,8 @@ priv fn follow_once(request: http.ClientRequest, mut shown: bool, refused: (u16,
             .Err(e) => fail network_failure(e)
         }
         if !good {
-            if refusal.len() < 65536 { refusal.push_bytes(chunk.data) }
-            if chunk.done { fail refused(status, headers, refusal) }
+            refusal.push_bytes(chunk.data)
+            if chunk.done || refusal.len() >= MOST_REFUSAL { fail refused(status, headers, refusal) }
             continue
         }
         if chunk.data.len() > 0 {
@@ -90,8 +102,8 @@ priv fn follow_once(request: http.ClientRequest, mut shown: bool, refused: (u16,
             }
         }
         if chunk.done {
-            if took(take(.None, []))? is .Whole { return }
-            fail broken("the connection closed early")
+            if took(as_final(take(.None, [])))? is .Whole { return }
+            fail cut_off("the connection closed early")
         }
     }
 }

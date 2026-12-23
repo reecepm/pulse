@@ -81,13 +81,15 @@ priv fn chat_say(key: u64, move text: str, mut reply: Draft) fails { Failure } {
 /// a new id and a name begins another call.
 priv fn chat_call(call: std.json.Cursor, mut reply: Draft) fails { std.json.Bad, Failure } {
     let f = call.field("function")?
-    let key = FIRST_CALL + (call.opt_u64("index")? ?? reply.blocks.len())
+    let index = call.opt_u64("index")? ?? reply.blocks.len()
+    if index >= SAME_INDEX { fail bad_reply("a tool call has the index $index") }
+    let key = FIRST_CALL + index
     let name = f.str_or("name", "")?
     let id = call.str_or("id", "")?
     while reply.has(key + SAME_INDEX) { key += SAME_INDEX }
     if name != "" && id != "" && reply.blocks.any({ b => b.key == key && b.id != id }) { key += SAME_INDEX }
     if !reply.has(key) {
-        if name == "" { fail broken("a tool call has no name") }
+        if name == "" { fail bad_reply("a tool call has no name") }
         reply.close_calls()
         reply.open_call(key, id, name)
     }

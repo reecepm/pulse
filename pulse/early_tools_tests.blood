@@ -10,13 +10,16 @@ priv enum Library {
     /// Prints it all.
     @pulse.Tools(alone: true)
     Print
+    /// Reads the whole library.
+    @pulse.Tools(alone: true, early: true)
+    Inventory
 }
 
 priv fn wants(names: Vec<str>, stop: str) -> str {
     let out: Vec<str> = [r#"{"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}"#]
     for i in 0..names.len() {
         out.push("{\"type\":\"content_block_start\",\"index\":$i,\"content_block\":{\"type\":\"tool_use\",\"id\":\"c$i\",\"name\":\"${names[i]}\",\"input\":{}}}")
-        if names[i] != "print" { out.push("{\"type\":\"content_block_delta\",\"index\":$i,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"page\\\":$i}\"}}") }
+        if names[i] != "print" && names[i] != "inventory" { out.push("{\"type\":\"content_block_delta\",\"index\":$i,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"page\\\":$i}\"}}") }
         out.push("{\"type\":\"content_block_stop\",\"index\":$i}")
     }
     if stop.len() > 0 { out.push("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"$stop\"},\"usage\":{\"output_tokens\":5}}"); out.push(r#"{"type":"message_stop"}"#) }
@@ -30,7 +33,7 @@ priv fn desk_run(mut chat: Chat, count: std.sync.Atomic<u64>) -> Reply needs { h
         match call {
             .Read { page } => if page == 1 { .Err(ToolError { message: "No page 1." }) } else { .Ok("read $page") }
             .Write { page } => .Ok("wrote $page")
-            .Print => .Ok("printed")
+            .Print | .Inventory => .Ok("printed")
         }
     })?
 }
@@ -64,8 +67,49 @@ test "a reply that is cut off keeps no result of a call that started early" {
             let count: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
             let chat = Chat.new()
             let out = try desk_run(mut chat, count)
-            assert chat.messages.len() == 1 && count.load(.SeqCst) == 1
+            assert !chat.messages.any({ m => m.role is .Tool || m.parts.any({ p => p is .Call { .. } }) }) && count.load(.SeqCst) == 1
             assert (out is .Err(_)) == (stop == "")
         }
+    }
+}
+
+test "a tool that runs alone starts when the ones before it are done" {
+    provide { http.Client.Stub(replies([wants(["write", "print", "write"], "tool_use"), says("Done.")])), Steps.Counted, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let printed: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        let together: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        let chat = Chat.new()
+        chat.user("Go.")
+        let _ = run_parallel(claude(), mut chat, { _ => () }, |call: Library, _: ToolCall| -> Result<str, ToolError> {
+            if call is .Print { let _ = printed.fetch_add(1, .SeqCst) }
+            let was = if call is .Write { page: 0 } { 0u64 } else { 1u64 }
+            for _ in 0..3000000 { if printed.load(.SeqCst) != was { let _ = together.fetch_add(1, .SeqCst); break } }
+            .Ok("")
+        })?
+        assert printed.load(.SeqCst) == 1 && together.load(.SeqCst) == 0
+    }
+}
+
+test "a call starts early only when tools may be used, and never one that runs alone" {
+    let mute = Agent<Anthropic> { choice: .None, ..claude() }
+    for (agent, name) in [(claude(), "inventory"), (mute, "read")] {
+        provide { http.Client.Stub(replies([wants([name.clone()], "")])), Steps.Counted, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+            let count: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+            let chat = Chat.new()
+            chat.user("Go.")
+            assert (try run_parallel(agent, mut chat, { _ => () }, |_: Library, _: ToolCall| -> Result<str, ToolError> { let _ = count.fetch_add(1, .SeqCst); .Ok("") })) is .Err(_)
+            assert count.load(.SeqCst) == 0
+        }
+    }
+}
+
+test "a call that started early has the key that it has in the stored chat" {
+    provide { http.Client.Stub(replies([wants(["read"], "tool_use"), says("Done.")])), Steps.Counted, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let chat = Chat.new()
+        chat.user("Go.")
+        let _ = run_parallel(claude(), mut chat, { _ => () }, |_: Library, info: ToolCall| -> Result<str, ToolError> { .Ok(info.key.clone()) })?
+        let .Result { output, .. } = chat.messages[2].parts[0] else { assert false; return }
+        let key = output.clone()
+        chat.messages.truncate(2)
+        assert key == chat.waiting()[0].key
     }
 }

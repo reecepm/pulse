@@ -38,3 +38,12 @@ fn shelf_login(token: str, refresh: str) -> McpLogin {
 }
 
 fn door_gives(token: str, refresh: str) -> str { "{\"access_token\":\"$token\",\"token_type\":\"Bearer\",\"expires_in\":600,\"refresh_token\":\"$refresh\"}" }
+
+fn two_calls() -> str {
+    events_of([
+        r#"{"type":"message_start","message":{"usage":{"input_tokens":1,"output_tokens":1}}}"#
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_01test","name":"find","input":{}}}"#, r#"{"type":"content_block_stop","index":0}"#
+        r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_02test","name":"lend","input":{}}}"#, r#"{"type":"content_block_stop","index":1}"#
+        r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":2}}"#, r#"{"type":"message_stop"}"#
+    ])
+}

@@ -1,0 +1,34 @@
+namespace pulse.curl
+
+fn server_hello(minor: u8) -> Vec<u8> {
+    let out: Vec<u8> = [22, 3, minor, 0, 49, 2, 0, 0, 45, 3, minor]
+    for _ in 0..32 { out.push(7) }
+    for b in [0u8, 0xc0, 0x14, 0, 0, 5, 0xff, 1, 0, 1, 0] { out.push(b) }
+    out
+}
+
+fn answer_hello(at: std.os.Fd, minor: u8) -> Vec<u8> needs { std.sys.Net } {
+    let fd = std.sys.Net.accept(at) ?? return []
+    let heard = std.bytes.Bytes.new()
+    let _ = try std.sys.Net.recv_upto(fd, mut heard, 65536)
+    let _ = try std.sys.Net.send(fd, server_hello(minor))
+    while (std.sys.Net.recv_upto(fd, mut heard, 65536) ?? 0) > 0 {}
+    std.sys.Net.close_quiet(move fd)
+    std.bytes.Bytes.into_vec(move heard)
+}
+
+test "a server that speaks only TLS 1.0 or 1.1 is refused and gets no key" {
+    provide { Curl, Client.Curl(Config {}), std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let l = listener()?
+        defer std.sys.Net.close_quiet(move l)
+        let timeout = http.ClientTimeout { connect_ms: 2000, ..within(2000, 2000) }
+        let req = http.ClientRequest.post(url_of(l, "/v1")?.replace("http://127.0.0.1", "https://localhost")).with_header("x-api-key", "sk-secret")?.with_timeout(timeout)
+        for minor in [1u8, 2] {
+            let (got, heard) = all { try http.Client.execute(req), answer_hello(l, minor) }
+            assert got is .Err(.Request { kind: .Tls { kind: .Handshake, .. }, .. })
+            let protocol_version_alert: [u8] = [2, 70]
+            assert heard[heard.len() - 2..] == protocol_version_alert
+            assert !std.text.from_utf8_lossy(heard).contains("sk-secret")
+        }
+    }
+}

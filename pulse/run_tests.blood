@@ -41,7 +41,7 @@ test "a chat stored with a call waiting goes on in a new run" {
     let run = Run.new<Kit>()
     let step = run.next(agent, mut later)?
     assert step is .Tools(waiting) && waiting.len() == 1 && waiting[0].decode<Kit>()? == Kit.RollDie
-    later.answer("t1", "4")
+    later.answer("t1", "4")?
     assert run.next(agent, mut later)? is .Emit(.CallResult { output: "4", .. })
     assert run.next(agent, mut later)? is .Send(_)
 }
@@ -70,11 +70,11 @@ test "an overloaded provider is asked again, and a bad key is not" {
     let overloaded = http.StubRoute.text(.Post, .Exact("/1"), 529, r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#)
     let config = http.ClientStubConfig.empty().with_route(overloaded).with_route(http.StubRoute.text(.Post, .Exact("/2"), 200, says("Hi")))
     provide { http.Client.Stub(config), Steps.Counted, std.sys.Clock.Fixed } {
-        assert text(anthropic("claude-opus-5-6", "k"), "Hi")? == "Hi"
+        assert text(Agent { model: anthropic("claude-opus-5-6", "k") }, "Hi")?.text == "Hi"
     }
     let refused = http.ClientStubConfig.empty().with_route(http.StubRoute.text(.Post, .Exact("/1"), 401, r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#))
     provide { http.Client.Stub(refused), Steps.Counted, std.sys.Clock.Fixed } {
-        let out = try text(anthropic("claude-opus-5-6", "k"), "Hi")
+        let out = try text(Agent { model: anthropic("claude-opus-5-6", "k") }, "Hi")
         assert out == .Err(Failure { kind: .Auth, message: "invalid x-api-key", status: 401, code: "authentication_error" })
         assert http.ClientStubCtrl.request_count() == 1
     }
@@ -89,8 +89,8 @@ struct Recipe {
 
 test "an object comes back typed" {
     provide { http.Client.Stub(replies([says(r#"{"name":"Soup","minutes":20}"#)])), Steps.Counted, std.sys.Clock.Fixed } {
-        let r: Recipe = object(anthropic("claude-opus-5-6", "k"), "Soup?")?
-        assert r == Recipe { name: "Soup", minutes: 20 }
+        let r: Answer<Recipe> = object(Agent { model: anthropic("claude-opus-5-6", "k") }, "Soup?")?
+        assert r.value == Recipe { name: "Soup", minutes: 20 } && r.usage.output > 0
         assert http.ClientStubCtrl.requests()[0].body is .Json(body) && body.contains(r#""output_config":{"format":{"type":"json_schema","schema":{"type":"object""#)
     }
 }
@@ -116,5 +116,89 @@ test "a run counts the tokens of a model that gave up as wasted" {
             let reply = run(claude(), mut chat, { _ => () }, { (_: NoTools, _: ToolCall) -> Result<str, ToolError> => .Ok("") })?
             assert reply.wasted == Usage { input: 540, cache_read: 40, output: 70 } && reply.usage.output > 0
         }
+    }
+}
+
+priv fn cut_short() -> str {
+    let body = says("Hello")
+    body[0..body.len() - 40].clone()
+}
+
+test "a reply that broke off is asked for again when nobody saw it" {
+    provide { http.Client.Stub(replies([cut_short(), says("Hello again")])), Steps.Counted, std.sys.Clock.Fixed } {
+        assert text(claude(), "Hi")?.text == "Hello again"
+    }
+    provide { http.Client.Stub(replies([says("{\"name\":\"So").replace("end_turn", "schema_enforcement_failed"), says(r#"{"name":"Soup","minutes":20}"#)])), Steps.Counted, std.sys.Clock.Fixed } {
+        let r: Answer<Recipe> = object(claude(), "Soup?")?
+        assert r.value.name == "Soup" && r.wasted.output > 0
+    }
+}
+
+test "an answer that does not fit its type says what it cost" {
+    provide { http.Client.Stub(replies([says("{}")])), Steps.Counted, std.sys.Clock.Fixed } {
+        let out: Result<Answer<Recipe>, Failure> = try object(claude(), "Soup?")
+        assert out is .Err(Failure { kind: .Output, usage: Usage { input: 10, output: 5, .. }, .. })
+    }
+}
+
+test "an event that cannot be read is not bought again" {
+    let garbled = says("Hello").replace("\"text\":\"Hello\"", "\"text\":7")
+    provide { http.Client.Stub(replies([garbled, says("Hello")])), Steps.Counted, std.sys.Clock.Fixed } {
+        assert (try text(claude(), "Hi")) is .Err(Failure { kind: .Network, usage: Usage { input: 10, .. }, .. })
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "a chat with a call that waits says how to go on" {
+    let chat = replay(calls("t1", "roll_die", ""), 64)?.1
+    provide { http.Client.Stub(replies([])), Steps.Counted, std.sys.Clock.Fixed } {
+        assert (try reply(claude(), mut chat, { _ => () })) is .Err(f) && f.kind == .Rejected && f.message.contains("`pulse.run`")
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "a refusal without a reason is still a refusal, and says what it cost" {
+    let body = says("no").replace(r#"{"stop_reason":"end_turn"}"#, r#"{"stop_reason":"refusal","stop_details":{"type":"refusal","category":null,"explanation":null}}"#)
+    provide { http.Client.Stub(replies([body])), Steps.Counted, std.sys.Clock.Fixed } {
+        assert (try text(claude(), "Hi")) is .Err(Failure { kind: .Output, usage: Usage { input: 10, output: 5, .. }, .. })
+    }
+}
+
+test "a run that fails says what it had cost" {
+    provide { http.Client.Stub(replies([calls("t1", "roll_die", ""), cut_short()])), Steps.Counted, std.sys.Clock.Fixed } {
+        let chat = Chat.new()
+        chat.user("Go.")
+        let out = try run(claude(), mut chat, { _ => () }, { (_: Kit, _: ToolCall) -> Result<str, ToolError> => .Ok("4") })
+        assert out is .Err(f) && f.usage.input == 130 && f.usage.cache_read == 100
+    }
+}
+
+layer Body.Endless: http.Client needs { http.Client } {
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let chunk = http.Client.read_body(mut handle, max_bytes)?
+        assert chunk.data.len() > 0
+        http.ClientBodyChunk { data: chunk.data, done: false }
+    }
+    ..
+}
+
+test "a reply that is whole is not read on" {
+    provide { http.Client.Stub(replies([calls("t1", "roll_die", ""), says("Four.")])), Steps.Counted, Body.Endless, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let chat = Chat.new()
+        chat.user("Go.")
+        assert run(claude(), mut chat, { _ => () }, { (_: Kit, _: ToolCall) -> Result<str, ToolError> => .Ok("4") })?.text == "Four."
+    }
+}
+
+test "the agent's timeout goes with each request" {
+    let agent = Agent<Anthropic> { timeout: http.ClientTimeout { total_ms: 1234, ..DEFAULT_TIMEOUT }, ..claude() }
+    let chat = Chat.new()
+    chat.user("Go.")
+    let r = Run.new<Kit>()
+    assert r.next(agent, mut chat)? is .Send(request) && request.timeout.total_ms == 1234
+    assert claude().timeout.idle_ms == 300000
+    provide { http.Client.Stub(answered_in_turn([(200, "{}")])), Steps.Counted, std.sys.Clock.Fixed } {
+        assert (try embed(openai("m", "k"), ["a"])) is .Err(_)
+        assert http.ClientStubCtrl.requests()[0].timeout == DEFAULT_TIMEOUT
     }
 }

@@ -6,7 +6,7 @@ enum Desk { Billing, Technical, Sales }
 @derive(std.Json, Eq, Show, pulse.Schema)
 enum Anger { Calm, Annoyed, Furious }
 
-@derive(pulse.Questions)
+@derive(pulse.Decision)
 struct Triage {
     /// Which desk should answer?
     desk: pulse.Pick<Desk>
@@ -17,21 +17,22 @@ struct Triage {
 }
 
 fn sort_ticket(key: str, ticket: str) -> str needs { http.Client, std.sys.Clock } fails { pulse.Failure } {
-    let t: Triage = pulse.decide(pulse.typesafe("jev-latest", key), ticket)?
+    let asked: pulse.Answer<Triage> = pulse.decide(pulse.typesafe("jev-latest", key), ticket)?
+    let t = asked.value
     if t.refund.chance > 0.9 { "refunds" } else if t.desk.chance(t.desk.value) < 0.6 { "a person" } else { "${t.desk.value}" }
 }
 
 fn live_recipe(key: str) -> Recipe needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { pulse.Failure } {
-    let r: Recipe = pulse.object_live(pulse.anthropic("claude-opus-5-6", key), "A quick soup.", { part: Recipe =>
+    let soup: pulse.Answer<Recipe> = pulse.object_live(pulse.Agent { model: pulse.anthropic("claude-opus-5-6", key) }, "A quick soup.", { part: Recipe =>
         std.sys.Stdio.eprintln("${part.steps.len()} steps so far")
     })?
-    r
+    soup.value
 }
 
 fn receipt(key: str, photo: [u8]) -> pulse.Reply needs { http.Client, std.sys.Clock } fails { pulse.Failure } {
     let chat = pulse.Chat.new()
     chat.user_with("What did I pay?", [pulse.File.of("image/jpeg", photo)])
-    pulse.run(pulse.Agent { model: pulse.openai("gpt-6.3-astra", key) }, mut chat, { _ => () }, { _: pulse.NoTools, _ => .Ok("") })?
+    pulse.reply(pulse.Agent { model: pulse.openai("gpt-6.3-astra", key) }, mut chat, { _ => () })?
 }
 
 fn searching(key: str) -> pulse.Anthropic {
@@ -76,6 +77,13 @@ fn pay_with_care(key: str, mut chat: pulse.Chat) -> pulse.Reply needs { http.Cli
         .Balance { .. } => .Ok("812.40")
         .Pay { to, .. } => .Ok("Paid $to under the key ${made.key}.")
     } })?
+}
+
+fn resume(key: str, file: str) -> pulse.Reply needs { http.Client, std.sys.Clock, std.sys.Fs } fails { pulse.Failure, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let chat = std.json.decode<pulse.Chat>(std.sys.Fs.read_text(file)?)?
+    let went = try pay_with_care(key, mut chat)
+    std.sys.Fs.write(file, std.bytes.of_str(std.json.encode(chat)))?
+    went?
 }
 
 fn own_loop(key: str, mut chat: pulse.Chat) -> pulse.Reply needs { http.Client, std.sys.Clock } fails { pulse.Failure } {
@@ -142,10 +150,9 @@ fn with_skills(key: str, mut chat: pulse.Chat) -> pulse.Reply needs { http.Clien
 }
 
 fn for_a_page(key: str, body: str, mut chat: pulse.Chat, write: str -> ()) needs { http.Client, std.sys.Clock } fails { pulse.Failure, pulse.BadPost } {
-    chat.take_ui(body)?
-    let page = pulse.UiStream.new(chat)
+    let page = chat.take_ui(body)?
     write(page.start())
-    let reply = pulse.run(pulse.Agent { model: pulse.anthropic("claude-opus-5-6", key) }, mut chat, { e => write(page.event(e)) }, { _: pulse.NoTools, _ => .Ok("") })?
+    let reply = pulse.reply(pulse.Agent { model: pulse.anthropic("claude-opus-5-6", key) }, mut chat, { e => write(page.event(e)) })?
     write(page.finish(chat, reply))
 }
 
@@ -156,7 +163,7 @@ fn phone(key: str, microphone: () -> Vec<u8>, play: [u8] -> (), stop_playing: ()
     let talk = pulse.talk(pulse.openai("gpt-realtime-2.1", key), pulse.Voice { system: "Be brief.", tools: pulse.specs_of<Kit>() }, mut chat)?
     defer talk.hang_up()
     loop {
-        talk.hear(microphone())?
+        talk.send_audio(microphone())?
         match talk.next(mut chat, 20)? {
             .Audio(sound) => play(sound)
             .Interrupted => stop_playing()
@@ -185,6 +192,7 @@ fn everything_else(key: str) needs { std.sys.Host, http.Client } fails { pulse.F
     chat.user("Pay Ada 90 euros.")
     std.sys.Stdio.eprintln(pay_with_care(key, mut chat)?.text)
     for h in chat.asking() { std.sys.Stdio.eprintln(h.why) }
+    std.sys.Stdio.eprintln(try { resume(key, "chat.json")?.text } catch { pulse.Failure { message, .. } => message, _ => "no such chat" })
     std.sys.Stdio.eprintln(own_loop(key, mut chat)?.text)
     std.sys.Stdio.eprintln(try { with_mcp(key, "", mut chat)?.text } catch { pulse.Failure { message, .. } => message, _ => "bad token" })
     std.sys.Stdio.eprintln(try { signed_in(key, mut chat, { url => url.clone() }, { _ => () })?.text } catch { pulse.Failure { message, .. } => message })

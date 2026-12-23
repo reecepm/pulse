@@ -56,6 +56,8 @@ pub struct Message {
     pub tokens: u64 = 0
     /// Of the system prompt and the tools. Claude takes its reasoning back only with the same ones.
     pub prompt_hash: str = ""
+    /// Why the model stopped. Only a message from the model has it.
+    pub finish: Option<Finish> = .None
 }
 
 @derive(std.Json, Eq, Show)
@@ -98,7 +100,7 @@ pub fn Chat.user(mut c: Chat, text: str) { c.user_with(text, []) }
 
 pub fn Chat.user_with(mut c: Chat, text: str, files: Vec<File>) {
     for call in c.waiting() {
-        c.refuse(call.id, "The user replied before this ran.")
+        settle_call(mut c, call.id, "The user replied before this ran.", true, [])
     }
     let parts: Vec<Part> = []
     for f in files { parts.push(.File { file: f.clone() }) }
@@ -143,15 +145,26 @@ priv fn Chat.answered(c: Chat, from: u64, want: str) -> bool {
     false
 }
 
-/// An `id` that is not waiting is ignored.
-pub fn Chat.answer(mut c: Chat, id: str, output: str) { c.settle(id, output, false, []) }
+/// Gives a call its result. `call` is `ToolCall.id`. For a call that waits for a person, use
+/// `Chat.approve`, `Chat.deny` or `Chat.respond` with its `Hold.id`.
+pub fn Chat.answer(mut c: Chat, call: str, output: str) fails { NotWaiting } { c.answer_with(call, Output { text: output.clone() })? }
 
-pub fn Chat.answer_with(mut c: Chat, id: str, output: Output) { c.settle(id, output.text, false, output.files) }
+pub fn Chat.answer_with(mut c: Chat, call: str, output: Output) fails { NotWaiting } {
+    c.must_wait(call)?
+    settle_call(mut c, call, output.text, false, output.files)
+}
 
 /// `why` is for the model to read.
-pub fn Chat.refuse(mut c: Chat, id: str, why: str) { c.settle(id, why, true, []) }
+pub fn Chat.refuse(mut c: Chat, call: str, why: str) fails { NotWaiting } {
+    c.must_wait(call)?
+    settle_call(mut c, call, why, true, [])
+}
 
-priv fn Chat.settle(mut c: Chat, id: str, output: str, failed: bool, files: [File]) {
+priv fn Chat.must_wait(c: Chat, call: str) fails { NotWaiting } {
+    if !c.waiting().any({ w => w.id == call }) { fail NotWaiting { id: call.clone() } }
+}
+
+priv fn settle_call(mut c: Chat, id: str, output: str, failed: bool, files: [File]) {
     let name: Option<str> = .None
     for call in c.waiting() {
         if call.id == id { name = .Some(call.name.clone()) }
@@ -175,20 +188,21 @@ priv fn Chat.settle(mut c: Chat, id: str, output: str, failed: bool, files: [Fil
 /// `""` when the user or a tool spoke last.
 pub fn Chat.text(c: Chat) -> str {
     let out: str = ""
-    let n = c.messages.len()
-    if n > 0 && c.messages[n - 1].role is .Assistant {
-        for part in c.messages[n - 1].parts {
-            if part is .Text { text, .. } { out.push(text) }
-        }
-    }
+    for m in c.last_reply() { for part in m.parts { if part is .Text { text, .. } { out.push(text) } } }
     out
+}
+
+/// More than one message when the provider paused and went on.
+priv fn Chat.last_reply(c: Chat) -> [Message] {
+    let at = c.messages.len()
+    while at > 0 && c.messages[at - 1].role is .Assistant { at -= 1 }
+    c.messages[at..c.messages.len()]
 }
 
 pub fn Chat.sources(c: Chat) -> Vec<Source> {
     let out: Vec<Source> = []
-    let n = c.messages.len()
-    if n > 0 && c.messages[n - 1].role is .Assistant {
-        for part in c.messages[n - 1].parts {
+    for m in c.last_reply() {
+        for part in m.parts {
             if part is .Text { sources, .. } { for s in sources { if !out.contains(s) { out.push(s.clone()) } } }
         }
     }
@@ -207,11 +221,11 @@ pub struct Usage {
 
 pub fn Usage.plus(a: Usage, b: Usage) -> Usage {
     Usage {
-        input: a.input + b.input
-        cache_read: a.cache_read + b.cache_read
-        cache_write: a.cache_write + b.cache_write
-        output: a.output + b.output
-        reasoning: a.reasoning + b.reasoning
+        input: std.u64.saturating_add(a.input, b.input)
+        cache_read: std.u64.saturating_add(a.cache_read, b.cache_read)
+        cache_write: std.u64.saturating_add(a.cache_write, b.cache_write)
+        output: std.u64.saturating_add(a.output, b.output)
+        reasoning: std.u64.saturating_add(a.reasoning, b.reasoning)
     }
 }
 
@@ -220,8 +234,7 @@ pub fn Usage.plus(a: Usage, b: Usage) -> Usage {
 pub struct Price { pub input: f64, pub cache_read: f64, pub cache_write: f64, pub output: f64 }
 
 pub fn Usage.cost(u: Usage, price: Price) -> f64 {
-    let cached = u.cache_read + u.cache_write
-    let fresh = if u.input > cached { u.input - cached } else { 0 }
+    let fresh = std.u64.saturating_sub(std.u64.saturating_sub(u.input, u.cache_read), u.cache_write)
     (fresh.to_f64() * price.input
         + u.cache_read.to_f64() * price.cache_read
         + u.cache_write.to_f64() * price.cache_write

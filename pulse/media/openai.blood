@@ -4,6 +4,7 @@ impl ImageProvider for OpenAI {
     fn images_per_request(_p: Self) -> u64 { 10 }
 
     fn request(p: Self, want: ImageRequest) -> http.ClientRequest fails { Failure } {
+        if want.mask is .Some(_) && want.images.len() == 0 { fail Failure { kind: .Rejected, message: "A mask needs the picture that it belongs to, in `images`." } }
         let w = std.json.Writer.new()
         w.begin_object()
         w.field_str("model", p.model)
@@ -21,7 +22,7 @@ impl ImageProvider for OpenAI {
         w.field_u64("n", want.count)
         if want.size.len() > 0 { w.field_str("size", want.size) } else if want.ratio.len() > 0 { w.field_str("size", size_of(want.ratio)?) }
         if want.media_type.len() > 0 { w.field_str("output_format", want.media_type.replace("image/", "")) }
-        with_headers(finished_post(move w, p.extra, "${p.base_url}/images/${if want.images.len() > 0 { "edits" } else { "generations" }}", p.key)?, p.headers)?
+        with_headers(finished_post(move w, p.extra, address(p.base_url, if want.images.len() > 0 { "/images/edits" } else { "/images/generations" }), p.key)?, p.headers)?
     }
 
     fn read(_p: Self, want: ImageRequest, body: [u8]) -> Images fails { Failure } {
@@ -36,9 +37,9 @@ impl ImageProvider for OpenAI {
                 let f = File { media_type: media.clone(), data: x.str_or("b64_json", "")?, url: x.str_or("url", "")? }
                 if f.data.len() + f.url.len() > 0 { out.files.push(f) }
             }
-            if out.files.len() == 0 { fail broken("it holds no picture") }
+            if out.files.len() == 0 { fail bad_reply("it holds no picture") }
             out
-        } catch { std.json.Bad { expected, .. } => fail broken("expected $expected"), _ => ? }
+        } catch { std.json.Bad { expected, .. } => fail bad_reply("expected $expected"), _ => ? }
     }
 
     fn refused(p: Self, status: u16, headers: http.ClientHeaders, body: [u8]) -> Failure {
@@ -92,7 +93,7 @@ impl SpeechProvider for OpenAI {
         }
         if want.speed > 0.0 { w.field_f64("speed", want.speed) }
         if want.style.len() > 0 { w.field_str("instructions", want.style) }
-        with_headers(finished_post(move w, p.extra, "${p.base_url}/audio/speech", p.key)?, p.headers)?
+        with_headers(finished_post(move w, p.extra, address(p.base_url, "/audio/speech"), p.key)?, p.headers)?
     }
 
     fn began(_p: Self, want: SpeechRequest, headers: http.ClientHeaders, mut out: SpeechDraft) {
@@ -119,8 +120,9 @@ impl TranscriptProvider for OpenAI {
         if want.speakers && !diarize { fail Failure { kind: .Rejected, message: "${p.model} cannot tell speakers apart. gpt-4o-transcribe-diarize can." } }
         if want.timestamps && !whisper && !diarize { fail Failure { kind: .Rejected, message: "${p.model} gives no times. whisper-1 does." } }
         if older && want.keywords.len() > 0 { fail Failure { kind: .Rejected, message: "${p.model} takes no keywords." } }
+        if older && want.languages.len() > 1 { fail Failure { kind: .Rejected, message: "${p.model} takes one language." } }
         let .Some(audio) = f.bytes() else { fail cannot_send(f, "OpenAI", "base64 data") }
-        let mark = "pulse-${fingerprint([p.model.clone(), "${f.data.len()}", f.data[0..std.num.min<u64>(f.data.len(), 256)].clone()])}"
+        let mark = "pulse-${fingerprint([p.model.clone(), f.data.clone()])}"
         let form = std.bytes.Bytes.new()
         form_field(mut form, mark, "model", p.model)
         for l in want.languages { form_field(mut form, mark, if older { "language" } else { "languages[]" }, l) }
@@ -137,8 +139,8 @@ impl TranscriptProvider for OpenAI {
         form.push_str("--$mark\r\ncontent-disposition: form-data; name=\"file\"; filename=\"audio.$ending\"\r\ncontent-type: ${f.media_type}\r\n\r\n")
         form.push_bytes(audio)
         form.push_str("\r\n--$mark--\r\n")
-        let post = with_headers(json_post("${p.base_url}/audio/transcriptions", "authorization", "Bearer ${p.key}", "")?, p.headers)?
-        try { post.with_bytes_body(form.view_of().to_vec()).with_header("content-type", "multipart/form-data; boundary=$mark")? } catch { _ => fail broken("a header could not be written") }
+        let post = with_headers(json_post(address(p.base_url, "/audio/transcriptions"), "authorization", "Bearer ${p.key}", "")?, p.headers)?
+        try { post.with_bytes_body(form.view_of().to_vec()).with_header("content-type", "multipart/form-data; boundary=$mark")? } catch { _ => fail bad_reply("a header could not be written") }
     }
 
     fn read(p: Self, _want: TranscriptRequest, live: bool, bytes: [u8], mut out: TranscriptDraft) fails { Failure } {
@@ -147,13 +149,13 @@ impl TranscriptProvider for OpenAI {
                 out.body.push_bytes(bytes)
                 return
             }
-            try { openai_transcript(std.json.Cursor.new(out.body), mut out.text)? } catch { std.json.Bad { expected, .. } => fail broken("expected $expected") }
+            try { openai_transcript(std.json.Cursor.new(out.body), mut out.text)? } catch { std.json.Bad { expected, .. } => fail bad_reply("expected $expected") }
             out.ready = out.text.text.clone()
             out.done = true
             return
         }
         for data in events_in(mut out.sse, bytes)? {
-            let over = try { openai_transcript_event(std.bytes.of_str(data), mut out.text, mut out.ready)? } catch { std.json.Bad { expected, .. } => fail broken("expected $expected"), _ => ? }
+            let over = try { openai_transcript_event(std.bytes.of_str(data), mut out.text, mut out.ready)? } catch { std.json.Bad { expected, .. } => fail bad_reply("expected $expected"), _ => ? }
             if over {
                 out.done = true
                 return

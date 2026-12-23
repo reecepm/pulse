@@ -18,7 +18,7 @@ pub struct UiStream {
 
 priv enum UiPart { Nothing, Open { kind: str, part: u64, id: str } }
 
-/// Call `Chat.take_ui` first.
+/// For a page that follows a run it did not ask for. `Chat.take_ui` makes the one for a post.
 pub fn UiStream.new(chat: Chat) -> UiStream {
     let settled: str = ""
     let n = chat.messages.len()
@@ -26,6 +26,36 @@ pub fn UiStream.new(chat: Chat) -> UiStream {
         for p in chat.messages[n - 1].parts { if p is .Result { id, output, failed, .. } { settled.push(ui_result(id, output, failed)) } }
     }
     UiStream { id: page_id(chat, turn_start(chat)), settled }
+}
+
+/// The page has dropped the reply that broke off, so it gets the steps that stay once more.
+priv fn replaying(chat: Chat) -> UiStream {
+    let s = UiStream { settled: "", ..UiStream.new(chat) }
+    let out: str = ""
+    for i in turn_start(chat)..chat.messages.len() {
+        let m = chat.messages[i]
+        if m.role is .System { continue }
+        for n in 0..m.parts.len() { for e in part_events(n, m.parts[n]) { out.push(s.event(e)) } }
+        // A page runs its own tool on `tool-input-available`, also when the result follows.
+        s.calls.retain({ c => call_result(chat, i, c.id) is .None })
+        if m.role is .Assistant { out.push(s.event(.StepEnd { finish: m.finish ?? .ToolCalls, usage: Usage {} })) }
+    }
+    s.settled = out
+    s
+}
+
+priv fn part_events(n: u64, p: Part) -> Vec<Event> {
+    match p {
+        .Text { text, sources, .. } => {
+            let out: Vec<Event> = [.Text { part: n, delta: text.clone() }]
+            for s in sources { out.push(.Source { part: n, source: s.clone() }) }
+            out
+        }
+        .Reasoning { text, .. } => if text.len() == 0 { [] } else { [.Reasoning { part: n, delta: text.clone() }] }
+        .Call { id, name, input, .. } => [.CallStart { part: n, id: id.clone(), name: name.clone() }, .CallInput { part: n, delta: input.clone() }]
+        .Result { id, name, output, failed, .. } => [.CallResult { id: id.clone(), name: name.clone(), output: output.clone(), failed }]
+        .File { .. } | .Raw(_) => []
+    }
 }
 
 /// Write this first.
@@ -102,7 +132,7 @@ pub fn UiStream.finish(mut s: UiStream, chat: Chat, reply: Reply) -> str {
         if h.external || h.question is .Some(_) { continue }
         out.push(sse_event("tool-approval-request", { mut w => {
             w.field_str("toolCallId", h.call.id)
-            w.field_str("approvalId", h.id)
+            w.field_str("approvalId", h.id.text)
             if h.why.len() > 0 { w.field_str("reason", h.why) }
         } }))
     }
@@ -112,7 +142,7 @@ pub fn UiStream.finish(mut s: UiStream, chat: Chat, reply: Reply) -> str {
         let .Some(q) = h.question else { continue }
         out.push(sse_event("start-step", { mut _w => () }))
         out.push(sse_event("tool-input-available", { mut w => {
-            w.field_str("toolCallId", h.id)
+            w.field_str("toolCallId", h.id.text)
             w.field_str("toolName", "question")
             put_ui_question(mut w, h, q)
         } }))

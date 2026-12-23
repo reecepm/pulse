@@ -106,7 +106,7 @@ pub fn McpSignIn.finish(p: McpSignIn, callback: str) -> McpLogin needs { http.Cl
     let wrong = field_of(query, "error")
     if wrong.len() > 0 {
         let why = field_of(query, "error_description")
-        fail Failure { kind: .Auth, code: wrong.clone(), message: if wrong == "access_denied" { "The user did not allow the sign-in." } else { "The sign-in failed: ${if why.len() > 0 { why } else { wrong }}" } }
+        fail Failure { kind: .Auth, code: wrong.clone(), message: if wrong == "access_denied" { "The user did not allow the sign-in." } else { "The sign-in failed: ${printable(if why.len() > 0 { why } else { wrong })}" } }
     }
     let code = field_of(query, "code")
     if code.len() == 0 { fail Failure { kind: .Auth, message: "The sign-in came back without a code." } }
@@ -173,7 +173,7 @@ priv fn token_refused(status: u16, reply: str) -> Failure {
     } catch { std.json.Bad { .. } => ("", "") }
     if status >= 500 || status == 429 { return Failure { kind: if status == 429 { .RateLimited } else { .Server }, status, code, retryable: true, message: "The sign-in service answered with status $status." } }
     if code == "invalid_grant" { return Failure { kind: .Auth, status, code, message: "The sign-in is over. The user has to sign in again." } }
-    Failure { kind: .Auth, status, message: "The sign-in service refused: ${if why.len() > 0 { why } else if code.len() > 0 { code.clone() } else { "status $status" }}", code }
+    Failure { kind: .Auth, status, message: "The sign-in service refused: ${if why.len() > 0 { printable(why) } else if code.len() > 0 { printable(code) } else { "status $status" }}", code }
 }
 
 priv fn random_text() -> str needs { std.sys.Random } fails { Failure } {

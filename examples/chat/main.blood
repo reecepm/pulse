@@ -1,6 +1,6 @@
 ///     ANTHROPIC_API_KEY=... blood run chat.main -- 8080 chats/
 ///
-/// It serves one request at a time and knows no users, so it is a start and not a product.
+/// It runs one agent at a time and knows no users, so it is a start and not a product.
 namespace chat
 
 @derive(std.Json, pulse.Tools)
@@ -30,31 +30,7 @@ fn check(call: pulse.KnownOrAny<Kit>) -> pulse.Verdict { if call is .Known(.Book
 
 struct Place { dir: str, agent: pulse.Agent<pulse.Anthropic> }
 
-fn send(fd: std.os.Fd, text: str) needs { std.sys.Net } { let _ = try std.sys.Net.send(fd, std.bytes.of_str(text)) }
-
-fn whole(fd: std.os.Fd, status: str, body: str) needs { std.sys.Net } {
-    send(fd, "HTTP/1.1 $status\r\ncontent-type: application/json\r\ncontent-length: ${body.len()}\r\nconnection: close\r\n\r\n$body")
-}
-
-fn receive(fd: std.os.Fd) -> Option<(str, str, str)> needs { std.sys.Net } {
-    let rx = std.bytes.Bytes.new()
-    loop {
-        let got = try { std.sys.Net.recv_upto(fd, mut rx, 65536)? } catch { _ => return .None }
-        let text = rx.to_str() ?? ""
-        let end = text.find("\r\n\r\n") ?? 0
-        if end > 0 {
-            let head: str = text[0..end].clone()
-            let length: u64 = 0
-            for line in head.split("\r\n") { if std.text.ascii_lower_str(line).starts_with("content-length:") { length = std.text.parse_u64(line[15..line.len()].trim()) ?? 0 } }
-            if text.len() >= end + 4 + length {
-                let words = head.split(" ")
-                if words.len() < 3 { return .None }
-                return .Some((words[0].clone(), words[1].clone(), text[end + 4..end + 4 + length].clone()))
-            }
-        }
-        if got == 0 { return .None }
-    }
-}
+fn whole(fd: std.os.Fd, status: u16, body: str) needs { std.sys.Net } { local.reply(fd, status, "application/json", std.bytes.of_str(body)) }
 
 fn load(file: str, id: str) -> pulse.Chat needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     if !std.sys.Fs.exists(file)? { return pulse.Chat.named(id) }
@@ -69,55 +45,48 @@ fn save(file: str, chat: pulse.Chat) needs { std.sys.Fs, std.sys.Stdio } {
 /// A chat id becomes a file name.
 fn is_id(id: str) -> bool { id.len() > 0 && std.bytes.of_str(id).all({ b => std.text.is_ascii_alnum(b) || b == '-' }) }
 
-fn begin(fd: std.os.Fd, headers: [(str, str)]) needs { std.sys.Net } {
-    send(fd, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n")
-    for (name, value) in headers { send(fd, "$name: $value\r\n") }
-    send(fd, "\r\n")
-}
+fn refuse(fd: std.os.Fd, e: pulse.BadPost) needs { std.sys.Net } { whole(fd, if e.stale { 409 } else { 400 }, std.json.encode(e.reason)) }
 
-fn refuse(fd: std.os.Fd, e: pulse.BadPost) needs { std.sys.Net } { whole(fd, if e.stale { "409 Conflict" } else { "400 Bad Request" }, std.json.encode(e.reason)) }
-
-fn serve(place: Place, fd: std.os.Fd) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
-    let .Some((method, path, body)) = receive(fd) else { return }
+fn serve(place: Place, fd: std.os.Fd, request: local.Request) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+    let local.Request { method, path, body } = request
     let ag_ui = path.starts_with("/ag-ui")
     let input: Option<pulse.AgUiInput> = .None
-    if ag_ui && method == "POST" {
+    if ag_ui && method == .Post {
         input = .Some(try { pulse.AgUiInput.read(body)? } catch { e => return refuse(fd, e) })
     }
     let id: str = if input is .Some(i) { i.thread.clone() } else { path.replace("/ag-ui/", "").replace("/ui/", "") }
-    if !is_id(id) { return whole(fd, "404 Not Found", "") }
+    if !is_id(id) { return whole(fd, 404, "") }
     let file = "${place.dir}/$id.json"
     let chat = try { load(file, id)? } catch {
         _ => {
             std.sys.Stdio.eprintln("$file cannot be read")
-            return whole(fd, "500 Internal Server Error", "")
+            return whole(fd, 500, "")
         }
     }
-    if method == "GET" { return whole(fd, "200 OK", if ag_ui { chat.ag_ui_messages() } else { chat.ui_messages() }) }
+    if method == .Get { return whole(fd, 200, if ag_ui { chat.ag_ui_messages() } else { chat.ui_messages() }) }
     if input is .Some(i) { over_ag_ui(place, fd, file, mut chat, i) } else { over_ui(place, fd, file, mut chat, body) }
 }
 
 fn over_ui(place: Place, fd: std.os.Fd, file: str, mut chat: pulse.Chat, body: str) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
-    if (try chat.take_ui(body)) is .Err(e) { return refuse(fd, e) }
+    let page = try { chat.take_ui(body)? } catch { e => return refuse(fd, e) }
     save(file, chat)
-    begin(fd, pulse.UI_STREAM_HEADERS)
-    let page = pulse.UiStream.new(chat)
-    send(fd, page.start())
-    let went = answer(place.agent, mut chat, { e => send(fd, page.event(e)) })
+    local.begin_stream(fd, pulse.UI_STREAM_HEADERS)
+    let _ = local.send(fd, page.start())
+    let went = answer(place.agent, mut chat, { e => { let _ = local.send(fd, page.event(e)) } })
     save(file, chat)
-    send(fd, match went { .Ok(reply) => page.finish(chat, reply), .Err(_) => page.fail() })
+    let _ = local.send(fd, match went { .Ok(reply) => page.finish(chat, reply), .Err(_) => page.fail() })
 }
 
 fn over_ag_ui(place: Place, fd: std.os.Fd, file: str, mut chat: pulse.Chat, input: pulse.AgUiInput) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
     if (try chat.take_ag_ui(input)) is .Err(e) { return refuse(fd, e) }
     save(file, chat)
-    begin(fd, pulse.AG_UI_STREAM_HEADERS)
+    local.begin_stream(fd, pulse.AG_UI_STREAM_HEADERS)
     let page = pulse.AgUiStream.new(chat, input)
-    send(fd, page.start())
+    let _ = local.send(fd, page.start())
     let agent = pulse.Agent { model: place.agent.model.clone(), system: place.agent.system.clone(), tools: input.tools_beside(pulse.specs_of<Kit>()) }
-    let went = answer(agent, mut chat, { e => send(fd, page.event(e)) })
+    let went = answer(agent, mut chat, { e => { let _ = local.send(fd, page.event(e)) } })
     save(file, chat)
-    send(fd, match went { .Ok(reply) => page.finish(chat, reply), .Err(_) => page.fail() })
+    let _ = local.send(fd, match went { .Ok(reply) => page.finish(chat, reply), .Err(_) => page.fail() })
 }
 
 fn answer(agent: pulse.Agent<pulse.Anthropic>, mut chat: pulse.Chat, on_event: pulse.Event -> ()) -> Result<pulse.Reply, pulse.Failure> needs { http.Client, std.sys.Clock, std.sys.Stdio } {
@@ -126,24 +95,36 @@ fn answer(agent: pulse.Agent<pulse.Anthropic>, mut chat: pulse.Chat, on_event: p
     went
 }
 
+fn in_turn(turn: std.sync.Mutex<()>, place: Place, fd: std.os.Fd, request: local.Request) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+    turn.with { mut _ => serve(place, fd, request) }
+}
+
+fn listen(place: Place, listener: std.os.Fd) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } {
+    let turn = std.sync.Mutex.new<()>(())
+    std.tasks.par_for([0u64, 1, 2, 3, 4, 5, 6, 7]) { _ =>
+        while !std.tasks.scope_cancelled() {
+            let next = try std.sys.Net.accept(listener)
+            if move next is .Ok(fd) {
+                if local.receive(fd) is .Some(request) { in_turn(turn, place, fd, request) }
+                std.sys.Net.close_quiet(move fd)
+            } else { std.sys.Clock.sleep(std.time.millis(100)) }
+        }
+    }
+    std.sync.Mutex.into_inner(move turn)
+}
+
 pub fn main() -> u8 needs { std.sys.Host } {
     let args = std.os.args()
     if args.len() < 2 { std.sys.Stdio.eprintln("usage: chat PORT DIR"); return 64 }
     let claude = pulse.anthropic("claude-opus-5-6", std.sys.Env.var("ANTHROPIC_API_KEY") ?? "")
     if std.sys.Env.var("ANTHROPIC_BASE_URL") is .Some(url) { claude.base_url = url }
     let place = Place { dir: args[1].clone(), agent: pulse.Agent { model: claude, system: "You help people travel." } }
-    provide { pulse.curl.Curl, pulse.curl.Client.Curl(pulse.curl.Config {}) } {
+    provide { pulse.curl.Curl, pulse.curl.Client.Curl(pulse.curl.Config {}), std.tasks.PoolTasks } {
         try {
             std.sys.Fs.make_dir_all(place.dir)?
             let listener = http.listen((std.text.parse_u64(args[0]) ?? 8080).to_u16())?
             defer { std.sys.Net.close(move listener) ?? () }
-            while true {
-                let next = try std.sys.Net.accept(listener)
-                if move next is .Ok(fd) {
-                    serve(place, fd)
-                    std.sys.Net.close(move fd) ?? ()
-                } else { std.sys.Clock.sleep(std.time.millis(100)) }
-            }
+            listen(place, listener)
             0
         } catch { e => { std.sys.Stdio.eprintln("$e"); 1 } }
     }

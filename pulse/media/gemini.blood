@@ -31,7 +31,7 @@ priv fn gemini_unfinished(i: std.json.Cursor) -> Option<Failure> fails { std.jso
     match i.str_or("status", "")? {
         "completed" => .None
         "failed" => .Some(gemini_final(gemini_error(i)?))
-        "" | "in_progress" | "queued" => .Some(broken("it ended while still in progress"))
+        "" | "in_progress" | "queued" => .Some(cut_off("it ended while still in progress"))
         status => .Some(Failure { kind: .Output, message: "Google ended the reply early with the status `$status`." })
     }
 }
@@ -77,11 +77,11 @@ impl ImageProvider for Gemini {
                 }
             }
             if out.files.len() == 0 {
-                if out.text.len() == 0 { fail broken("it holds no picture") }
-                out.refused.push(out.text.clone())
+                if out.text.len() == 0 { fail bad_reply("it holds no picture") }
+                out.missing.push(Failure { kind: .Output, message: out.text.clone() })
             }
             out
-        } catch { std.json.Bad { expected, .. } => fail broken("expected $expected"), _ => ? }
+        } catch { std.json.Bad { expected, .. } => fail bad_reply("expected $expected"), _ => ? }
     }
 
     fn refused(_p: Self, status: u16, headers: http.ClientHeaders, body: [u8]) -> Failure { gemini_final(copied_refusal("Gemini", status, headers, body)) }
@@ -131,7 +131,7 @@ impl SpeechProvider for Gemini {
 
     fn read(_p: Self, want: SpeechRequest, bytes: [u8], mut out: SpeechDraft) fails { Failure } {
         for data in events_in(mut out.sse, bytes)? {
-            try { gemini_speech_event(std.bytes.of_str(data), want.media_type == "audio/pcm", mut out)? } catch { std.json.Bad { expected, .. } => fail broken("expected $expected"), _ => ? }
+            try { gemini_speech_event(std.bytes.of_str(data), want.media_type == "audio/pcm", mut out)? } catch { std.json.Bad { expected, .. } => fail bad_reply("expected $expected"), _ => ? }
             if out.done { return }
         }
     }
@@ -152,7 +152,7 @@ priv fn gemini_speech_event(data: [u8], bare: bool, mut out: SpeechDraft) fails 
         "step.delta" => {
             let d = c.field("delta")?
             if d.str_or("type", "")? != "audio" { return }
-            let .Ok(samples) = try std.enc.base64_decode_vec(std.bytes.of_str(d.str_or("data", "")?), .Standard) else { fail broken("the audio is not base64") }
+            let .Ok(samples) = try std.enc.base64_decode_vec(std.bytes.of_str(d.str_or("data", "")?), .Standard) else { fail bad_reply("the audio is not base64") }
             if samples.len() == 0 { return }
             if out.media_type.len() == 0 {
                 let rate = d.u64_or("sample_rate", 24000)?
@@ -199,7 +199,7 @@ impl TranscriptProvider for Gemini {
             out.body.push_bytes(bytes)
             return
         }
-        try { gemini_transcript(std.json.Cursor.new(out.body), want.timestamps || want.speakers, mut out.text)? } catch { std.json.Bad { expected, .. } => fail broken("expected $expected"), _ => ? }
+        try { gemini_transcript(std.json.Cursor.new(out.body), want.timestamps || want.speakers, mut out.text)? } catch { std.json.Bad { expected, .. } => fail bad_reply("expected $expected"), _ => ? }
         out.ready = out.text.text.clone()
         out.done = true
     }

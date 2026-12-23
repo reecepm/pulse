@@ -11,6 +11,12 @@ pub fn run<T: Tools, R: ToolOutput, M: Provider>(agent: Agent<M>, mut chat: Chat
     run_checked(agent, mut chat, on_event, { (_: T) -> Verdict => .Go }, on_call)?
 }
 
+/// `run` for a chat whose model has no tools.
+pub fn reply<M: Provider>(agent: Agent<M>, mut chat: Chat, on_event: Event -> ()) -> Reply needs { http.Client, std.sys.Clock } fails { Failure } {
+    let r = Run.new<NoTools>()
+    drive(mut r, agent, mut chat, on_event)?
+}
+
 pub fn run_checked<T: Tools, R: ToolOutput, M: Provider>(agent: Agent<M>, mut chat: Chat, on_event: Event -> (), on_check: T -> Verdict, on_call: (T, ToolCall) -> Result<R, ToolError>) -> Reply
     needs { http.Client, std.sys.Clock } fails { Failure }
 {
@@ -55,7 +61,7 @@ pub fn answer_call<T: Tools, R: ToolOutput>(mut chat: Chat, call: ToolCall, on_c
     let wanted = try call.decode<T>()
     match wanted {
         .Ok(w) => record(mut chat, call, on_call(w, call))
-        .Err(e) => chat.refuse(call.id, e.reason)
+        .Err(e) => settle_call(mut chat, call.id, e.reason, true, [])
     }
 }
 
@@ -105,7 +111,7 @@ priv fn read_some<T: Tools, M: Provider>(mut r: Run<T>, agent: Agent<M>, mut bod
         .Ok(chunk) => {
             r.feed(agent, chunk.data)
             if chunk.done { r.ended(agent) }
-            !chunk.done && !(r.trouble is .Some(_))
+            !chunk.done && !is_settled(r)
         }
         .Err(e) => { r.lost(e); false }
     }

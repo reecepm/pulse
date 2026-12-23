@@ -99,7 +99,7 @@ priv fn asks_of(chat: pulse.Chat) -> Vec<(str, Ask)> {
     let out: Vec<(str, Ask)> = []
     for h in chat.asking() {
         let kind: AskKind = if h.external { .External } else if h.question is .Some(q) { .Question { schema: q.schema.clone() } } else { .Approval }
-        out.push((h.call.id.clone(), Ask { id: h.id.clone(), kind, why: h.why.clone() }))
+        out.push((h.call.id.clone(), Ask { id: h.id.text.clone(), kind, why: h.why.clone() }))
     }
     out
 }

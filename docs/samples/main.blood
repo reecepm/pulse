@@ -2,7 +2,7 @@
 namespace samples
 
 fn hello(key: str) -> str needs { http.Client, std.sys.Clock } fails { pulse.Failure } {
-    pulse.text(pulse.anthropic("claude-opus-5-6", key), "Say hello in Welsh.")?
+    pulse.text(pulse.Agent { model: pulse.anthropic("claude-opus-5-6", key) }, "Say hello in Welsh.")?.text
 }
 
 @derive(std.Json, pulse.Schema)
@@ -14,8 +14,8 @@ struct Recipe {
 }
 
 fn soup(key: str) -> Recipe needs { http.Client, std.sys.Clock } fails { pulse.Failure } {
-    let r: Recipe = pulse.object(pulse.anthropic("claude-opus-5-6", key), "A quick soup.")?
-    r
+    let soup: pulse.Answer<Recipe> = pulse.object(pulse.Agent { model: pulse.anthropic("claude-opus-5-6", key) }, "A quick soup.")?
+    soup.value
 }
 
 @derive(std.Json, pulse.Tools)
@@ -50,11 +50,15 @@ fn careful(key: str) -> pulse.Anthropic {
 }
 
 fn elsewhere(key: str) needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { pulse.Failure } {
+    let openai = pulse.openai("gpt-6.3-astra", key)
+    let gemini = pulse.gemini("gemini-4-argon", key)
+    let openrouter = pulse.openrouter("deepseek/deepseek-v4-pro", key)
+    let own = pulse.compatible("qwen4", "", "http://localhost:11434/v1")
     let prompt = "Say hello in Welsh."
-    std.sys.Stdio.eprintln(pulse.text(pulse.openai("gpt-6.3-astra", key), prompt)?)
-    std.sys.Stdio.eprintln(pulse.text(pulse.gemini("gemini-4-argon", key), prompt)?)
-    std.sys.Stdio.eprintln(pulse.text(pulse.openrouter("deepseek/deepseek-v4-pro", key), prompt)?)
-    std.sys.Stdio.eprintln(pulse.text(pulse.compatible("qwen4", "", "http://localhost:11434/v1"), prompt)?)
+    std.sys.Stdio.eprintln(pulse.text(pulse.Agent { model: openai }, prompt)?.text)
+    std.sys.Stdio.eprintln(pulse.text(pulse.Agent { model: gemini }, prompt)?.text)
+    std.sys.Stdio.eprintln(pulse.text(pulse.Agent { model: openrouter }, prompt)?.text)
+    std.sys.Stdio.eprintln(pulse.text(pulse.Agent { model: own }, prompt)?.text)
 }
 
 fn routed(key: str) -> pulse.Compatible {

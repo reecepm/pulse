@@ -63,7 +63,7 @@ test "a call without arguments goes back with an empty object" {
         assert events[1] == .CallStart { part: 1, id: "toolu_01roll", name: "roll_die" }
         assert events[2] == .StepEnd { finish: .ToolCalls, usage: Usage { input: 480, output: 38 } }
         assert chat.waiting()[0].decode<Kit>()? == Kit.RollDie
-        chat.answer("toolu_01roll", "4")
+        chat.answer("toolu_01roll", "4")?
         assert body_for(opus(), chat)?.contains(r#"{"type":"tool_use","id":"toolu_01roll","name":"roll_die","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01roll","content":"4"}]}"#)
     }
 }
@@ -105,6 +105,7 @@ test "a fetched page is a source by its title" {
 test "the machine that ran code is asked for again within the turn, and never sent as content" {
     provide { std.sys.Host } {
         let (_, chat) = claude_heard("code-execution")?
+        chat.messages[1].finish = .Some(.Paused)
         assert body_for(opus(), chat)?.contains(r#""container":"container_01test""#)
         let back = claude_sent_back(chat)?
         assert back.contains(r#""input":{"command": "seq 1 4 | paste -sd+ - | bc"}"#)
@@ -202,17 +203,18 @@ test "a model that breaks off before it said anything is asked again" {
     provide { std.sys.Host } {
         let bodies: Vec<str> = [claude_recording("overloaded"), claude_recording("text")]
         provide { http.Client.Stub(replies(bodies)), Steps.Counted, std.sys.Clock.Fixed } {
-            assert text(opus(), "Go.")?.starts_with("Lisbon")
+            assert text(Agent { model: opus() }, "Go.")?.text.starts_with("Lisbon")
             assert http.ClientStubCtrl.request_count() == 2
         }
     }
 }
 
-test "a stream that is not what the API promises is garbled, and can be tried again" {
-    for data in ["{", "[]", "{}", r#"{"type":"content_block_start","index":0}"#, r#"{"type":"content_block_stop","index":4}"#, r#"{"type":"message_stop"}"#] {
+test "an event that cannot be read is final, and a stream that just ends can be tried again" {
+    for data in ["{", "[]", "{}", r#"{"type":"content_block_start","index":0}"#, r#"{"type":"content_block_stop","index":4}"#] {
         let f = claude_trouble(data)
-        assert f.kind == .Network && f.retryable
+        assert f.kind == .Network && !f.retryable
     }
+    assert claude_trouble(r#"{"type":"message_stop"}"#).retryable
     assert claude_trouble(r#"{"type":"an_event_of_next_year"}"#).message == "nothing failed"
 }
 

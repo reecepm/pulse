@@ -82,7 +82,7 @@ impl Provider for Parrot {
 
     fn read(_p: Self, data: [u8], mut reply: Draft) fails { Failure } {
         try { parrot_line(std.json.Cursor.new(data), mut reply)? } catch {
-            std.json.Bad { expected, .. } => fail broken("expected $expected")
+            std.json.Bad { expected, .. } => fail bad_reply("expected $expected")
             _ => ?
         }
     }
@@ -129,7 +129,7 @@ test "a provider from outside the package reads the same in pieces, and refuses 
 test "the failures of a provider from outside the package are tried again when they can pass" {
     let squawk = events_of([r#"{"kind":"squawk","status":503,"say":"Asleep."}"#])
     provide { http.Client.Stub(replies([squawk, events_of([r#"{"kind":"say","say":"Hi"}"#, r#"{"kind":"bye"}"#])])), Steps.Counted, std.sys.Clock.Fixed } {
-        assert text(parrot(), "Hi")? == "Hi"
+        assert text(Agent { model: parrot() }, "Hi")?.text == "Hi"
     }
     assert Provider.refused(parrot(), 404, http.ClientHeaders.new(), b"{\"say\":\"Who?\"}") == Failure { kind: .Rejected, message: "Who?", status: 404 }
 }

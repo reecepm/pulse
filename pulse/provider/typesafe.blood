@@ -13,25 +13,26 @@ pub struct TypeSafe {
 pub fn typesafe(model: str, key: str) -> TypeSafe { TypeSafe { model: model.clone(), key: key.clone() } }
 
 impl Decider for TypeSafe {
-    fn request(p: Self, about: Subject, asks: [Ask]) -> http.ClientRequest fails { Failure } {
+    fn request(p: Self, about: Subject, asks: [DecisionQuestion]) -> http.ClientRequest fails { Failure } {
         let pictures: Vec<(str, File)> = []
         let w = std.json.Writer.new()
         w.begin_object()
         w.field_str("model", p.model)
         try { typesafe_body(mut w, about, asks, mut pictures)? } catch { std.json.Bad { expected, .. } => fail unwritable(expected), _ => ? }
-        let post = finished_post(move w, p.extra, "${p.base_url}/systemone", p.key)?
+        let post = finished_post(move w, p.extra, address(p.base_url, "/systemone"), p.key)?
         if pictures.len() > 0 { post = with_headers(post, [("TypeSafe-Danger-Zone-Images", "true")])? }
         with_headers(post, p.headers)?
     }
 
-    fn read(_p: Self, body: [u8]) -> Answers fails { Failure } {
-        try { typesafe_answers(std.json.Cursor.new(body))? } catch { std.json.Bad { expected, .. } => fail broken("expected $expected"), _ => ? }
+    fn read(_p: Self, body: [u8]) -> DecisionAnswers fails { Failure } {
+        let spent = Usage {}
+        try { typesafe_answers(std.json.Cursor.new(body), mut spent)? } catch { std.json.Bad { expected, .. } => fail Failure { usage: spent, ..bad_reply("expected $expected") }, f => fail Failure { usage: spent, ..f } }
     }
 
     fn refused(_p: Self, status: u16, headers: http.ClientHeaders, body: [u8]) -> Failure { copied_refusal("TypeSafe", status, headers, body) }
 }
 
-priv fn typesafe_body(mut w: std.json.Writer, about: Subject, asks: [Ask], mut pictures: Vec<(str, File)>) fails { std.json.Bad, Failure } {
+priv fn typesafe_body(mut w: std.json.Writer, about: Subject, asks: [DecisionQuestion], mut pictures: Vec<(str, File)>) fails { std.json.Bad, Failure } {
     match about {
         .Text(text) => w.field_str("state", text)
         .Data(json) => match std.json.Cursor.new(json).kind()? {
@@ -146,18 +147,19 @@ priv fn typesafe_text(m: Message, mut pictures: Vec<(str, File)>) -> str fails {
     out
 }
 
-priv fn typesafe_answers(c: std.json.Cursor) -> Answers fails { std.json.Bad, Failure } {
-    let out = Answers { answers: [], model: c.str_or("model", "")? }
+priv fn typesafe_answers(c: std.json.Cursor, mut spent: Usage) -> DecisionAnswers fails { std.json.Bad, Failure } {
+    let out = DecisionAnswers { answers: [], model: c.str_or("model", "")? }
     if c.opt_field("usage")? is .Some(u) { out.usage = Usage { input: u.u64_or("input_tokens", 0)?, output: u.u64_or("output_tokens", 0)? } }
+    spent = out.usage
     let list = c.field("answers")?
     while list.next_field()? is .Some(f) {
         let a = f.value
-        let answer = RawAnswer { name: f.key_str()? }
+        let answer = DecisionAnswer { name: f.key_str()? }
         match a.str_or("type", "")? {
             "noul" => answer.chances.push(Odds { value: "true", chance: a.field("noul")?.as_f64()? })
             "choice" => answer.choice = a.field("choice")?.as_str()?
             "score" => answer.score = a.field("score")?.as_f64()?
-            other => fail broken("an answer has the unknown type `$other`")
+            other => fail bad_reply("an answer has the unknown type `$other`")
         }
         if a.opt_field("probabilities")? is .Some(p) && p.kind()? is .Object {
             while p.next_field()? is .Some(x) { answer.chances.push(Odds { value: x.key_str()?, chance: x.value.as_f64()? }) }

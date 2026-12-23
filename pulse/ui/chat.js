@@ -1,5 +1,5 @@
 // Load it before the page's `host.js`. The module has to export `chat_post` and `chat_take`: see
-// `Remote.post` and `Remote.took`.
+// `Remote.post` and `Remote.receive`.
 
 const MORE = 0, ENDED = 1, BROKE = 2
 const instantiate = WebAssembly.instantiate

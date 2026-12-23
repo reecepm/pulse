@@ -57,7 +57,7 @@ test "a call waits for a person, in any process, and runs once with one key" {
         assert later.asking().len() == 1 && later.asking()[0].why == "Send 5 to bob?"
         assert turn(mut later, "no fee", mut done)?.finish == .Waiting
         let old = later.asking()[0].id.clone()
-
+        assert (try later.respond(old, "yes")) is .Err(NotWaiting { .. })
         later.approve(old)?
         assert turn(mut later, "1 fee", mut done)?.finish == .Waiting && done.len() == 0
         assert (try later.approve(old)) is .Err(NotWaiting { .. })
@@ -81,9 +81,10 @@ test "a person can change the input, refuse, and a check can refuse without them
         chat.user("Pay.")
         let done: Vec<str> = []
         let _ = turn(mut chat, "", mut done)?
+        let key = chat.asking()[0].call.key.clone()
         chat.approve_as(chat.asking()[0].id, r#"{"to":"bob","amount":2}"#)?
         let _ = turn(mut chat, "", mut done)?
-        assert done.len() == 1 && done[0].starts_with("2 to bob")
+        assert done == ["2 to bob with $key"]
         assert chat.messages[2].parts[0] is .Result { output, .. } && output == "A person changed the input before this ran. It ran with: {\"to\":\"bob\",\"amount\":2}\nSent 2 to bob."
         assert chat.messages[4].parts[0] is .Result { output: "Mallory is blocked.", failed: true, .. }
         chat.deny(chat.asking()[0].id, "Too much.")?
@@ -144,7 +145,7 @@ test "tools known only at run time stand beside an enum's" {
 test "a tool result can hold pictures, and each provider gets them its own way" {
     let (_, chat) = replay(calls("t1", "roll_die", ""), 64)?
     let dot = File.of("image/png", b"dot")
-    chat.answer_with("t1", Output { text: "See.", files: [dot.clone()] })
+    chat.answer_with("t1", Output { text: "See.", files: [dot.clone()] })?
     chat.user_with("And this?", [File { name: "a.pdf", ..File.of("application/pdf", b"pdf") }, File.at("image/jpeg", "https://x.test/a.jpg")])
     chat.system("Answer in French.")
     let a = body_for(anthropic("claude-opus-5-6", "k"), chat)?
@@ -188,7 +189,7 @@ test "a long run gets shorter, keeps the question, and loses nothing" {
     chat.user("Find the bug.")
     for i in 0..12 {
         chat.messages.push(Message { role: .Assistant, provider: "anthropic", parts: [.Reasoning { text: "hm", state: "sig" }, .Call { id: "c$i", name: "read", input: "{}" }] })
-        chat.answer("c$i", "line ".repeat(400))
+        chat.answer("c$i", "line ".repeat(400))?
     }
     chat.messages.push(Message { role: .Assistant, provider: "anthropic", parts: [.Call { id: "z", name: "read", input: "{}" }] })
     let key = chat.waiting()[0].key.clone()
@@ -203,10 +204,10 @@ test "a long run gets shorter, keeps the question, and loses nothing" {
         assert enough.compact(limits, agent.model)? is .None && enough.tokens() <= limits.max_tokens
         assert enough.tokens() < chat.tokens()
         limits.max_tokens = 400
-        assert chat.compact(limits, agent.model)? is .Some(_)
+        assert chat.compact(limits, agent.model)? == .Some(Usage { input: 10, output: 5 })
         assert chat.messages.len() == all && chat.tokens() < 400
         assert chat.compact(limits, agent.model)? is .None
-        chat.answer("z", "end")
+        chat.answer("z", "end")?
         let body = body_for(anthropic("c", "k"), chat)?
         assert body.contains("Notes: line 3 is wrong.") && body.contains("Find the bug.") && !body.contains("\"sig\"")
         let old = chat.archive()
@@ -227,7 +228,7 @@ priv fn chat_that_calls(input: str) -> Chat {
 test "a result follows its call when the app said something in between" {
     let chat = chat_that_calls("{}")
     chat.system("The user opened the settings.")
-    chat.answer("call_1_0", "Paid.")
+    chat.answer("call_1_0", "Paid.")?
     assert chat.messages.len() == 4
     assert chat.messages[2].role is .Tool && chat.messages[3].role is .System
     assert chat.waiting() == []
@@ -238,4 +239,136 @@ test "another input gives a call another key" {
     let first = chat.waiting()[0].key.clone()
     assert chat_that_calls(r#"{"to":"Ada"}"#).waiting()[0].key == first
     assert chat_that_calls(r#"{"to":"Bob"}"#).waiting()[0].key != first
+}
+
+test "an answer to a call that does not wait fails, and changes nothing" {
+    let chat = chat_that_calls("{}")
+    let before = chat.clone()
+    for id in ["other", ""] {
+        assert (try chat.answer(id, "x")) is .Err(e) && e.id == id
+        assert (try chat.refuse(id, "x")) is .Err(_) && (try chat.answer_with(id, Output { text: "x" })) is .Err(_)
+    }
+    assert chat == before
+    chat.answer("call_1_0", "Paid.")?
+    assert (try chat.answer("call_1_0", "Paid twice.")) is .Err(_)
+}
+
+test "the same call in another chat has another key" {
+    let chat = chat_that_calls("{}")
+    let other = Chat { id: "market", ..chat.clone() }
+    assert chat.waiting()[0].key != other.waiting()[0].key
+}
+
+test "cached input is paid for once" {
+    let used = Usage { input: 1000000, cache_read: 600000, cache_write: 300000, output: 1000000 }
+    let cost = used.cost(Price { input: 10.0, cache_read: 1.0, cache_write: 20.0, output: 100.0 })
+    assert cost > 107.59 && cost < 107.61
+}
+
+test "results of the tools to keep stay whole in a summary" {
+    let chat = Chat.new()
+    chat.user("Go.")
+    for (id, name) in [("a", "recipe"), ("b", "noise")] {
+        chat.messages.push(Message { role: .Assistant, parts: [.Call { id: id.clone(), name: name.clone(), input: "{}" }] })
+        chat.answer(id, "$name result ".repeat(60))?
+    }
+    chat.messages.push(Message { role: .Assistant, parts: [.Text { text: "Done." }] })
+    chat.user("Next.")
+    provide { http.Client.Stub(replies([says("Notes.")])), Steps.Counted, std.sys.Clock.Fixed } {
+        assert chat.compact(Limits { max_tokens: 100, keep_results: ["recipe"] }, claude().model)? is .Some(_)
+        let body = body_for(anthropic("c", "k"), chat)?
+        assert body.contains("recipe result ".repeat(60)) && !body.contains("noise result")
+    }
+}
+
+test "a chat whose newest message alone is too long is left as it is" {
+    let chat = chat_that_calls("{}")
+    chat.answer("call_1_0", "x".repeat(20000))?
+    let before = chat.messages.clone()
+    provide { http.Client.Stub(replies([])), Steps.Counted, std.sys.Clock.Fixed } {
+        assert chat.compact(Limits { max_tokens: 3000 }, claude().model)? is .None
+        assert chat.messages == before && http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "a base address may end in a slash" {
+    let chat = Chat.new()
+    chat.user("Go.")
+    let ask = Request { system: "", messages: chat.messages, tools: [], choice: .Auto, output: "" }
+    assert Provider.request(Anthropic { base_url: "https://gw.example/", ..claude().model }, ask)?.url == "https://gw.example/v1/messages"
+    assert Provider.request(OpenAI { base_url: "https://gw.example/v1/", ..openai("m", "k") }, ask)?.url == "https://gw.example/v1/responses"
+    assert Provider.request(Gemini { base_url: "https://gw.example/v1beta/", ..gemini("m", "k") }, ask)?.url == "https://gw.example/v1beta/interactions"
+    assert Provider.request(compatible("m", "k", "http://localhost:1/v1/"), ask)?.url == "http://localhost:1/v1/chat/completions"
+}
+
+test "the same call later in the chat has another key" {
+    let chat = chat_that_calls("{}")
+    let first = chat.waiting()[0].key.clone()
+    let call = chat.messages[1].clone()
+    chat.answer("call_1_0", "Paid.")?
+    chat.messages.push(call)
+    assert chat.waiting()[0].key != first
+}
+
+test "a check can still refuse a call that a person approved" {
+    provide { http.Client.Stub(replies([calls("t1", "send", r#"{"to":"bob","amount":5}"#), says("Ok.")])), Steps.Counted, std.sys.Clock.Fixed } {
+        let chat = Chat.new()
+        chat.user("Pay.")
+        let done: Vec<str> = []
+        let _ = turn(mut chat, "", mut done)?
+        chat.approve(chat.asking()[0].id)?
+        let _ = run_checked(claude(), mut chat, { _ => () }, { _: Bank => .Deny { why: "The bank is closed." } }, { (c: Bank, info: ToolCall) -> Result<str, ToolError> => teller(c, info, mut done) })?
+        assert done == [] && chat.messages[2].parts[0] is .Result { output: "The bank is closed.", failed: true, .. }
+    }
+}
+
+test "only results that the model has read are left out, and a failed one stays" {
+    let limits = Limits { max_tokens: 500, keep_tokens: 1 }
+    let chat = Chat.new()
+    chat.user("Go.")
+    for id in ["a", "b", "c"] {
+        chat.messages.push(Message { role: .Assistant, parts: [.Call { id: id.clone(), name: "look", input: "{}" }] })
+        let long = "$id saw this. ".repeat(200)
+        if id == "b" { chat.refuse(id, long)? } else { chat.answer(id, long)? }
+    }
+    assert chat.clear_results(limits)
+    let body = body_for(anthropic("m", "k"), chat)?
+    assert !body.contains("a saw this.") && body.contains("b saw this.") && body.contains("c saw this.")
+}
+
+test "a provider does not get what another one signed" {
+    let chat = Chat.new()
+    chat.user("Go.")
+    for by in ["gemini", "anthropic"] { chat.messages.push(Message { role: .Assistant, provider: by.clone(), parts: [.Reasoning { text: "hm", state: "signed by $by" }, .Text { text: "Yes." }] }) }
+    chat.user("And now?")
+    let body = body_for(anthropic("m", "k"), chat)?
+    assert body.contains("signed by anthropic") && !body.contains("signed by gemini")
+}
+
+test "Gemini is told which tools can wait" {
+    let tools = [ToolSpec { name: "rare", description: "Rare.", input_schema: r#"{"type":"object"}"#, deferred: true }]
+    let chat = Chat.new()
+    chat.user("Go.")
+    let sent = Provider.request(gemini("m", "k"), Request { system: "", messages: chat.messages, tools, choice: .Auto, output: "" })?
+    assert body_json(sent).contains(r#""defer_loading":true"#)
+}
+
+test "a result that the model has not read stays, whatever the user said after it" {
+    let chat = Chat.new()
+    chat.user("Go.")
+    chat.messages.push(Message { role: .Assistant, parts: [.Call { id: "a", name: "look", input: "{}" }] })
+    chat.answer("a", "a saw this. ".repeat(200))?
+    chat.user("And I say this. ".repeat(200))
+    assert !chat.clear_results(Limits { max_tokens: 500, keep_tokens: 1 })
+    assert body_for(anthropic("m", "k"), chat)?.contains("a saw this.")
+}
+
+test "what a person is asked shows what would hide in it" {
+    let chat = Chat.new()
+    chat.messages.push(Message { role: .Assistant, parts: [.Call { id: "a", name: "roll_die", input: "{}" }] })
+    assert chat.review(chat.waiting(), { (_: Kit) -> Verdict => .Ask { why: "Pay\u{202e} me?" } }).len() == 0
+    assert chat.asking()[0].why == "Pay<U+202E> me?"
+    record<str>(mut chat, chat.waiting()[0].clone(), .Err(ask("Which\u{1b}[2J one?")))
+    let hold = chat.asking()[0].clone()
+    assert hold.why == "Which<U+001B>[2J one?" && hold.question is .Some(q) && q.text == hold.why
 }

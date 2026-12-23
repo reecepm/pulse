@@ -33,10 +33,8 @@ pub struct Compatible {
     pub headers: Vec<(str, str)> = []
 }
 
-priv fn without_slash(url: str) -> str { if url.ends_with("/") { url[0..url.len() - 1].clone() } else { url.clone() } }
-
 pub fn compatible(model: str, key: str, base_url: str) -> Compatible {
-    Compatible { model: model.clone(), key: key.clone(), base_url: without_slash(base_url) }
+    Compatible { model: model.clone(), key: key.clone(), base_url: base_url.clone() }
 }
 
 pub fn openrouter(model: str, key: str) -> Compatible {
@@ -73,16 +71,16 @@ impl Provider for Compatible {
 
     fn request(p: Self, r: Request) -> http.ClientRequest fails { Failure } {
         let body = try { chat_body(p, r)? } catch { std.json.Bad { expected, .. } => fail unwritable(expected), _ => ? }
-        with_headers(signed_post("${p.base_url}/chat/completions", "authorization", if p.key.len() > 0 { "Bearer ${p.key}" } else { "" }, body)?, p.headers)?
+        with_headers(signed_post(address(p.base_url, "/chat/completions"), "authorization", if p.key.len() > 0 { "Bearer ${p.key}" } else { "" }, body)?, p.headers)?
     }
 
     fn read(p: Self, data: [u8], mut reply: Draft) fails { Failure } {
         if data.eq(b"[DONE]") {
-            let .Some(finish) = reply.stop else { fail broken("it ended without a reason") }
+            let .Some(finish) = reply.stop else { fail cut_off("it ended without a reason") }
             reply.end(finish)
             return
         }
-        try { chat_event(p, data, mut reply)? } catch { std.json.Bad { expected, .. } => fail broken("expected $expected"), _ => ? }
+        try { chat_event(p, data, mut reply)? } catch { std.json.Bad { expected, .. } => fail bad_reply("expected $expected"), _ => ? }
     }
 
     fn refused(p: Self, status: u16, headers: http.ClientHeaders, body: [u8]) -> Failure { copied_refusal(p.host, status, headers, body) }

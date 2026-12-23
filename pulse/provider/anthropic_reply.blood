@@ -16,7 +16,7 @@ priv fn anthropic_event(data: [u8], mut reply: Draft) fails { std.json.Bad, Fail
             reply.close(index)?
         }
         "message_start" => {
-            if reply.blocks.len() > 0 { fail broken("the reply began twice") }
+            if reply.blocks.len() > 0 { fail bad_reply("the reply began twice") }
             let m = c.field("message")?
             if m.opt_field("usage")? is .Some(u) { anthropic_count(u, mut reply)? }
             anthropic_container(m, mut reply)?
@@ -36,7 +36,7 @@ priv fn anthropic_event(data: [u8], mut reply: Draft) fails { std.json.Bad, Fail
             anthropic_stop(c.field("delta")?, mut reply)?
         }
         "message_stop" => {
-            let .Some(finish) = reply.stop else { fail broken("it ended without a reason") }
+            let .Some(finish) = reply.stop else { fail cut_off("it ended without a reason") }
             reply.end(finish)
         }
         "error" => fail copied_error(c, 0)?
@@ -185,10 +185,10 @@ priv fn anthropic_count(u: std.json.Cursor, mut reply: Draft) fails { std.json.B
 
 /// Later counts replace earlier ones, and a count that is left out keeps its value.
 priv fn anthropic_usage(u: std.json.Cursor, mut out: Usage) fails { std.json.Bad } {
-    let fresh = u.opt_u64("input_tokens")? ?? (out.input - out.cache_read - out.cache_write)
+    let fresh = u.opt_u64("input_tokens")? ?? std.u64.saturating_sub(std.u64.saturating_sub(out.input, out.cache_read), out.cache_write)
     out.cache_read = u.opt_u64("cache_read_input_tokens")? ?? out.cache_read
     out.cache_write = u.opt_u64("cache_creation_input_tokens")? ?? out.cache_write
-    out.input = fresh + out.cache_read + out.cache_write
+    out.input = std.u64.saturating_add(std.u64.saturating_add(fresh, out.cache_read), out.cache_write)
     out.output = u.opt_u64("output_tokens")? ?? out.output
     if u.opt_field("output_tokens_details")? is .Some(d) {
         out.reasoning = d.opt_u64("thinking_tokens")? ?? out.reasoning

@@ -131,7 +131,7 @@ test "calls at Gemini are answered, whether the turn ends before the answer or a
             let chat = Chat.new()
             let _ = receive(model, mut t, mut chat, 0, lines[0..before])?
             assert shown(mut t) == ["user: Roll ", "user: a die.", "calls roll_die"]
-            chat.answer("function-call-test1", "4")
+            chat.answer("function-call-test1", "4")?
             let commands: Vec<VoiceCommand> = []
             talk_settle(mut t, mut chat, mut commands)
             assert write_all(model, commands)? == [r#"{"toolResponse":{"functionResponses":[{"id":"function-call-test1","name":"roll_die","response":{"output":"4"}}]}}"#]
@@ -185,9 +185,10 @@ test "a conversation is set up from a voice" {
     let voice = Voice { system: "Be brief.", name: "marin", tools: [ToolSpec { name: "look", description: "Looks.", input_schema: r#"{"type":"object"}"# }], input: .Pcmu, output: .Pcma, extra: r#"{"instructions":"Be kind.","truncation":"auto"}"# }
     assert VoiceProvider.start(openai("talk-test", "k"), voice, true)? == r#"{"type":"session.update","session":{"type":"realtime","output_modalities":["audio"],"audio":{"input":{"format":{"type":"audio/pcmu"},"transcription":{"model":"gpt-transcribe"}},"output":{"format":{"type":"audio/pcma"},"voice":"marin"}},"tools":[{"type":"function","name":"look","description":"Looks.","parameters":{"type":"object"}}],"instructions":"Be kind.","truncation":"auto"}}"#
     let plain = Voice { system: "Be brief.", name: "Puck", tools: voice.tools.clone(), input: .Pcm16k }
-    for base in ["http://localhost:1", "http://localhost:1/v1beta"] {
+    for base in ["http://localhost:1", "http://localhost:1/v1beta", "http://localhost:1/v1beta/"] {
         assert VoiceProvider.endpoint(Gemini { base_url: base.clone(), ..gemini("m", "k") })?.url.starts_with("http://localhost:1/ws/google")
     }
+    assert VoiceProvider.endpoint(OpenAI { base_url: "http://localhost:1/v1/", ..openai("m", "k") })?.url == "http://localhost:1/v1/realtime?model=m"
     assert VoiceProvider.start(gemini("talk-test", "k"), plain, true)? == r#"{"setup":{"model":"models/talk-test","generationConfig":{"responseModalities":["AUDIO"],"speechConfig":{"voiceConfig":{"prebuiltVoiceConfig":{"voiceName":"Puck"}}}},"systemInstruction":{"parts":[{"text":"Be brief."}]},"inputAudioTranscription":{},"outputAudioTranscription":{},"contextWindowCompression":{"slidingWindow":{}},"historyConfig":{"initialHistoryInClientContent":true},"tools":[{"functionDeclarations":[{"name":"look","description":"Looks.","parametersJsonSchema":{"type":"object"}}]}]}}"#
     assert (try VoiceProvider.start(gemini("m", "k"), voice, false)) is .Err(Failure { kind: .Rejected, .. })
     assert (try VoiceProvider.start(openai("m", "k"), plain, false)) is .Err(Failure { kind: .Rejected, .. })
@@ -197,7 +198,7 @@ test "a chat from before is told to the provider" {
     let chat = Chat.new()
     chat.user_with("What is it?", [File { media_type: "image/png", data: "Ym94" }])
     chat.messages.push(Message { role: .Assistant, parts: [.Text { text: "A box." }, .Call { id: "call_test1", name: "look", input: "" }] })
-    chat.answer("call_test1", "wet")
+    chat.answer("call_test1", "wet")?
     assert VoiceProvider.history(openai("m", "k"), chat.messages)? == [
         r#"{"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,Ym94"}]}}"#
         r#"{"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":"What is it?"}]}}"#
@@ -220,4 +221,86 @@ test "a web page gets a key for one conversation" {
         assert sent[0].starts_with(r#"{"expires_after":{"anchor":"created_at","seconds":60},"session":{"type":"realtime","model":"m""#)
         assert sent[1].starts_with(r#"{"uses":1,"bidiGenerateContentSetup":{"model":"models/m""#)
     }
+}
+
+priv fn second_of_sound() -> str {
+    let still: Vec<u8> = [0u8 for _ in 0..48000]
+    std.enc.base64_str(still, .Standard)
+}
+
+test "an interruption before the first words of a reply leaves the reply before it alone" {
+    let sound = second_of_sound()
+    let t = TalkState {}
+    let chat = Chat.new()
+    let _ = receive(openai("m", "k"), mut t, mut chat, 0, [
+        r#"{"type":"response.created"}"#, r#"{"type":"response.output_audio.delta","item_id":"a1","delta":"AAAA"}"#
+        r#"{"type":"response.output_audio_transcript.delta","item_id":"a1","delta":"We open at nine."}"#, r#"{"type":"response.done","response":{"status":"completed","output":[]}}"#
+    ])?
+    assert receive(openai("m", "k"), mut t, mut chat, 5000000000, [
+        r#"{"type":"response.created"}"#, "{\"type\":\"response.output_audio.delta\",\"item_id\":\"a2\",\"delta\":\"$sound\"}", r#"{"type":"input_audio_buffer.speech_started"}"#
+    ])? == [r#"{"type":"conversation.item.truncate","event_id":"cut","item_id":"a2","content_index":0,"audio_end_ms":0}"#]
+    assert chat_lines(chat) == ["model: We open at nine."]
+
+    let t = TalkState { user_sent: true }
+    let chat = Chat.new()
+    let _ = receive(gemini("m", "k"), mut t, mut chat, 0, [
+        r#"{"serverContent":{"inputTranscription":{"text":"When do you open?"}}}"#, r#"{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"data":"AAAA"}}]},"outputTranscription":{"text":"We open at nine."}}}"#, r#"{"serverContent":{"turnComplete":true}}"#
+    ])?
+    let _ = receive(gemini("m", "k"), mut t, mut chat, 5000000000, [
+        r#"{"serverContent":{"inputTranscription":{"text":"And on Sunday?"}}}"#, "{\"serverContent\":{\"modelTurn\":{\"parts\":[{\"inlineData\":{\"data\":\"$sound\"}}]}}}", r#"{"serverContent":{"interrupted":true}}"#
+    ])?
+    assert chat_lines(chat) == ["user: When do you open?", "model: We open at nine.", "user: And on Sunday?"]
+}
+
+priv fn second_long(item: str, words: str) -> Vec<str> {
+    [
+        r#"{"type":"response.created"}"#, "{\"type\":\"response.output_audio.delta\",\"item_id\":\"$item\",\"delta\":\"${second_of_sound()}\"}"
+        "{\"type\":\"response.output_audio_transcript.delta\",\"item_id\":\"$item\",\"delta\":\"$words\"}", r#"{"type":"response.done","response":{"status":"completed","output":[]}}"#
+    ]
+}
+
+priv fn cut_at(item: str, ms: u64) -> str { "{\"type\":\"conversation.item.truncate\",\"event_id\":\"cut\",\"item_id\":\"$item\",\"content_index\":0,\"audio_end_ms\":$ms}" }
+
+test "an interruption cuts each reply that has not played to its end, and none that has" {
+    let unheard = "model: [The user interrupted before hearing this.]"
+    let cases: Vec<(u64, Vec<str>, Vec<str>)> = [
+        (500, [cut_at("a2", 0), cut_at("a1", 500)], ["model: One two", unheard.clone()])
+        (1500, [cut_at("a2", 500)], ["model: One two three four", "model: Five six"])
+        (2000, [], ["model: One two three four", "model: Five six seven eight"])
+    ]
+    for (ms, sent, lines) in cases {
+        let t = TalkState {}
+        let chat = Chat.new()
+        let _ = receive(openai("m", "k"), mut t, mut chat, 0, second_long("a1", "One two three four"))?
+        let _ = receive(openai("m", "k"), mut t, mut chat, 0, second_long("a2", "Five six seven eight"))?
+        assert receive(openai("m", "k"), mut t, mut chat, ms * 1000000, [r#"{"type":"input_audio_buffer.speech_started"}"#])? == sent
+        assert chat_lines(chat) == lines
+    }
+}
+
+test "no reply is asked for while the user speaks" {
+    let model = openai("m", "k")
+    let t = TalkState {}
+    let chat = Chat.new()
+    let _ = receive(model, mut t, mut chat, 0, [
+        r#"{"type":"response.created"}"#, r#"{"type":"response.done","response":{"status":"completed","output":[{"type":"function_call","call_id":"call_test1","name":"roll_die","arguments":"{}"}]}}"#
+        r#"{"type":"input_audio_buffer.speech_started"}"#
+    ])?
+    chat.answer("call_test1", "4")?
+    let commands: Vec<VoiceCommand> = []
+    talk_settle(mut t, mut chat, mut commands)
+    assert commands.len() == 1 && commands[0] is .Results { .. }
+    assert receive(model, mut t, mut chat, 0, [r#"{"type":"response.created"}"#])? == []
+    assert receive(model, mut t, mut chat, 0, [r#"{"type":"response.done","response":{"status":"completed","output":[]}}"#])? == [r#"{"type":"response.create","event_id":"reply"}"#]
+}
+
+test "sound whose words come later belongs to its own reply, also when the provider names none" {
+    let t = TalkState { format: .Pcmu }
+    let chat = Chat.new()
+    let second: Vec<u8> = [0 for _ in 0..8000]
+    for m in [VoiceMessage.Began, .Audio { item: "", bytes: second.clone() }, .Words { item: "", role: .Assistant, text: "We open at nine." }, .Ended { finish: .Stop, usage: Usage {} }, .Began, .Audio { item: "", bytes: second }] {
+        let _ = talk_apply(mut t, mut chat, m, 0)
+    }
+    let _ = talk_apply(mut t, mut chat, .UserStarted, 1000000000)
+    assert chat_lines(chat) == ["model: We open at nine."]
 }

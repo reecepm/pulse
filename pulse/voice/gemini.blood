@@ -3,7 +3,8 @@ namespace pulse
 impl VoiceProvider for Gemini {
     fn endpoint(p: Self) -> Endpoint fails { Failure } {
         if p.token.len() > 0 { fail Failure { kind: .Rejected, message: "A spoken conversation with Gemini needs an API key. It does not work through Vertex AI." } }
-        let host = if p.base_url.ends_with("/v1beta") { p.base_url[0..p.base_url.len() - 7] } else { p.base_url[..] }
+        let base = address(p.base_url, "")
+        let host = if base.ends_with("/v1beta") { base[0..base.len() - 7] } else { base[..] }
         Endpoint { url: "$host/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent", headers: with_pairs(("x-goog-api-key", p.key.clone()), p.headers) }
     }
 
@@ -23,7 +24,7 @@ impl VoiceProvider for Gemini {
     }
 
     fn read(_p: Self, message: str) -> Vec<VoiceMessage> fails { Failure } {
-        try { live_message(std.json.Cursor.new(message))? } catch { std.json.Bad { expected, .. } => fail broken("expected $expected"), _ => ? }
+        try { live_message(std.json.Cursor.new(message))? } catch { std.json.Bad { expected, .. } => fail bad_reply("expected $expected"), _ => ? }
     }
 
     fn write(_p: Self, command: VoiceCommand) -> Vec<str> fails { Failure } {
@@ -45,7 +46,7 @@ impl VoiceProvider for Gemini {
 
     fn secret(p: Self, v: Voice) -> (http.ClientRequest, str) fails { Failure } {
         let setup = try { live_setup(p, v, false)? } catch { std.json.Bad { expected, .. } => fail unwritable(expected), _ => ? }
-        (with_headers(json_post("${p.base_url}/auth_tokens", "x-goog-api-key", p.key, "{\"uses\":1,\"bidiGenerateContentSetup\":$setup}")?, p.headers)?, "name")
+        (with_headers(json_post(address(p.base_url, "/auth_tokens"), "x-goog-api-key", p.key, "{\"uses\":1,\"bidiGenerateContentSetup\":$setup}")?, p.headers)?, "name")
     }
 }
 
@@ -102,7 +103,7 @@ priv fn live_message(c: std.json.Cursor) -> Vec<VoiceMessage> fails { std.json.B
                 let bytes = try std.enc.base64_decode_vec(std.bytes.of_str(label(d, "data")?), .Standard)
                 match bytes {
                     .Ok(b) => out.push(.Audio { item: "", bytes: b.clone() })
-                    .Err(_) => fail broken("the audio is not base64")
+                    .Err(_) => fail bad_reply("the audio is not base64")
                 }
             }
         }
@@ -124,10 +125,10 @@ priv fn live_message(c: std.json.Cursor) -> Vec<VoiceMessage> fails { std.json.B
     if over {
         let usage = Usage {}
         if c.opt_field("usageMetadata")? is .Some(u) {
-            usage.input = u.u64_or("promptTokenCount", 0)? + u.u64_or("toolUsePromptTokenCount", 0)?
+            usage.input = std.u64.saturating_add(u.u64_or("promptTokenCount", 0)?, u.u64_or("toolUsePromptTokenCount", 0)?)
             usage.cache_read = u.u64_or("cachedContentTokenCount", 0)?
             usage.reasoning = u.u64_or("thoughtsTokenCount", 0)?
-            usage.output = u.u64_or("responseTokenCount", 0)? + usage.reasoning
+            usage.output = std.u64.saturating_add(u.u64_or("responseTokenCount", 0)?, usage.reasoning)
         }
         out.push(.Ended { finish: .Stop, usage })
     }

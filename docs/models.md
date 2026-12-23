@@ -1,14 +1,13 @@
 # Models
 
 A provider is a struct that says which model to call and how. You make one with a function such as
-`pulse.anthropic(model, key)`, and give it to any function of Pulse that needs a model. To change the model,
-change that call:
+`pulse.anthropic(model, key)`, and put it in `Agent.model`. To change the model, change that call:
 
 ```blood
-    std.sys.Stdio.eprintln(pulse.text(pulse.openai("gpt-6.3-astra", key), prompt)?)
-    std.sys.Stdio.eprintln(pulse.text(pulse.gemini("gemini-4-argon", key), prompt)?)
-    std.sys.Stdio.eprintln(pulse.text(pulse.openrouter("deepseek/deepseek-v4-pro", key), prompt)?)
-    std.sys.Stdio.eprintln(pulse.text(pulse.compatible("qwen4", "", "http://localhost:11434/v1"), prompt)?)
+    let openai = pulse.openai("gpt-6.3-astra", key)
+    let gemini = pulse.gemini("gemini-4-argon", key)
+    let openrouter = pulse.openrouter("deepseek/deepseek-v4-pro", key)
+    let own = pulse.compatible("qwen4", "", "http://localhost:11434/v1")
 ```
 
 | Struct | API it calls | Functions that make one |
@@ -59,7 +58,7 @@ For a setting that Pulse has no field for, use `extra`: a JSON object whose memb
     pulse.Compatible { extra: r#"{"models":["openai/gpt-6.2-sol"]}"#, ..pulse.openrouter("openai/gpt-6.3-astra", key) }
 ```
 
-`base_url` sends the requests to a proxy or a gateway.
+`base_url` sends the requests to a proxy or a gateway. A slash at its end makes no difference.
 
 ## Tools that run at the provider
 
@@ -127,6 +126,10 @@ Pulse handles most of these for you. The last column says what is left:
 | Groq | Some models write `<think>` tags into the text | Set `extra: r#"{"reasoning_format":"parsed"}"#` |
 | Mistral | It sends reasoning inside the text, and accepts only tool call ids of nine letters and digits | Nothing |
 | OpenRouter | It streams reasoning in small pieces that must be joined before they are sent back | Nothing |
+
+OpenAI enforces a schema only if every field is required. If a type or a tool has an optional field or one
+with a default, Pulse still sends the schema, and OpenAI treats it as advice. Pulse checks the reply either
+way.
 
 When a provider sends no id for a tool call, or the same id twice, Pulse makes one.
 

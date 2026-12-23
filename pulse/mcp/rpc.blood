@@ -59,6 +59,21 @@ priv fn rpc_reply(text: str, id: str) -> Option<Rpc> {
     } catch { std.json.Bad { .. } => .None }
 }
 
+/// What to say to a question of the server. A server of the old protocol may ask things too.
+priv fn reply_to(message: str) -> Option<str> {
+    try {
+        let c = std.json.Cursor.new(message)
+        if !(c.kind()? is .Object) { return .None }
+        let .Some(id) = c.opt_field("id")? else { return .None }
+        let id = std.text.from_utf8_lossy(id.raw()?)
+        match label(c, "method")? {
+            "" => .None
+            "ping" => .Some("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}")
+            _ => .Some("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"This client cannot do that.\"}}")
+        }
+    } catch { std.json.Bad { .. } => .None }
+}
+
 priv fn may_be_old(code: i64, versions: Vec<str>) -> bool { !MCP_MODERN_ERRORS.contains(code) || versions.any({ v => MCP_OLD.contains(v) }) }
 
 priv fn version_agreed(rpc: Rpc) -> str fails { Failure } {
@@ -82,9 +97,11 @@ priv fn server_name(result: str) -> str {
     } catch { std.json.Bad { .. } => "" }
 }
 
-priv fn mcp_refused(message: str) -> Failure { Failure { kind: .Server, message: "The MCP server answered: $message" } }
+priv fn mcp_refused(message: str) -> Failure { Failure { kind: .Server, message: "The MCP server answered: ${printable(message)}" } }
 
-priv fn mcp_unfit(why: str) -> Failure { Failure { kind: .Server, message: "The MCP server cannot be used: $why." } }
+priv fn mcp_unfit(why: str) -> Failure { Failure { kind: .Server, message: "The MCP server cannot be used: ${printable(why)}." } }
+
+priv fn mcp_too_long() -> Failure { mcp_unfit("its answer is longer than 16 MB") }
 
 /// Raw line breaks can only stand between the tokens of JSON.
 priv fn one_line(json: str) -> str { json.replace("\n", " ").replace("\r", " ") }

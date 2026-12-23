@@ -62,14 +62,12 @@ test "the answers go out together when nothing waits any more" {
     let s = asking(.Approval)
     assert s.status is .Asking && !s.busy()
     assert s.asking().len() == 2
-    s.approve("old")
-    s.respond("h1", "This is no question.")
+    assert !s.approve("old") && !s.respond("h1", "This is no question.")
     assert s.asking().len() == 2
-    s.approve("h1")
-    s.approve("h1")
+    assert s.approve("h1") && !s.approve("h1")
     assert s.next_order() is .None
     assert s.asking().len() == 1
-    s.deny("h2", "Too dear.")
+    assert s.deny("h2", "Too dear.")
     assert s.status is .Waiting
     assert s.next_order() == .Some(Order.Resume { answers: [
         Answer { ask: Ask { id: "h1", kind: .Approval, why: "Sure?" }, call: "c1", choice: .Approve }
@@ -79,10 +77,9 @@ test "the answers go out together when nothing waits any more" {
 
 test "a question takes an answer and no approval" {
     let s = asking(.Question { schema: "" })
-    s.deny("h2")
-    s.approve("h1")
+    assert s.deny("h2") && !s.approve("h1")
     assert s.next_order() is .None
-    s.respond("h1", "Large")
+    assert s.respond("h1", "Large")
     assert s.next_order() is .Some(.Resume { answers }) && answers.len() == 2 && answers[1].choice == .Respond { answer: "Large" }
 }
 
@@ -116,8 +113,7 @@ test "a retry repeats a load and an answer, and loads when the chat has changed"
     s.retry()
     assert s.next_order() is .Some(.Load)
     let s = asking(.Approval)
-    s.approve("h1")
-    s.approve("h2")
+    assert s.approve("h1") && s.approve("h2")
     let _ = s.next_order()
     s.take(.Failed { why: "Down." })
     s.retry()

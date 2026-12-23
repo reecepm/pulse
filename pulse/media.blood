@@ -19,8 +19,9 @@ pub struct ImageRequest {
 pub struct Images {
     pub files: Vec<File>
     pub text: str = ""
-    /// Why some of the pictures are missing, once for each request that the provider refused.
-    pub refused: Vec<str> = []
+    /// Why some of the pictures are missing, once for each request that gave none. When the provider
+    /// refused to draw, the kind is `.Output`.
+    pub missing: Vec<Failure> = []
     pub usage: Usage = Usage {}
 }
 
@@ -28,14 +29,14 @@ pub trait ImageProvider {
     /// The most pictures that one request makes.
     fn images_per_request(p: Self) -> u64
     fn request(p: Self, want: ImageRequest) -> http.ClientRequest fails { Failure }
-    /// A failure of the kind `.Output`, here and from `refused`, says that this request gives no
-    /// picture. The other requests go on.
+    /// A failure of the kind `.Output`, here and from `refused`, says that the provider will not draw
+    /// this.
     fn read(p: Self, want: ImageRequest, body: [u8]) -> Images fails { Failure }
     fn refused(p: Self, status: u16, headers: http.ClientHeaders, body: [u8]) -> Failure
 }
 
 /// Where one request makes fewer pictures than `count`, it sends several, four at a time. Fails
-/// when the provider refuses all of them. When it refuses some, see `Images.refused`.
+/// when no request gives a picture. When only some give none, see `Images.missing`.
 pub fn image<M: ImageProvider>(model: M, want: ImageRequest) -> Images needs { http.Client, std.sys.Clock } fails { Failure } {
     let requests: Vec<http.ClientRequest> = []
     let left = std.num.max<u64>(want.count, 1)
@@ -45,18 +46,16 @@ pub fn image<M: ImageProvider>(model: M, want: ImageRequest) -> Images needs { h
         left -= n
     }
     let out = Images { files: [] }
-    let turned_down: Vec<str> = []
-    ask_many(requests, 4, 2, { (s: u16, h: http.ClientHeaders, b: [u8]) -> Result<bool, Failure> =>
+    let lost: Vec<Failure> = []
+    ask_many(requests, 4, 2, { (s: u16, h: http.ClientHeaders, b: [u8]) -> Failure =>
         let why = ImageProvider.refused(model, s, h, b)
-        if !(why.kind is .Output) { return .Err(why) }
-        turned_down.push(why.message.clone())
-        .Ok(true)
+        if why.kind is .Output { Failure { retryable: false, ..why } } else { why }
     }, { (_: u64, b: [u8]) -> Result<bool, Failure> =>
         let got = try ImageProvider.read(model, want, b)
         match got {
             .Ok(some) => {
                 for f in some.files { out.files.push(f.clone()) }
-                for why in some.refused { out.refused.push(why.clone()) }
+                for why in some.missing { out.missing.push(why.clone()) }
                 if some.text.len() > 0 {
                     if out.text.len() > 0 { out.text.push("\n") }
                     out.text.push(some.text)
@@ -64,16 +63,13 @@ pub fn image<M: ImageProvider>(model: M, want: ImageRequest) -> Images needs { h
                 out.usage = out.usage.plus(some.usage)
                 .Ok(true)
             }
-            .Err(why) => {
-                if !(why.kind is .Output) { return .Err(why) }
-                out.refused.push(why.message.clone())
-                .Ok(true)
-            }
+            .Err(why) => .Err(why)
         }
-    })?
-    for why in turned_down { out.refused.push(why.clone()) }
+    }, { (_: u64, why: Failure) -> Result<bool, Failure> => { lost.push(why.clone()); .Ok(true) } })?
+    for why in lost { out.missing.push(why.clone()) }
     if out.files.len() == 0 {
-        fail Failure { kind: .Output, message: if out.refused.len() > 0 { "The provider did not draw this: ${out.refused[0]}" } else { "The reply holds no picture." } }
+        for why in out.missing { if !(why.kind is .Output) { fail why.clone() } }
+        fail Failure { kind: .Output, message: if out.missing.len() > 0 { "The provider did not draw this: ${out.missing[0].message}" } else { "The reply holds no picture." } }
     }
     out
 }
@@ -116,14 +112,17 @@ pub struct Speech {
 
 pub fn speak<M: SpeechProvider>(model: M, want: SpeechRequest) -> Speech needs { http.Client, std.sys.Clock } fails { Failure } {
     let audio: Vec<u8> = []
-    let (media, usage) = speak_live(model, want, { b: [u8] => for x in b { audio.push(x) } })?
+    let about = speak_live(model, want, { b: [u8] => for x in b { audio.push(x) } })?
     whole_wav(mut audio)
-    Speech { audio, media_type: media, usage }
+    Speech { audio, media_type: about.media_type, usage: about.usage }
 }
 
-/// Returns the media type and the tokens. Once some of the speech was given, the request is not
-/// sent again.
-pub fn speak_live<M: SpeechProvider>(model: M, want: SpeechRequest, on_audio: [u8] -> ()) -> (str, Usage) needs { http.Client, std.sys.Clock } fails { Failure } {
+/// What is known of a speech once all of it was given.
+@derive(Eq, Show)
+pub struct SpeechInfo { pub media_type: str, pub usage: Usage = Usage {} }
+
+/// Once some of the speech was given, the request is not sent again.
+pub fn speak_live<M: SpeechProvider>(model: M, want: SpeechRequest, on_audio: [u8] -> ()) -> SpeechInfo needs { http.Client, std.sys.Clock } fails { Failure } {
     if want.text.trim().len() == 0 { fail Failure { kind: .Rejected, message: "There is no text to say." } }
     let request = SpeechProvider.request(model, want)?
     let state = SpeechDraft {}
@@ -144,7 +143,7 @@ pub fn speak_live<M: SpeechProvider>(model: M, want: SpeechRequest, on_audio: [u
         .Ok(if state.done { .Whole } else if some { .Shown } else { .Nothing })
     })?
     if !played { fail Failure { kind: .Output, message: "The model gave no audio." } }
-    (state.media_type.clone(), state.usage)
+    SpeechInfo { media_type: state.media_type.clone(), usage: state.usage }
 }
 
 priv fn wav_head(rate: u32) -> Vec<u8> {
@@ -166,16 +165,23 @@ priv fn put_u32(mut w: std.bytes.Bytes, n: u32) { for shift in [0u32, 8u32, 16u3
 
 /// `wav_head` and OpenAI's stream leave the lengths open.
 priv fn whole_wav(mut audio: Vec<u8>) {
-    if audio.len() < 44 || !audio[0..4].eq(b"RIFF") || !audio[36..40].eq(b"data") { return }
-    let open = audio[40] == 255 && audio[41] == 255 && audio[42] == 255 && audio[43] == 255
-    if !open || audio.len() > 4294967295 { return }
-    let all = audio.len() - 8
-    let samples = audio.len() - 44
-    for i in 0..4u64 {
-        audio[4 + i] = ((all >> (i * 8)) & 255).to_u8()
-        audio[40 + i] = ((samples >> (i * 8)) & 255).to_u8()
+    if audio.len() < 12 || audio.len() > 4294967295 || !audio[0..4].eq(b"RIFF") || !audio[8..12].eq(b"WAVE") { return }
+    let at: u64 = 12
+    while at + 8 <= audio.len() {
+        let size: u64 = 0
+        for i in 0..4u64 { size += audio[at + 4 + i].to_u64() << (i * 8) }
+        if audio[at..at + 4].eq(b"data") {
+            if size == 4294967295 {
+                put_length(mut audio, 4, audio.len() - 8)
+                put_length(mut audio, at + 4, audio.len() - at - 8)
+            }
+            return
+        }
+        at += 8 + size + size % 2
     }
 }
+
+priv fn put_length(mut audio: Vec<u8>, at: u64, n: u64) { for i in 0..4u64 { audio[at + i] = ((n >> (i * 8)) & 255).to_u8() } }
 
 @derive(Eq, Show)
 pub struct TranscriptRequest {
@@ -194,7 +200,7 @@ pub struct Utterance { pub text: str, pub start_ms: u64 = 0, pub end_ms: u64 = 0
 @derive(std.Json, Eq, Show)
 pub struct Transcript {
     pub text: str = ""
-    /// Words or sentences, for a recording with `times` or `speakers`.
+    /// Words or sentences, for a request with `timestamps` or `speakers`.
     pub pieces: Vec<Utterance> = []
     pub languages: Vec<str> = []
     /// 0 when the provider did not say.
@@ -252,7 +258,7 @@ priv fn events_in(mut sse: http.SseParser, bytes: [u8]) -> Vec<str> fails { Fail
     let out: Vec<str> = []
     let at: u64 = 0
     loop {
-        let event = try { sse.step(bytes, mut at)? } catch { http.BadReply { .. } => fail broken("it is not a valid event stream") }
+        let event = try { sse.step(bytes, mut at)? } catch { http.BadReply { .. } => fail bad_reply("it is not a valid event stream") }
         let .Some(e) = event else { return out }
         out.push(e.data.clone())
     }

@@ -29,7 +29,7 @@ pub fn Chat.ui_messages(c: Chat) -> str {
             let .Some(q) = h.question else { continue }
             put_ui_part(mut w, "step-start", { mut _w => () })
             put_ui_part(mut w, "tool-question", { mut w => {
-                w.field_str("toolCallId", h.id)
+                w.field_str("toolCallId", h.id.text)
                 w.field_str("state", "input-available")
                 put_ui_question(mut w, h, q)
             } })
@@ -94,7 +94,7 @@ priv fn put_ui_state(mut w: std.json.Writer, c: Chat, at: u64, id: str) {
         w.field_str("state", if asked { "approval-requested" } else { "approval-responded" })
         w.key("approval")
         w.begin_object()
-        w.field_str("id", h.id)
+        w.field_str("id", h.id.text)
         if !asked { w.field_bool("approved", true) }
         if h.why.len() > 0 { w.field_str("requestReason", h.why) }
         w.end_object()
@@ -108,14 +108,21 @@ priv fn put_ui_state(mut w: std.json.Writer, c: Chat, at: u64, id: str) {
 /// Of all that the page sends, only the user's last message or the answers to `Chat.asking` are
 /// used, so a page cannot make up what the model or a tool said.
 ///
+/// When the page asks for another reply and the last run broke off after a tool ran, that run goes on.
+///
 /// A page that is set up to send only its last message works too, but cannot edit an earlier one.
-pub fn Chat.take_ui(mut c: Chat, body: str) fails { BadPost } {
+pub fn Chat.take_ui(mut c: Chat, body: str) -> UiStream fails { BadPost } {
     let post = try { read_ui_post(body)? } catch { std.json.Bad { .. } => fail not_ui() }
     if post.count == 0 { fail BadPost { reason: "There are no messages." } }
     if post.again {
         let users = user_places(c)
         if users.len() == 0 { fail stale_post() }
         let shown = if c.archived == 0 && post.users > 0 && post.users <= users.len() { post.users } else { users.len() }
+        if c.archived == 0 && post.count == 1 && users.len() > 1 {
+            // The page shows only the first message, or sends only its last one.
+            if said_same(c.messages[users[users.len() - 1]], post.said) { shown = users.len() } else if !said_same(c.messages[users[0]], post.said) { fail stale_post() }
+        }
+        if shown == users.len() && broke_off(c) { return replaying(c) }
         c.back_to(users[shown - 1] + 1)
     } else if post.role == "user" {
         let shown = if post.count > 1 || post.edited { post.users } else { 0 }
@@ -126,6 +133,7 @@ pub fn Chat.take_ui(mut c: Chat, body: str) fails { BadPost } {
         if settled == 0 { fail stale_post() }
         c = next
     }
+    UiStream.new(c)
 }
 
 priv fn not_ui() -> BadPost { BadPost { reason: "The body is not a post of a UI message chat." } }
@@ -150,7 +158,7 @@ priv fn read_ui_post(body: str) -> UiPost fails { std.json.Bad } {
         if out.role == "user" { out.users += 1 }
         out.last = std.text.from_utf8_lossy(m.raw()?)
     }
-    if out.role != "user" || out.again { return out }
+    if out.role != "user" { return out }
     let parts = std.json.Cursor.new(out.last).field("parts")?
     while parts.next_elem()? is .Some(p) {
         match label(p, "type")? {
@@ -182,7 +190,7 @@ priv fn settle_ui(mut c: Chat, message: str) -> u64 fails { std.json.Bad } {
 
 priv fn settle_ui_hold(mut c: Chat, h: Hold, p: std.json.Cursor) -> bool fails { std.json.Bad } {
     if h.external || h.question is .Some(_) {
-        if label(p, "toolCallId")? != (if h.external { h.call.id.clone() } else { h.id.clone() }) { return false }
+        if label(p, "toolCallId")? != (if h.external { h.call.id.clone() } else { h.id.text.clone() }) { return false }
         return match label(p, "state")? {
             "output-error" => (try c.deny(h.id, label(p, "errorText")?)) is .Ok(_)
             "output-available" => p.opt_field("output")? is .Some(o) && (try c.respond(h.id, answer_from(o, h)?)) is .Ok(_)
@@ -190,7 +198,7 @@ priv fn settle_ui_hold(mut c: Chat, h: Hold, p: std.json.Cursor) -> bool fails {
         }
     }
     let .Some(a) = p.opt_field("approval")? else { return false }
-    if label(a, "id")? != h.id { return false }
+    if label(a, "id")? != h.id.text { return false }
     let .Some(approved) = a.opt_field("approved")? else { return false }
     if approved.as_bool()? { return (try c.approve(h.id)) is .Ok(_) }
     let why = label(a, "reason")?

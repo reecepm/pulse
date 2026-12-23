@@ -39,6 +39,12 @@ over Blood's own TLS.
 `pulse.curl` refuses plain HTTP, except to your own machine. `pulse.curl.Config { allow_http: true }` allows
 it everywhere.
 
+TLS 1.2 is the minimum. A server that offers only an older version is refused, and it never gets your key.
+
+`pulse.curl` obeys the proxy settings in the environment: `https_proxy`, `ALL_PROXY` and `no_proxy`. An HTTPS
+request goes through the proxy as a tunnel, so the proxy sees the host name but not your key or the text.
+Requests to your own machine never use a proxy.
+
 To trust your own certificates, set `ca_file` to a PEM file. On Linux, the system's certificates often come
 from the package `ca-certificates`, which a small container image may not have.
 

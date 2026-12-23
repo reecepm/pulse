@@ -24,8 +24,8 @@ test "Gemini's calls go back with their signatures, and results with the tool's 
         assert events[0] == .Reasoning { part: 0, delta: "**Weather** " }
         assert events[events.len() - 1] == ending(.ToolCalls, Usage { input: 33, output: 56, reasoning: 40 })
         assert chat.waiting()[0].input == r#"{"city":"Lisbon"}"#
-        chat.answer("fn02a", "Sunny.")
-        chat.refuse("fn02b", "No dice.")
+        chat.answer("fn02a", "Sunny.")?
+        chat.refuse("fn02b", "No dice.")?
         assert body_for(flash(), chat)?.contains(r#"{"type":"thought","signature":"signed-thought-02==","summary":[{"type":"text","text":"**Weather** Ask the tool."}]},{"type":"function_call","id":"fn02a","name":"get_weather","arguments":{"city":"Lisbon"}},{"type":"function_call","id":"fn02b","name":"roll_die","arguments":{},"signature":"signed-call-02=="},{"type":"function_result","call_id":"fn02a","name":"get_weather","result":[{"type":"text","text":"Sunny."}]},{"type":"function_result","call_id":"fn02b","name":"roll_die","is_error":true,"result":[{"type":"text","text":"No dice."}]}"#)
         assert !body_for(astra(), chat)?.contains("signed-")
     }

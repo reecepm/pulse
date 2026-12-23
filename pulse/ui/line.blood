@@ -54,15 +54,15 @@ pub fn Line.sync(line: Line, mut state: ChatState) needs { std.sys.Net } {
 /// Returns `true` when the agent has to run, which `Line.answer` does, and `false` when the window
 /// has closed.
 pub fn Line.next(line: Line, mut chat: pulse.Chat) -> bool needs { std.sys.Net } {
-    while line.take_order() is .Some(order) {
+    while line_take_order(line) is .Some(order) {
         match order {
             .Load => {
-                line.push(.Chat { messages: shown(chat) })
-                line.push(.Over { asks: asks_of(chat) })
+                line_push(line, .Chat { messages: shown(chat) })
+                line_push(line, .Over { asks: asks_of(chat) })
                 continue
             }
             .Say { text, files } => chat.user_with(text, files)
-            .Again => { rewind(mut chat); line.push(.Chat { messages: shown(chat) }) }
+            .Again => { rewind(mut chat); line_push(line, .Chat { messages: shown(chat) }) }
             .Resume { answers } => {
                 for a in answers { decide(mut chat, a) }
                 line.tell_settled(chat, answers)
@@ -74,7 +74,7 @@ pub fn Line.next(line: Line, mut chat: pulse.Chat) -> bool needs { std.sys.Net }
     false
 }
 
-fn Line.tell_settled(line: Line, chat: pulse.Chat, answers: [Answer]) needs { std.sys.Net } {
+priv fn Line.tell_settled(line: Line, chat: pulse.Chat, answers: [Answer]) needs { std.sys.Net } {
     if chat.messages.len() == 0 { return }
     for p in chat.messages[chat.messages.len() - 1].parts {
         let .Result { id, name, output, failed, .. } = p else { continue }
@@ -84,8 +84,8 @@ fn Line.tell_settled(line: Line, chat: pulse.Chat, answers: [Answer]) needs { st
 
 /// `ChatState.stop` cancels it.
 pub fn Line.answer(line: Line, mut chat: pulse.Chat, run: |mut pulse.Chat| -> Result<pulse.Reply, pulse.Failure>) needs { std.sys.Net, std.tasks.Tasks } {
-    let went = line.stoppable({ => run(mut chat) })
-    line.push(match went {
+    let went = line_stoppable(line, { => run(mut chat) })
+    line_push(line, match went {
         .Err(e) => .Failed { why: e.message.clone() }
         .Ok(r) => match r.finish {
             .Stop | .Paused | .Waiting => .Over { asks: asks_of(chat) }
@@ -97,14 +97,14 @@ pub fn Line.answer(line: Line, mut chat: pulse.Chat, run: |mut pulse.Chat| -> Re
     })
 }
 
-fn Line.take_order(line: Line) -> Option<Order> {
+priv fn line_take_order(line: Line) -> Option<Order> {
     let got = try line.orders.recv()
     let .Ok((turn, order)) = move got else { return .None }
     line.shared.with { mut s => s.active_turn = turn }
     .Some(move order)
 }
 
-fn Line.stoppable<R>(line: Line, work: || -> R) -> R needs { std.tasks.Tasks } {
+priv fn line_stoppable<R>(line: Line, work: || -> R) -> R needs { std.tasks.Tasks } {
     let stop = std.tasks.CancelSource.new()
     let held = line.shared.with { mut s =>
         if s.turn != s.active_turn { stop.cancel() }
@@ -123,16 +123,16 @@ fn Line.stoppable<R>(line: Line, work: || -> R) -> R needs { std.tasks.Tasks } {
     out
 }
 
-pub fn Line.tell(line: Line, e: pulse.Event) needs { std.sys.Net } { line.push(.Event(e.clone())) }
+pub fn Line.tell(line: Line, e: pulse.Event) needs { std.sys.Net } { line_push(line, .Event(e.clone())) }
 
-fn Line.push(line: Line, move news: News) needs { std.sys.Net } {
+priv fn line_push(line: Line, move news: News) needs { std.sys.Net } {
     let ring = line.shared.with { mut s =>
         if s.turn == s.active_turn { s.news.push(move news); s.news.len() == 1 } else { false }
     }
     if ring { let _ = try std.sys.Net.send(line.hammer, [1u8]) }
 }
 
-fn Line.turn_over(line: Line) -> u64 {
+priv fn Line.turn_over(line: Line) -> u64 {
     line.shared.with { mut s =>
         s.turn += 1
         s.news = []
@@ -152,8 +152,8 @@ priv const NOT_ALLOWED: str = "The user did not allow this."
 
 priv fn decide(mut chat: pulse.Chat, a: Answer) {
     let _ = match a.choice {
-        .Approve => try chat.approve(a.ask.id)
-        .Deny { why } => try chat.deny(a.ask.id, if why.len() > 0 { why } else { NOT_ALLOWED })
-        .Respond { answer } => try chat.respond(a.ask.id, answer)
+        .Approve => try chat.approve(pulse.HoldId { text: a.ask.id.clone() })
+        .Deny { why } => try chat.deny(pulse.HoldId { text: a.ask.id.clone() }, if why.len() > 0 { why } else { NOT_ALLOWED })
+        .Respond { answer } => try chat.respond(pulse.HoldId { text: a.ask.id.clone() }, answer)
     }
 }

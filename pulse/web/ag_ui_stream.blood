@@ -23,9 +23,11 @@ pub struct AgUiStream {
 /// Call `Chat.take_ag_ui` first.
 pub fn AgUiStream.new(chat: Chat, input: AgUiInput) -> AgUiStream {
     let settled: str = ""
-    for p in results_since(chat) {
+    // The client has dropped the reply that goes on.
+    let goes_on = input.said is .Some(_) && broke_off(chat)
+    if goes_on { settled = ag_ui_snapshot(chat, []) } else { for p in results_since(chat) {
         if p is .Result { id, output, failed, .. } && !input.results.any({ r => r.id == id }) { settled.push(ag_ui_result(id, output, failed)) }
-    }
+    } }
     AgUiStream { thread: input.thread.clone(), run: input.run.clone(), turn: page_id(chat, turn_start(chat)), made: made_in_turn(chat), settled }
 }
 
@@ -163,7 +165,7 @@ priv const APPROVAL_SCHEMA: str = r#"{"type":"object","properties":{"approved":{
 priv fn put_interrupt(mut w: std.json.Writer, h: Hold) {
     let schema: str = if h.question is .Some(q) { q.schema.clone() } else { APPROVAL_SCHEMA.clone() }
     w.begin_object()
-    w.field_str("id", h.id)
+    w.field_str("id", h.id.text)
     w.field_str("reason", if h.question is .Some(_) { "input_required" } else { "tool_call" })
     if h.why.len() > 0 { w.field_str("message", h.why) }
     w.field_str("toolCallId", h.call.id)

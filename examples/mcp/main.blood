@@ -40,7 +40,7 @@ layer Site: http.App {
     }
 }
 
-fn say(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$text\n")) }
+fn say(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("${pulse.printable(text)}\n") }
 
 fn show(tools: Vec<pulse.ToolSpec>, left_out: Vec<str>) needs { std.sys.Stdio } {
     for t in tools { say("${t.name}: ${t.description}\n    ${t.input_schema}") }
@@ -61,31 +61,25 @@ fn store(file: str, login: pulse.McpLogin) needs { std.sys.Fs } fails { std.sys.
     std.sys.Fs.write_all(fd, std.bytes.of_str(std.json.encode(login)))?
 }
 
-/// The browser may ask for other things before.
-fn wait_for_callback(listener: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+/// Browsers ask for other things too, and open connections that they do not use.
+fn wait_for_callback(listener: std.os.Fd, state: str) -> str needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     loop {
         let fd = std.sys.Net.accept(listener)?
-        defer { std.sys.Net.close(move fd) ?? () }
-        let rx = std.bytes.Bytes.new()
-        while !(rx.to_str() ?? "").contains("\r\n\r\n") {
-            let got = try std.sys.Net.recv_upto(fd, mut rx, 65536)
-            if got == .Ok(0) || got is .Err(_) { break }
-        }
-        let words = (rx.to_str() ?? "").split(" ")
-        let ours = words.len() > 1 && words[1].starts_with("/callback?")
-        let (status, text) = if ours { ("200 OK", "You can close this page.") } else { ("404 Not Found", "") }
-        let _ = try std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 $status\r\ncontent-type: text/plain\r\ncontent-length: ${text.len()}\r\nconnection: close\r\n\r\n$text"))
-        if ours { return words[1].clone() }
+        defer std.sys.Net.close_quiet(move fd)
+        let .Some(request) = local.receive(fd) else { continue }
+        let ours = request.path.starts_with("/callback?") && request.path.contains("state=$state")
+        local.reply(fd, if ours { 200 } else { 404 }, "text/plain", if ours { "You can close this page." } else { "" })
+        if ours { return request.path }
     }
 }
 
-fn sign_in(server: str, file: str) needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { pulse.Failure, std.sys.IoError } {
+fn sign_in(server: str, file: str) needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio } fails { pulse.Failure, std.sys.IoError } {
     let listener = http.listen(CALLBACK_PORT)?
     defer { std.sys.Net.close(move listener) ?? () }
     let app = pulse.McpApp { name: "Pulse example", callback: "http://127.0.0.1:$CALLBACK_PORT/callback", client_id: std.sys.Env.var("MCP_APP_ID") ?? "", client_secret: std.sys.Env.var("MCP_APP_SECRET") ?? "", issuer: std.sys.Env.var("MCP_APP_ISSUER") ?? "" }
     let pending = pulse.mcp_sign_in(http.ClientRequest.post(server), app)?
     say("Open this page:\n${pending.url}")
-    store(file, pending.finish(wait_for_callback(listener)?)?)?
+    store(file, pending.finish(wait_for_callback(listener, pending.state)?)?)?
     say("Signed in.")
 }
 
@@ -149,7 +143,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
             provide { pulse.curl.Curl, pulse.curl.Client.Curl(pulse.curl.Config {}) } {
                 try { call(at(args, 1), at(args, 2), input, answers)?; 0 } catch {
                     pulse.Failure { message, .. } => { std.sys.Stdio.eprintln(message); 1 }
-                    pulse.ToolError { message, question, .. } => { std.sys.Stdio.eprintln(if question is .Some(q) { "asks: ${q.text} ${q.schema}" } else { "failed: $message" }); 2 }
+                    pulse.ToolError { message, question, .. } => { std.sys.Stdio.eprintln(pulse.printable(if question is .Some(q) { "asks: ${q.text} ${q.schema}" } else { "failed: $message" })); 2 }
                 }
             }
         }

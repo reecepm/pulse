@@ -24,8 +24,17 @@ fn read_file(path: str) -> str needs { std.sys.Fs } fails { pulse.ToolError } {
     try { std.sys.Fs.read_text(path)? } catch { _ => fail pulse.ToolError { message: "Cannot read $path." } }
 }
 
-fn shell(command: str) -> str needs { std.sys.Process } fails { pulse.ToolError } {
-    let ran = try std.sys.Process.run_status(std.sys.Command { args: ["-c", command.clone()], timeout_ns: 60000000000, ..std.sys.command("sh") })
+const SHELL_ENV: [str; 8] = ["PATH", "HOME", "USER", "SHELL", "LANG", "TERM", "TMPDIR", "TZ"]
+
+/// A command must not see the API key: what it prints is stored and goes to the model.
+fn shell_env() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for name in SHELL_ENV { if std.sys.Env.var(name) is .Some(value) { out.push("$name=$value") } }
+    out
+}
+
+fn shell(command: str) -> str needs { std.sys.Env, std.sys.Process } fails { pulse.ToolError } {
+    let ran = try std.sys.Process.run_status(std.sys.Command { args: ["-c", command.clone()], env: .Some(shell_env()), timeout_ns: 60000000000, ..std.sys.command("sh") })
     match ran {
         .Ok(out) => match out.status {
             .Code(0) => "${out.stdout}${out.stderr}"
@@ -43,12 +52,12 @@ fn check(want: Kit) -> pulse.Verdict {
 }
 
 fn turn(file: str, agent: pulse.Agent<pulse.Anthropic>, mut chat: pulse.Chat) -> bool
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { pulse.Failure, std.sys.IoError }
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { pulse.Failure, std.sys.IoError }
 {
     let run = pulse.Run.new<Kit>()
     loop {
         save(file, chat)?
-        match run.advance(agent, mut chat, { e => if e is .Text { delta, .. } { say(delta) } })? {
+        match run.advance(agent, mut chat, { e => if e is .Text { delta, .. } { say(pulse.printable(delta)) } })? {
             .Calls(calls) => for call in chat.review(calls, { (want: Kit) -> pulse.Verdict => check(want) }) {
                 run.answer(mut chat, call, { _ => () }, { want: Kit, _ => match want {
                     .ReadFile { path } => try read_file(path)
@@ -57,7 +66,7 @@ fn turn(file: str, agent: pulse.Agent<pulse.Anthropic>, mut chat: pulse.Chat) ->
             }
             .Over(reply) => {
                 save(file, chat)?
-                for h in chat.asking() { say("\n${h.why}") }
+                for h in chat.asking() { say("\n${pulse.printable(h.why, true)}") }
                 say("\n")
                 break reply.finish != .Waiting
             }

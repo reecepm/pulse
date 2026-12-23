@@ -1,7 +1,7 @@
 namespace pulse.ui
 
 /// The bytes can be cut anywhere. Events that it does not know are left out.
-pub struct AgUiReader {
+priv struct AgUiReader {
     priv sse: http.SseParser = http.SseParser.new()
     priv next: u64 = 0
     priv text: u64 = 0
@@ -10,9 +10,7 @@ pub struct AgUiReader {
     priv over: bool = false
 }
 
-pub fn AgUiReader.new() -> AgUiReader { AgUiReader {} }
-
-pub fn AgUiReader.feed(mut r: AgUiReader, bytes: [u8]) -> Vec<News> {
+priv fn reader_feed(mut r: AgUiReader, bytes: [u8]) -> Vec<News> {
     let out: Vec<News> = []
     let at: u64 = 0
     while !r.over {
@@ -23,7 +21,7 @@ pub fn AgUiReader.feed(mut r: AgUiReader, bytes: [u8]) -> Vec<News> {
     out
 }
 
-pub fn AgUiReader.ended(mut r: AgUiReader) -> Vec<News> {
+priv fn reader_ended(mut r: AgUiReader) -> Vec<News> {
     if std.mem.replace(mut r.over, true) { [] } else { [.Failed { why: "The connection ended before the reply was whole." }] }
 }
 

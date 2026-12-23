@@ -61,7 +61,7 @@ priv fn asked_for(c: std.json.Cursor, asker: str, answers: Vec<str>, mut used: u
             if label(form, "mode")? == "url" { fail ToolError { message: "The tool wants the user to open a page: ${label(form, "url")?}" } }
             if used >= answers.len() {
                 let schema: str = if form.opt_field("requestedSchema")? is .Some(s) { std.text.from_utf8_lossy(s.raw()?) } else { "{\"type\":\"object\"}" }
-                let text = "$asker asks: ${label(form, "message")?}"
+                let text = printable("$asker asks: ${label(form, "message")?}")
                 fail ToolError { message: text.clone(), question: .Some(Question { text, schema }) }
             }
             if given.len() > 0 { given.push(",") }

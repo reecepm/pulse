@@ -154,6 +154,37 @@ test "the next request uses the same connection" {
     }
 }
 
+fn first_piece(req: http.ClientRequest) -> str needs { http.Client } fails { http.ClientError } {
+    let (_, _, body) = http.OpenedResponse.into_parts(http.Client.open(req)?)
+    defer http.Client.close_body_quiet(move body)
+    std.text.from_utf8_lossy(http.Client.read_body(mut body, 100)?.data)
+}
+
+const CHUNKED: str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+test "a body closed just before its end leaves the connection to the next request" {
+    provide { Curl, Client.Curl(Config {}), std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let l = listener()?
+        defer std.sys.Net.close_quiet(move l)
+        let req = http.ClientRequest.get(url_of(l, "/")?).with_timeout(within(3000, 3000))
+        let (got, _) = all {
+            [first_piece(req)?, http.Client.execute(req)?.text()?],
+            serve(l, [.Hear, .Say(CHUNKED), .Say("3\r\none\r\n"), .Wait { ms: 100 }, .Say("0\r\n\r\n"), .Hear, .Say(reply("two"))]),
+        }
+        assert got == ["one", "two"]
+    }
+}
+
+test "closing a body that never ends takes less than a second" {
+    provide { Curl, Client.Curl(Config {}), std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let l = listener()?
+        defer std.sys.Net.close_quiet(move l)
+        let from = std.sys.Clock.now()
+        let (got, _) = all { first_piece(http.ClientRequest.get(url_of(l, "/")?))?, serve(l, [.Hear, .Say(CHUNKED), .Say("3\r\none\r\n"), .Gone]) }
+        assert got == "one" && std.sys.Clock.now() - from < 1000000000
+    }
+}
+
 test "a cancelled scope closes the connection at once, before and during a response" {
     provide { Curl, Client.Curl(Config {}), std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
         let l = listener()?

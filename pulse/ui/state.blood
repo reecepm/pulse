@@ -88,15 +88,15 @@ pub fn ChatState.send_with(mut s: ChatState, text: str, files: Vec<pulse.File>) 
     true
 }
 
-/// `ask` is `Ask.id`. One that does not wait is ignored. The work goes on when nothing else waits
-/// for a decision.
-pub fn ChatState.approve(mut s: ChatState, ask: str) { s.decide(ask, .Approve) }
+/// `ask` is `Ask.id`. The answer is `false`, and nothing changes, when that one does not wait for this
+/// kind of decision. The work goes on when nothing else waits.
+pub fn ChatState.approve(mut s: ChatState, ask: str) -> bool { s.decide(ask, .Approve) }
 
 /// The model reads `why`.
-pub fn ChatState.deny(mut s: ChatState, ask: str, why: str = "") { s.decide(ask, .Deny { why: why.clone() }) }
+pub fn ChatState.deny(mut s: ChatState, ask: str, why: str = "") -> bool { s.decide(ask, .Deny { why: why.clone() }) }
 
 /// Also gives the result of a call that the app ran.
-pub fn ChatState.respond(mut s: ChatState, ask: str, answer: str) { s.decide(ask, .Respond { answer: answer.clone() }) }
+pub fn ChatState.respond(mut s: ChatState, ask: str, answer: str) -> bool { s.decide(ask, .Respond { answer: answer.clone() }) }
 
 /// What was already shown stays.
 pub fn ChatState.stop(mut s: ChatState) {
@@ -148,13 +148,14 @@ priv fn ChatState.begin(mut s: ChatState, move order: Order) {
     s.orders.push(move order)
 }
 
-priv fn ChatState.decide(mut s: ChatState, ask: str, choice: Choice) {
-    if !(s.status is .Asking) { return }
-    let .Some(call) = s.asking().find({ c => c.state is .Asking(a) && a.id == ask && fits(a.kind, choice) }) else { return }
-    let .Asking(asked) = call.state else { return }
+priv fn ChatState.decide(mut s: ChatState, ask: str, choice: Choice) -> bool {
+    if !(s.status is .Asking) { return false }
+    let .Some(call) = s.asking().find({ c => c.state is .Asking(a) && a.id == ask && fits(a.kind, choice) }) else { return false }
+    let .Asking(asked) = call.state else { return false }
     s.answers.push(Answer { ask: asked.clone(), call: call.id.clone(), choice: choice.clone() })
     set_call(mut s.messages, call.id, .Pending)
     if s.asking().len() == 0 { s.begin(.Resume { answers: s.answers.clone() }) }
+    true
 }
 
 priv fn fits(kind: AskKind, choice: Choice) -> bool {

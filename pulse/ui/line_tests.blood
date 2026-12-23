@@ -44,7 +44,7 @@ test "a local agent streams into the window, asks it and goes on" {
             let _ = s.send("Buy it.")
             settle_until(line, mut s, { s => !s.busy() })
             assert s.status is .Asking
-            if s.asking()[0].state is .Asking(a) { s.approve(a.id) }
+            if s.asking()[0].state is .Asking(a) { let _ = s.approve(a.id) }
             settle_until(line, mut s, { s => !s.busy() })
             assert s.status is .Ready
             assert s.messages[1].parts == [.Text { text: "Let me see." }, call("c1", "buy", "{\"item\":\"hat\"}", .Done { output: "Bought hat." }), .Text { text: "Bought." }]
@@ -165,11 +165,36 @@ test "the window shows a call that the user did not allow, and what the app answ
             let s = ChatState.new()
             let _ = s.send("Buy it here.")
             settle_until(line, mut s, { s => !s.busy() })
-            for c in s.asking() { if c.state is .Asking(a) { if a.kind is .Approval { s.deny(a.id, "Too dear.") } else { s.respond(a.id, "Oslo") } } }
+            for c in s.asking() { if c.state is .Asking(a) { if a.kind is .Approval { let _ = s.deny(a.id, "Too dear.") } else { let _ = s.respond(a.id, "Oslo") } } }
             settle_until(line, mut s, { s => !s.busy() })
             assert s.messages[1].parts == [call("c1", "buy", "{\"item\":\"hat\"}", .Failed { why: "Too dear." }), call("c2", "where", "{}", .Done { output: "Oslo" }), .Text { text: "Then not." }]
             line.close()
             assert shown(other.join_ok()) == s.messages
         }
+    }
+}
+
+test "a run that was stopped before it began is cancelled at once" {
+    provide { std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.tasks.PoolTasks } {
+        let line = Line.open()?
+        defer line.release()
+        let s = ChatState.new()
+        let chat = pulse.Chat.new()
+        let _ = s.send("Count.")
+        line.sync(mut s)
+        assert line.next(mut chat)
+        s.stop()
+        line.sync(mut s)
+        let cancelled = false
+        line.answer(mut chat) { mut _c =>
+            for _ in 0u64..2000 {
+                if std.tasks.scope_cancelled() { cancelled = true; break }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+            .Err(pulse.Failure { kind: .Cancelled, message: "Stopped." })
+        }
+        assert cancelled
+        line.sync(mut s)
+        assert s.status is .Ready && s.messages.len() == 1
     }
 }

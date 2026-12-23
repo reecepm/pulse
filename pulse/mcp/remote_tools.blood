@@ -41,7 +41,7 @@ priv fn read_offer(page: str, prefix: str, on_http: bool, mut offer: Offer) -> s
     }
 }
 
-/// Every provider takes letters, digits, `_` and `-`, not first a digit or `-`, up to 128 of them.
+/// Every provider takes letters, digits, `_` and `-`, not first a digit or `-`, up to 64 of them.
 priv fn fitting_name(name: str) -> str {
     let fitted: str = ""
     for b in std.bytes.of_str(name) {
@@ -50,8 +50,8 @@ priv fn fitting_name(name: str) -> str {
         if fitted.len() == 0 && (b == '-' || (b >= '0' && b <= '9')) { fitted.push("_") }
         fitted.push(if taken { std.text.from_utf8_lossy([b]) } else { "_" })
     }
-    if fitted.len() <= 128 { return fitted }
-    "${fitted[0..119]}_${fingerprint([name.clone()])[0..8]}"
+    if fitted.len() <= 64 { return fitted }
+    "${fitted[0..55]}_${fingerprint([name.clone()])[0..8]}"
 }
 
 priv fn schema_trouble(schema: std.json.Cursor) -> str fails { std.json.Bad } {

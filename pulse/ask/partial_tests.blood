@@ -74,13 +74,13 @@ test "a typed answer grows while it streams" {
     ])
     provide { http.Client.Stub(replies([body])), Steps.Counted, std.sys.Clock.Fixed } {
         let seen: Vec<PartialTrip> = []
-        let trip = object_live(anthropic("claude-opus-5-6", "k"), "A trip.", { t: PartialTrip => seen.push(t.clone()) })?
-        assert trip == PartialTrip { place: "Lima", stops: ["sea"], days: .Some(12) }
+        let trip: Answer<PartialTrip> = object_live(Agent { model: anthropic("claude-opus-5-6", "k") }, "A trip.", { t: PartialTrip => seen.push(t.clone()) })?
+        assert trip.value == PartialTrip { place: "Lima", stops: ["sea"], days: .Some(12) }
         assert seen == [
             PartialTrip { place: "Li" },
             PartialTrip { place: "Lima" },
             PartialTrip { place: "Lima", stops: ["sea"] },
-            trip,
+            trip.value,
         ]
     }
 }

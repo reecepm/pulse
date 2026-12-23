@@ -80,19 +80,13 @@ layer McpByToken: http.Client needs { http.Client } {
 }
 
 test "calls at the same time that find the token run out renew it once" {
-    let wants = events_of([
-        r#"{"type":"message_start","message":{"usage":{"input_tokens":1,"output_tokens":1}}}"#
-        r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_01test","name":"find","input":{}}}"#, r#"{"type":"content_block_stop","index":0}"#
-        r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_02test","name":"lend","input":{}}}"#, r#"{"type":"content_block_stop","index":1}"#
-        r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":2}}"#, r#"{"type":"message_stop"}"#
-    ])
     provide { http.Client.Stub(mcp_stub([
         mcp_turn("/tools/list/old", 200, mcp_result(SHELF_TOOLS))?, mcp_turn("/tools/call/old", 401, "")?, mcp_turn("/tools/call/new", 200, mcp_said("Done."))?
         mcp_turn("/token", 200, door_gives("new", "r-2"))?
     ])), McpByToken, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let s = mcp_connect(shelf(), .Some(shelf_login("old", "r-1")))?
         defer s.close()
-        let (_, chat) = replay(wants, 4096)?
+        let (_, chat) = replay(two_calls(), 4096)?
         let run = Run.new<AnyCall>()
         run.answer_together(mut chat, chat.waiting(), { _ => () }, |c: AnyCall, i: ToolCall| -> Result<Output, ToolError> { try s.answer(c, i.key) })
         assert mcp_sent("/token").len() == 1 && mcp_sent("/tools/call/old").len() == 2 && mcp_sent("/tools/call/new").len() == 2

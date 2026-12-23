@@ -58,7 +58,7 @@ priv fn answer_group<T: Tools + std.Shareable + std.Portable, R: ToolOutput + st
     let done: Vec<Result<R, ToolError>> = []
     call_all_reversed(wanted, on_call, mut done)
     for call in calls {
-        for (id, why) in unfit { if id == call.id { chat.refuse(id, why) } }
+        for (id, why) in unfit { if id == call.id { settle_call(mut chat, id, why, true, []) } }
         for s in early { if s.id == call.id { record(mut chat, call, s.result) } }
         for i in 0..wanted.len() { if wanted[i].1.id == call.id { record(mut chat, call, done[wanted.len() - 1 - i]) } }
     }

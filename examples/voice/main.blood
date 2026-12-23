@@ -32,9 +32,9 @@ fn converse<M: pulse.VoiceProvider + std.Clone>(model: M, recording: [u8]) -> Ve
     while quiet < 500 {
         if at < recording.len() {
             let to = std.num.min<u64>(at + VOICE_BYTES, recording.len())
-            talk.hear(recording[at..to])?
+            talk.send_audio(recording[at..to])?
             at = to
-        } else { talk.hear(silence)? }
+        } else { talk.send_audio(silence)? }
         let until = std.sys.Clock.now() + 20000000
         while std.sys.Clock.now() < until {
             match talk.next(mut chat, 20)? {

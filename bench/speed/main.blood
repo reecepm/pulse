@@ -38,7 +38,7 @@ fn turns(n: u64, url: str) -> str needs { http.Client, std.sys.Clock } fails { p
     pulse.warm_up(model(url))
     for _ in 0..n {
         let from = std.sys.Clock.now()
-        let _ = pulse.text(model(url), "Go.")?
+        let _ = pulse.text(pulse.Agent { model: model(url) }, "Go.")?
         out.push("${(std.sys.Clock.now() - from) / 1000}")
     }
     std.text.join(out, " ")

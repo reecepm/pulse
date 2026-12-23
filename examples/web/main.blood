@@ -3,49 +3,34 @@ namespace web
 
 struct Place { site: str, note: str, agent: pulse.Agent<pulse.Anthropic> }
 
-fn send(fd: std.os.Fd, text: str) -> bool needs { std.sys.Net } { (try std.sys.Net.send(fd, std.bytes.of_str(text))) is .Ok(_) }
+struct Stored { chat: pulse.Chat, posts: u64 = 0 }
 
-fn whole(fd: std.os.Fd, status: str, kind: str, body: [u8]) needs { std.sys.Net } {
-    let _ = send(fd, "HTTP/1.1 $status\r\ncontent-type: $kind\r\ncontent-length: ${body.len()}\r\ncache-control: no-cache\r\nconnection: close\r\n\r\n")
-    let _ = try std.sys.Net.send(fd, body)
+fn begin(stored: std.sync.Mutex<Stored>, chat: pulse.Chat) -> u64 {
+    stored.with { mut s => {
+        s.chat = chat.clone()
+        s.posts += 1
+        s.posts
+    } }
 }
 
-fn receive(fd: std.os.Fd) -> Option<(str, str, str)> needs { std.sys.Net } {
-    let rx = std.bytes.Bytes.new()
-    loop {
-        let got = try { std.sys.Net.recv_upto(fd, mut rx, 65536)? } catch { _ => return .None }
-        let text = rx.to_str() ?? ""
-        let end = text.find("\r\n\r\n") ?? 0
-        if end > 0 {
-            let head: str = text[0..end].clone()
-            let length: u64 = 0
-            for line in head.split("\r\n") { if std.text.ascii_lower_str(line).starts_with("content-length:") { length = std.text.parse_u64(line[15..line.len()].trim()) ?? 0 } }
-            if text.len() >= end + 4 + length {
-                let words = head.split(" ")
-                return .Some((words[0].clone(), words[1].clone(), text[end + 4..end + 4 + length].clone()))
-            }
-        }
-        if got == 0 { return .None }
-    }
-}
+/// A tool that ran is kept, also when the page has gone, unless a newer post has come.
+fn store(stored: std.sync.Mutex<Stored>, post: u64, chat: pulse.Chat) { stored.with { mut s => if s.posts == post { s.chat = chat.clone() } } }
 
-fn serve(place: Place, stored: std.sync.Mutex<pulse.Chat>, fd: std.os.Fd) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.tasks.Tasks } {
-    let .Some((method, path, body)) = receive(fd) else { return }
-    if method == "GET" { return file(place, fd, path) }
-    let input = try { pulse.AgUiInput.read(body)? } catch { e => return whole(fd, "400 Bad Request", "text/plain", e.reason) }
-    let chat = stored.with { mut c => c.clone() }
+fn serve(place: Place, stored: std.sync.Mutex<Stored>, fd: std.os.Fd, request: local.Request) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.tasks.Tasks } {
+    let local.Request { method, path, body } = request
+    if method == .Get { return file(place, fd, path) }
+    let input = try { pulse.AgUiInput.read(body)? } catch { e => return local.reply(fd, 400, "text/plain", e.reason) }
+    let chat = stored.with { mut s => s.chat.clone() }
     let loads = path == "/chat/load"
-    if !loads && (try chat.take_ag_ui(input)) is .Err(e) { return whole(fd, if e.stale { "409 Conflict" } else { "400 Bad Request" }, "text/plain", e.reason) }
-    let _ = send(fd, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n")
-    for (name, value) in pulse.AG_UI_STREAM_HEADERS { let _ = send(fd, "$name: $value\r\n") }
-    let _ = send(fd, "\r\n")
+    if !loads && (try chat.take_ag_ui(input)) is .Err(e) { return local.reply(fd, if e.stale { 409 } else { 400 }, "text/plain", e.reason) }
+    local.begin_stream(fd, pulse.AG_UI_STREAM_HEADERS)
     let page = pulse.AgUiStream.new(chat, input)
-    if loads { let _ = send(fd, page.load(chat)); return }
-    stored.with { mut c => c = chat.clone() }
-    let _ = send(fd, page.start())
+    if loads { let _ = local.send(fd, page.load(chat)); return }
+    let post = begin(stored, chat)
+    let _ = local.send(fd, page.start())
     let went = scope {
         let here = std.tasks.scope_token()
-        try garden.answer(place.agent, mut chat, { e => if !send(fd, page.event(e)) { here.cancel() } })
+        try garden.answer(place.agent, mut chat, { e => if !local.send(fd, page.event(e)) { here.cancel() } })
     }
     let last = match went {
         .Ok(reply) => page.finish(chat, reply)
@@ -54,8 +39,8 @@ fn serve(place: Place, stored: std.sync.Mutex<pulse.Chat>, fd: std.os.Fd) needs 
             page.fail()
         }
     }
-    if !(went is .Err(e) && e.kind is .Cancelled) { stored.with { mut c => c = chat.clone() } }
-    let _ = send(fd, last)
+    store(stored, post, chat)
+    let _ = local.send(fd, last)
 }
 
 const FILES: [(str, str, str); 10] = [
@@ -74,23 +59,20 @@ const FILES: [(str, str, str); 10] = [
 fn file(place: Place, fd: std.os.Fd, path: str) needs { std.sys.Fs, std.sys.Net } {
     for (at, name, kind) in FILES {
         if at != path { continue }
-        let bytes = try { std.sys.Fs.read("${place.site}/$name")? } catch { _ => return whole(fd, "500 Internal Server Error", "text/plain", "$name is missing. Start the example with run.sh.") }
-        if name != "index.html" { return whole(fd, "200 OK", kind, bytes) }
-        return whole(fd, "200 OK", kind, std.text.from_utf8_lossy(bytes).replace("NOTE", place.note))
+        let bytes = try { std.sys.Fs.read("${place.site}/$name")? } catch { _ => return local.reply(fd, 500, "text/plain", "$name is missing. Start the example with run.sh.") }
+        if name != "index.html" { return local.reply(fd, 200, kind, bytes) }
+        return local.reply(fd, 200, kind, std.text.from_utf8_lossy(bytes).replace("NOTE", place.note))
     }
-    whole(fd, "404 Not Found", "text/plain", "")
+    local.reply(fd, 404, "text/plain", "")
 }
 
-fn listen(place: Place, port: u16) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
-    let listener = http.listen(port)?
-    defer { std.sys.Net.close(move listener) ?? () }
-    let stored = std.sync.Mutex.new<pulse.Chat>(pulse.Chat.named("garden"))
-    let _ = try std.sys.Stdio.write_out("Open http://127.0.0.1:$port\n")
+fn listen(place: Place, listener: std.os.Fd) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } {
+    let stored = std.sync.Mutex.new<Stored>(Stored { chat: pulse.Chat.named("garden") })
     std.tasks.par_for([0u64, 1, 2, 3, 4, 5, 6, 7]) { _ =>
-        while true {
+        while !std.tasks.scope_cancelled() {
             let next = try std.sys.Net.accept(listener)
             if move next is .Ok(fd) {
-                serve(place, stored, fd)
+                if local.receive(fd) is .Some(request) { serve(place, stored, fd, request) }
                 std.sys.Net.close_quiet(move fd)
             } else { std.sys.Clock.sleep(std.time.millis(100)) }
         }
@@ -104,13 +86,15 @@ pub fn main() -> u8 needs { std.sys.Host } {
     let port = (std.text.parse_u64(args[0]) ?? 8080).to_u16()
     let key = std.sys.Env.var("ANTHROPIC_API_KEY") ?? ""
     let place = Place { site: args[1].clone(), note: if key.len() > 0 { "" } else { garden.SCRIPTED.clone() }, agent: garden.agent(if key.len() > 0 { key } else { "none" }) }
-    let went = provide { std.tasks.PoolTasks } {
+    let listener = try { http.listen(port)? } catch { e => { std.sys.Stdio.eprintln("$e"); return 1 } }
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Stdio.write_out("Open http://127.0.0.1:$port\n")
+    provide { std.tasks.PoolTasks } {
         if key.len() > 0 {
-            provide { pulse.curl.Curl, pulse.curl.Client.Curl(pulse.curl.Config {}) } { try listen(place, port) }
+            provide { pulse.curl.Curl, pulse.curl.Client.Curl(pulse.curl.Config {}) } { listen(place, listener) }
         } else {
-            provide { http.Client.Stub(garden.script()), garden.Scripted } { try listen(place, port) }
+            provide { http.Client.Stub(garden.script()), garden.Scripted } { listen(place, listener) }
         }
     }
-    if went is .Err(e) { std.sys.Stdio.eprintln("$e"); return 1 }
     0
 }

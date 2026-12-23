@@ -46,11 +46,11 @@ impl Provider for OpenAI {
 
     fn request(p: Self, r: Request) -> http.ClientRequest fails { Failure } {
         let body = try { openai_body(p, r)? } catch { std.json.Bad { expected, .. } => fail unwritable(expected), _ => ? }
-        with_headers(signed_post("${p.base_url}/responses", "authorization", if p.key.len() > 0 { "Bearer ${p.key}" } else { "" }, body)?, p.headers)?
+        with_headers(signed_post(address(p.base_url, "/responses"), "authorization", if p.key.len() > 0 { "Bearer ${p.key}" } else { "" }, body)?, p.headers)?
     }
 
     fn read(_p: Self, data: [u8], mut reply: Draft) fails { Failure } {
-        try { openai_event(data, mut reply)? } catch { std.json.Bad { expected, .. } => fail broken("expected $expected"), _ => ? }
+        try { openai_event(data, mut reply)? } catch { std.json.Bad { expected, .. } => fail bad_reply("expected $expected"), _ => ? }
     }
 
     fn refused(p: Self, status: u16, headers: http.ClientHeaders, body: [u8]) -> Failure { copied_refusal(p.host, status, headers, body) }

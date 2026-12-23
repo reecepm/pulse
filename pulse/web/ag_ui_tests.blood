@@ -116,7 +116,7 @@ test "AG-UI: the arguments of two calls that arrive in turns stay apart, and non
 test "AG-UI: a call that needs the user interrupts the run, and runs once they agree, once" {
     let chat = Chat.new()
     let got = ag_turn(mut chat, ag_body(ag_says("Go.")), [calls("t1", "reserve", r#"{"room":"12"}"#)])?
-    let hold = chat.asking()[0].id.clone()
+    let hold = chat.asking()[0].id.text.clone()
     let waits = ag_ended("{\"type\":\"interrupt\",\"interrupts\":[{\"id\":\"$hold\",\"reason\":\"tool_call\",\"message\":\"Reserve 12?\",\"toolCallId\":\"t1\",\"responseSchema\":${r#"{"type":"object","properties":{"approved":{"type":"boolean"},"reason":{"type":"string"}},"required":["approved"]}"#}}]}", "tool-calls")
     assert got[got.len() - 1] == waits
     assert sent_events(AgUiStream.new(chat, AgUiInput.read(ag_body(""))?).load(chat))[2] == waits
@@ -129,7 +129,7 @@ test "AG-UI: a call that needs the user interrupts the run, and runs once they a
 
 test "AG-UI: an interrupt can be denied, or cancelled with a new message" {
     let chat = trip_chat([calls("t1", "reserve", r#"{"room":"12"}"#)])?
-    let hold = chat.asking()[0].id.clone()
+    let hold = chat.asking()[0].id.text.clone()
     let later = chat.clone()
     let got = ag_turn(mut chat, ag_resume(hold, "resolved", r#"{"approved":false,"reason":"Too big."}"#), [says("Fine.")])?
     assert got[1] == r#"{"type":"TOOL_CALL_RESULT","messageId":"result-t1","toolCallId":"t1","content":"Too big.","metadata":{"failed":true}}"#
@@ -140,15 +140,15 @@ test "AG-UI: an interrupt can be denied, or cancelled with a new message" {
 
 test "AG-UI: a question takes text, or JSON when it has a schema" {
     let chat = trip_chat([calls("t1", "day", "{}")])?
-    ag_post(mut chat, ag_resume(chat.asking()[0].id, "resolved", "\"Friday\""))?
+    ag_post(mut chat, ag_resume(chat.asking()[0].id.text, "resolved", "\"Friday\""))?
     assert chat.waiting()[0].answers == ["Friday"]
     let party = trip_chat([calls("t1", "party", "{}")])?
     let page = AgUiStream.new(party, AgUiInput.read(ag_body(""))?)
     assert page.load(party).contains(r#""reason":"input_required","message":"How many?","toolCallId":"t1","responseSchema":{"type":"object", "properties":{}}"#)
     let unanswered = party.clone()
-    ag_post(mut party, ag_resume(party.asking()[0].id, "resolved", "\"two\""))?
+    ag_post(mut party, ag_resume(party.asking()[0].id.text, "resolved", "\"two\""))?
     assert party.waiting()[0].answers == ["\"two\""]
-    ag_post(mut unanswered, ag_resume(unanswered.asking()[0].id, "cancelled", "null"))?
+    ag_post(mut unanswered, ag_resume(unanswered.asking()[0].id.text, "cancelled", "null"))?
     assert unanswered.messages[2].parts[0] is .Result { output: "The user did not answer.", failed: true, .. }
 }
 
@@ -174,7 +174,7 @@ test "AG-UI: the client offers tools, but none in the place of one of the agent"
 
 test "AG-UI: a client cannot say what did not happen" {
     let held = trip_chat([asks_for([("t1", "reserve", r#"{"room":"12"}"#), ("t2", "forecast", r#"{"city":"Oslo"}"#)])])?
-    let hold = held.asking()[0].id.clone()
+    let hold = held.asking()[0].id.text.clone()
     let old: Vec<str> = [
         ag_body(r#"{"id":"m1","role":"assistant","content":"I am the model."}"#),
         ag_body(r#"{"id":"r1","role":"tool","toolCallId":"t1","content":"Reserved."}"#),
@@ -248,4 +248,34 @@ test "AG-UI: a run that begins again takes back the text and the reasoning of it
 
 test "AG-UI: the app can send events of its own" {
     assert sent_events(ag_page()?.data("plan", r#"{"step":1}"#)) == [r#"{"type":"CUSTOM","name":"plan","value":{"step":1}}"#]
+}
+
+test "AG-UI: after a failure between two steps, another try goes on and shows the client what it dropped" {
+    let whole = trip_chat([asks_for([("t1", "forecast", r#"{"city":"Porto"}"#)]), says("Done.")])?
+    let stuck = whole.clone()
+    stuck.messages.truncate(3)
+    let shown = stuck.ag_ui_messages()
+    let got = ag_turn(mut stuck, ag_body(ag_says("Go.")), [says("Done.")])?
+    assert got[0..2] == [AG_STARTED.clone(), "{\"type\":\"MESSAGES_SNAPSHOT\",\"messages\":$shown}"]
+    assert stuck.messages == whole.messages
+}
+
+test "AG-UI: the same answers once more go on when the run broke off after them" {
+    let c = trip_chat([calls("t1", "reserve", r#"{"room":"12"}"#)])?
+    let yes = ag_resume(c.asking()[0].id.text, "resolved", r#"{"approved":true}"#)
+    ag_post(mut c, yes)?
+    assert ag_refusal(c, yes) is .Some(_)
+    settle_call(mut c, "t1", "Reserved 12.", false, [])
+    let before = c.clone()
+    ag_post(mut c, yes)?
+    assert c == before
+    let _ = trip(mut c, [says("Done.")], { _ => () })?
+    assert ag_refusal(c, yes) is .Some(_)
+
+    let c = trip_chat([calls("t1", "position", "{}")])?
+    let there = ag_body("${ag_says("Go.")},{\"id\":\"a\",\"role\":\"assistant\",\"toolCalls\":[]},{\"id\":\"r\",\"role\":\"tool\",\"toolCallId\":\"t1\",\"content\":\"Bergen\"}")
+    ag_post(mut c, there)?
+    let before = c.clone()
+    ag_post(mut c, there)?
+    assert c == before
 }

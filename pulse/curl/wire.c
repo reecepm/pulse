@@ -254,6 +254,7 @@ int32_t pulse_curl_send(uint64_t handle, uint64_t tag, const uint8_t *method, si
     SET(CURLOPT_PROTOCOLS, (long)(plain ? CURLPROTO_HTTPS | CURLPROTO_HTTP : CURLPROTO_HTTPS));
 #endif
     if (local) SET(CURLOPT_PROXY, "");
+    SET(CURLOPT_SSLVERSION, (long)CURL_SSLVERSION_TLSv1_2);
     SET(CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_2TLS);
     if (w->ca_file) SET(CURLOPT_CAINFO, w->ca_file);
     // Over plain HTTP, curl would hold every request back until the first one is answered.

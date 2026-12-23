@@ -42,6 +42,13 @@ test "OpenAI draws from words, and edits when it gets pictures" {
     assert body_json(edited) == r#"{"model":"gpt-image-test","prompt":"Make it blue.","images":[{"image_url":"data:image/png;base64,a2l0ZQ=="},{"image_url":"https://pictures.test/sky.png"}],"mask":{"image_url":"data:image/png;base64,a2l0ZQ=="},"n":1,"size":"512x512"}"#
 }
 
+test "a base URL can end with a slash" {
+    let model = OpenAI { base_url: "https://gw.example/v1/", ..openai("m", "k") }
+    assert ImageProvider.request(model, ImageRequest { prompt: "x" })?.url == "https://gw.example/v1/images/generations"
+    assert SpeechProvider.request(model, SpeechRequest { text: "x", voice: "marin" })?.url == "https://gw.example/v1/audio/speech"
+    assert TranscriptProvider.request(model, TranscriptRequest { audio: File { media_type: "audio/wav", data: KITE.clone() } }, false)?.url == "https://gw.example/v1/audio/transcriptions"
+}
+
 test "Gemini draws from words and pictures" {
     let r = ImageProvider.request(gemini("gemini-image-test", "k"), ImageRequest { prompt: "Make it blue.", images: [File { media_type: "image/png", data: KITE.clone() }], ratio: "3:2", media_type: "image/jpeg" })?
     assert r.url == "https://generativelanguage.googleapis.com/v1beta/interactions"
@@ -65,7 +72,7 @@ test "pictures come back as files with their type and their tokens" {
         let got = image(openai("m", "k"), ImageRequest { prompt: "A kite.", count: 2 })?
         assert got.files == [File { media_type: "image/jpeg", data: KITE.clone() }, File { media_type: "image/jpeg", url: "https://pictures.test/1" }]
         assert got.usage == Usage { input: 4, output: 90 }
-        assert got.refused.len() == 0
+        assert got.missing.len() == 0
         assert got.files[0].bytes() is .Some(b) && b.eq(b"kite")
     }
 }
@@ -94,14 +101,14 @@ test "a refused picture leaves the others, whether the refusal is a reply or a s
         provide { http.Client.Stub(answered_in_turn([(200, gemini_drew("b25l")), (status, body.clone()), (200, gemini_drew("dHdv"))])), Batches.Counted, std.sys.Clock.Fixed } {
             let got = image(gemini("m", "k"), ImageRequest { prompt: "A kite.", count: 3 })?
             assert [f.data.clone() for f in got.files] == ["b25l", "dHdv"]
-            assert got.refused == ["This kite cannot be shown."]
+            assert got.missing.len() == 1 && got.missing[0].kind is .Output && got.missing[0].message == "This kite cannot be shown."
             assert http.ClientStubCtrl.request_count() == 3
         }
     }
     let one = r#"{"data":[{"b64_json":"a2l0ZQ=="}]}"#
     provide { http.Client.Stub(answered_in_turn([(200, one.clone()), (400, r#"{"error":{"code":"moderation_blocked","message":"Not this kite."}}"#)])), Batches.Counted, std.sys.Clock.Fixed } {
         let got = image(openai("m", "k"), ImageRequest { prompt: "A kite.", count: 11 })?
-        assert got.files.len() == 1 && got.refused == ["Not this kite."]
+        assert got.files.len() == 1 && got.missing.len() == 1 && got.missing[0].message == "Not this kite."
     }
 }
 
@@ -122,9 +129,68 @@ test "a model that writes in place of drawing has refused" {
     }
 }
 
-test "a bad key fails all the pictures" {
-    provide { http.Client.Stub(answered_in_turn([(200, gemini_drew("b25l")), (401, r#"{"error":{"code":"authentication","message":"Unknown key."}}"#)])), Batches.Counted, std.sys.Clock.Fixed } {
+test "pictures that were made come back with the reason why others are missing" {
+    for (status, body, kind, times) in [
+        (401u16, r#"{"error":{"code":"authentication","message":"Unknown key."}}"#, FailureKind.Auth, 1u64)
+        (503u16, "busy", FailureKind.Server, 3u64)
+        (200u16, "nonsense", FailureKind.Network, 1u64)
+    ] {
+        let answers: Vec<(u16, str)> = [(200, gemini_drew("b25l"))]
+        for _ in 0..times { answers.push((status, body.clone())) }
+        provide { http.Client.Stub(answered_in_turn(answers)), Batches.Counted, std.sys.Clock.Fixed } {
+            let got = image(gemini("m", "k"), ImageRequest { prompt: "A kite.", count: 2 })?
+            assert [f.data.clone() for f in got.files] == ["b25l"] && got.usage == Usage { input: 5, output: 70 }
+            assert got.missing.len() == 1 && got.missing[0].kind == kind
+            assert http.ClientStubCtrl.request_count() == 1 + times
+        }
+    }
+}
+
+test "when no picture was made, a fault of any request is the reason before a refusal" {
+    provide { http.Client.Stub(answered_in_turn([(200, gemini_blocked_with("safety")), (401, r#"{"error":{"code":"authentication","message":"Unknown key."}}"#)])), Batches.Counted, std.sys.Clock.Fixed } {
         assert (try image(gemini("m", "k"), ImageRequest { prompt: "A kite.", count: 2 })) is .Err(Failure { kind: .Auth, .. })
+    }
+}
+
+test "a whole reply that cannot be read is not bought again" {
+    let odd = r#"{"data":[{"b64_json":null,"file_id":"f1"}],"usage":{"input_tokens":4,"output_tokens":4000}}"#
+    provide { http.Client.Stub(answered_in_turn([(200, odd.clone()), (200, odd)])), Batches.Counted, std.sys.Clock.Fixed } {
+        assert (try image(openai("m", "k"), ImageRequest { prompt: "A kite." })) is .Err(Failure { retryable: false, .. })
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+    provide { http.Client.Stub(answered_in_turn([(200, "nonsense"), (200, r#"{"text":"Nine."}"#)])), Batches.Counted, std.sys.Clock.Fixed } {
+        assert (try transcribe(openai("whisper-1", "k"), TranscriptRequest { audio: File { media_type: "audio/wav", data: KITE.clone() } })) is .Err(Failure { retryable: false, .. })
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "a mask without its picture fails before anything is sent" {
+    let mask = File { media_type: "image/png", data: KITE.clone() }
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        assert (try image(openai("m", "k"), ImageRequest { prompt: "A kite.", mask: .Some(mask) })) is .Err(Failure { kind: .Rejected, .. })
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "a WAV that streams gets its lengths, whatever stands before its samples" {
+    let open = b"\xff\xff\xff\xff"
+    let format = b"WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\xc0\x5d\x00\x00\x80\xbb\x00\x00\x02\x00\x10\x00"
+    let none: Vec<u8> = []
+    for (before, at) in [(none, 40u64), (b"LIST\x03\x00\x00\x00abc\x00".to_vec(), 52u64)] {
+        let wav = std.bytes.Bytes.new()
+        for part in [b"RIFF".to_vec(), open.to_vec(), format.to_vec(), before.clone(), b"data".to_vec(), open.to_vec(), [1u8 for _ in 0..100]] { wav.push_bytes(part) }
+        let audio = wav.view_of().to_vec()
+        whole_wav(mut audio)
+        assert audio[at..at + 4].eq(b"\x64\x00\x00\x00")
+        assert audio[4..8].eq([(at + 96).to_u8(), 0u8, 0u8, 0u8])
+        let again = audio.clone()
+        whole_wav(mut again)
+        assert again == audio
+    }
+    for cut in [b"RIFF\xff\xff\xff\xffWAVELIST\xf0\xff\xff\xff".to_vec(), b"RIFF".to_vec(), b"RIFF\xff\xff\xff\xffWAVEdata\xff\xff".to_vec()] {
+        let audio = cut.clone()
+        whole_wav(mut audio)
+        assert audio == cut
     }
 }
 
@@ -212,12 +278,23 @@ test "OpenAI gets a recording as a form" {
     assert timed.contains("\"temperature\"\r\n\r\n0.2") && timed.contains("\"prompt\"\r\n\r\nFerries")
 }
 
+test "recordings that differ anywhere get different boundaries" {
+    let one: Vec<u8> = [65u8 for _ in 0..600]
+    let two = one.clone()
+    two[500] = 66
+    let marks: Vec<str> = []
+    for sound in [one, two] { marks.push(TranscriptProvider.request(openai("whisper-1", "k"), TranscriptRequest { audio: File.of("audio/wav", sound) }, false)?.headers.get("content-type") ?? "") }
+    assert marks[0] != marks[1]
+}
+
 test "a recording that OpenAI cannot take fails before it is sent" {
     let audio = File { media_type: "audio/wav", data: KITE.clone() }
     let wrong = [
         ("gpt-transcribe", TranscriptRequest { audio: audio.clone(), speakers: true })
         ("gpt-transcribe", TranscriptRequest { audio: audio.clone(), timestamps: true })
         ("whisper-1", TranscriptRequest { audio: audio.clone(), keywords: ["Oslo"] })
+        ("whisper-1", TranscriptRequest { audio: audio.clone(), languages: ["en", "de"] })
+        ("gpt-4o-transcribe", TranscriptRequest { audio: audio.clone(), languages: ["en", "de"] })
         ("whisper-1", TranscriptRequest { audio: File { media_type: "audio/midi", data: KITE.clone() } })
         ("whisper-1", TranscriptRequest { audio: File { media_type: "audio/wav", url: "https://sounds.test/1" } })
     ]
@@ -274,5 +351,16 @@ test "nothing to say and nothing to hear fail without a request" {
         assert (try speak(openai("m", "k"), SpeechRequest { text: "  ", voice: "marin" })) is .Err(Failure { kind: .Rejected, .. })
         assert (try transcribe(openai("m", "k"), TranscriptRequest { audio: File { media_type: "audio/wav" } })) is .Err(Failure { kind: .Rejected, .. })
         assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "a refusal of a stream is read as far as about 64 KB" {
+    provide { http.Client.Stub(answered_in_turn([(400, "a".repeat(1000000))])), Batches.Counted, std.sys.Clock.Fixed } {
+        let came: u64 = 0
+        let went = try follow(http.ClientRequest.post("http://script/x"), 0, { (s: u16, _: http.ClientHeaders, b: [u8]) -> Failure => {
+            came = b.len()
+            failure_of(s, "", "")
+        } }, { (_: Option<http.ClientHeaders>, _: [u8]) -> Result<Took, Failure> => .Ok(.Nothing) })
+        assert went is .Err(_) && came >= 65536 && came < 200000
     }
 }

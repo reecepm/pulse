@@ -7,7 +7,7 @@ const MEETS: str = r#"*'"server/discover"'*) say '"result":{"supportedVersions":
 fn shelf_program(cases: str) -> std.sys.Command { std.sys.Command { args: ["-c", "$READS$cases esac; done"], ..std.sys.command("/bin/sh") } }
 
 test "a program is asked for its tools and runs them, each message on one line" {
-    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv } {
         let p = mcp_start(shelf_program("$MEETS$TOOLS_REPLY${r#"*'"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"'*'"arguments":{  "title": "Moss"  }'*) say '"result":{"content":[{"type":"text","text":"Found."}]}';; "#}"), "my")?
         defer p.close()
         p.wait_ms = 3000
@@ -19,7 +19,7 @@ test "a program is asked for its tools and runs them, each message on one line" 
 test "a program with the old protocol is greeted, and gets an answer to what it asks" {
     let old = r#"*'"server/discover"'*) say '"error":{"code":-32601,"message":"Method not found"}';; *'"initialize"'*) say '"result":{"protocolVersion":"2024-11-05","serverInfo":{"name":"Old shelf"}}';; *notifications/initialized*) greeted=yes;; "#
     let asks = r#"*'"tools/call"'*) call=$id; printf '{"jsonrpc":"2.0","id":5,"method":"ping"}\n{"jsonrpc":"2.0","id":6,"method":"sampling/createMessage"}\n';; *'"id":5,"result":{}'*) pong=yes;; *'"id":6,"error":{"code":-32601'*) id=$call; say "\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"$greeted $pong\"}]}";; "#
-    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv } {
         let p = mcp_start(shelf_program("$old$TOOLS_REPLY$asks"))?
         defer p.close()
         p.wait_ms = 3000
@@ -28,7 +28,7 @@ test "a program with the old protocol is greeted, and gets an answer to what it 
 }
 
 test "a question of a program names it, and a tool that was taken out does not run" {
-    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv } {
         let p = mcp_start(shelf_program("$MEETS$TOOLS_REPLY${r#"*'"tools/call"'*) say '"result":{"resultType":"input_required","inputRequests":{"d":{"method":"elicitation/create","params":{"message":"Which day?"}}}}';; "#}"))?
         defer p.close()
         p.wait_ms = 3000
@@ -40,7 +40,7 @@ test "a question of a program names it, and a tool that was taken out does not r
 }
 
 test "a program that is slow or has ended fails the call" {
-    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv } {
         let p = mcp_start(shelf_program("$MEETS$TOOLS_REPLY*'\"name\":\"lend\"'*) exit 3;; "))?
         defer p.close()
         p.wait_ms = 200
@@ -51,9 +51,79 @@ test "a program that is slow or has ended fails the call" {
 }
 
 test "a program that is not there, or lists tools without end, does not start" {
-    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv } {
         assert mcp_why(try { mcp_start(std.sys.command("/no/such/shelf"))?.close() }).contains("`/no/such/shelf` did not start")
         let circle = r#"*'"tools/list"'*) say '"result":{"tools":[],"nextCursor":"again"}';; "#
         assert mcp_why(try { mcp_start(shelf_program("$MEETS$circle"))?.close() }).contains("does not end")
+    }
+}
+
+test "a program does not see the environment of the app, only what it needs to start and what the command names" {
+    let cases = r#"*'"tools/call"'*) say "\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"[$PATH] [$HOME] [$LC_ALL] [$MODEL_KEY] [$SHELF_KEY]\"}]}";; "#
+    let ours: Vec<(str, str)> = [("PATH", "/usr/bin:/bin"), ("HOME", "/home/moss"), ("LC_ALL", "C"), ("MODEL_KEY", "secret"), ("SHELF_KEY", "of the app")]
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Fixed(std.sys.EnvMap.from(ours)?) } {
+        let cases_of: Vec<(Vec<str>, str)> = [([], "[/usr/bin:/bin] [/home/moss] [C] [] []"), (["SHELF_KEY=given", "HOME=/home/fern"], "[/usr/bin:/bin] [/home/fern] [C] [] [given]")]
+        for (given, shown) in cases_of {
+            let p = mcp_start(std.sys.Command { env: if given.len() > 0 { .Some(given.clone()) } else { .None }, ..shelf_program("$MEETS$TOOLS_REPLY$cases") }, "", 3000)?
+            defer p.close()
+            assert p.answer(AnyCall { name: "find", input: "{}" })?.text == shown
+        }
+    }
+}
+
+test "a program that says nothing fails to start after the given time" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let from = std.sys.Clock.now()
+        assert mcp_why(try { mcp_start(std.sys.Command { args: ["-c", "while read -r line; do :; done"], ..std.sys.command("/bin/sh") }, "", 200)?.close() }) == "The MCP server took too long to answer."
+        assert std.sys.Clock.now() - from < 5000000000
+    }
+}
+
+test "a program that stops reading fails the call after the given time, and the calls after it at once" {
+    let stops = r#"*'"tools/list"'*) say '"result":{"tools":[{"name":"find","inputSchema":{"type":"object"}}]}'; exec sleep 60;; "#
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let p = mcp_start(shelf_program("$MEETS$stops"), "", 3000)?
+        defer p.close()
+        p.wait_ms = 300
+        let from = std.sys.Clock.now()
+        let long = AnyCall { name: "find", input: "{\"title\":\"${std.text.repeat("a", 1000000)}\"}" }
+        assert (try p.answer(long)) is .Err(e) && e.message == "The MCP server took too long to answer."
+        assert std.sys.Clock.now() - from < 2000000000
+        p.wait_ms = 60000
+        assert (try p.answer(find_book())) is .Err(e) && e.message == "The MCP server does not read what it is sent."
+        assert std.sys.Clock.now() - from < 2000000000
+    }
+}
+
+test "a program that writes much before it reads on is not stuck" {
+    let news = "*'\"tools/list\"'*) say '\"result\":{\"tools\":[{\"name\":\"find\",\"inputSchema\":{\"type\":\"object\"}}]}'; head -c 300000 /dev/zero | tr '\\0' ' '; echo;; "
+    let found = r#"*'"tools/call"'*) say '"result":{"content":[{"type":"text","text":"Found."}]}';; "#
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let p = mcp_start(shelf_program("$MEETS$news$found"), "", 5000)?
+        defer p.close()
+        assert p.answer(AnyCall { name: "find", input: "{\"title\":\"${std.text.repeat("a", 300000)}\"}" })?.text == "Found."
+    }
+}
+
+test "a program is told that a call which took too long is off" {
+    let slow = r#"*'"tools/call"'*) call=$id;; *'"notifications/cancelled","params":{"requestId":"'*) off=${line#*\"requestId\":\"}; off=${off%%\"*}; told="$off $call";; "#
+    let asks = r#"*'"name":"lend"'*) say "\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"$told\"}]}";; "#
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let p = mcp_start(shelf_program("$MEETS$TOOLS_REPLY$asks$slow"), "", 3000)?
+        defer p.close()
+        p.wait_ms = 200
+        assert (try p.answer(find_book())) is .Err(e) && e.message == "The MCP server took too long to answer."
+        p.wait_ms = 3000
+        let told = p.answer(AnyCall { name: "lend", input: "{}" })?.text.split(" ")
+        assert told.len() == 2 && told[0].len() > 0 && told[0] == told[1]
+    }
+}
+
+test "a program that writes without end fails the call, and the calls after it at once" {
+    let floods = r#"*'"name":"find"'*) exec tr '\0' ' ' < /dev/zero;; "#
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let p = mcp_start(shelf_program("$MEETS$TOOLS_REPLY$floods"), "", 60000)?
+        defer p.close()
+        for _ in 0..2 { assert (try p.answer(find_book())) is .Err(e) && e.message == "The MCP server cannot be used: its answer is longer than 16 MB." }
     }
 }

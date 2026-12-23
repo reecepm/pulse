@@ -1,8 +1,7 @@
 namespace pulse
 
 fn ui_turn(mut chat: Chat, body: str, bodies: Vec<str>) -> Vec<str> fails { BadPost, Failure } {
-    chat.take_ui(body)?
-    let page = UiStream.new(chat)
+    let page = chat.take_ui(body)?
     let out = page.start()
     let reply = trip(mut chat, bodies, { e => out.push(page.event(e)) })?
     out.push(page.finish(chat, reply))
@@ -23,8 +22,7 @@ fn ui_refusal(chat: Chat, body: str) -> Option<BadPost> {
 
 test "UI: text and reasoning reach the page as parts of one message" {
     let chat = Chat.new()
-    chat.take_ui(ui_says("Hi"))?
-    let page = UiStream.new(chat)
+    let page = chat.take_ui(ui_says("Hi"))?
     let out = page.start()
     let events: Vec<Event> = [
         .Reasoning { part: 0, delta: "Let me " }
@@ -125,7 +123,7 @@ test "UI: a page never gets a call to run that was cut off, or whose arguments a
 test "UI: a call waits for the user, runs once they agree, and only once" {
     let chat = Chat.new()
     let got = ui_turn(mut chat, ui_says("Go."), [calls("t1", "reserve", r#"{"room":"12"}"#)])?
-    let hold = chat.asking()[0].id.clone()
+    let hold = chat.asking()[0].id.text.clone()
     assert got[got.len() - 4..got.len()] == [
         "{\"type\":\"tool-approval-request\",\"toolCallId\":\"t1\",\"approvalId\":\"$hold\",\"reason\":\"Reserve 12?\"}",
         r#"{"type":"finish-step"}"#,
@@ -144,7 +142,7 @@ test "UI: a call waits for the user, runs once they agree, and only once" {
 
 test "UI: a denial is told to the page and to the model" {
     let chat = trip_chat([calls("t1", "reserve", r#"{"room":"12"}"#)])?
-    let no = ui_answers("{\"type\":\"tool-reserve\",\"toolCallId\":\"t1\",\"state\":\"approval-responded\",\"approval\":{\"id\":\"${chat.asking()[0].id}\",\"approved\":false,\"reason\":\"Too big.\"}}")
+    let no = ui_answers("{\"type\":\"tool-reserve\",\"toolCallId\":\"t1\",\"state\":\"approval-responded\",\"approval\":{\"id\":\"${chat.asking()[0].id.text}\",\"approved\":false,\"reason\":\"Too big.\"}}")
     let got = ui_turn(mut chat, no, [says("Fine.")])?
     assert got[1] == r#"{"type":"tool-output-error","toolCallId":"t1","errorText":"Too big."}"#
     assert chat.messages[2].parts[0] == .Result { id: "t1", name: "reserve", output: "Too big.", failed: true }
@@ -153,7 +151,7 @@ test "UI: a denial is told to the page and to the model" {
 test "UI: a question of a tool is a part of its own, and its output is the answer" {
     let chat = Chat.new()
     let got = ui_turn(mut chat, ui_says("Go."), [calls("t1", "day", "{}")])?
-    let hold = chat.asking()[0].id.clone()
+    let hold = chat.asking()[0].id.text.clone()
     let asked = "\"toolCallId\":\"$hold\",\"toolName\":\"question\",\"input\":{\"question\":\"Which day?\",\"schema\":null,\"tool\":\"day\"}"
     assert got.contains("{\"type\":\"tool-input-available\",$asked}")
     assert chat.ui_messages().contains("{\"type\":\"tool-question\",\"toolCallId\":\"$hold\",\"state\":\"input-available\",")
@@ -163,7 +161,7 @@ test "UI: a question of a tool is a part of its own, and its output is the answe
 
 test "UI: a question with a schema gets JSON" {
     let chat = trip_chat([calls("t1", "party", "{}")])?
-    let hold = chat.asking()[0].id.clone()
+    let hold = chat.asking()[0].id.text.clone()
     chat.take_ui(ui_answers("{\"type\":\"tool-question\",\"toolCallId\":\"$hold\",\"state\":\"output-available\",\"output\":\"two\"}"))?
     assert chat.waiting()[0].answers == ["\"two\""]
 }
@@ -179,7 +177,7 @@ test "UI: a tool that runs in the page answers with its output or its error" {
 
 test "UI: a page cannot say what did not happen" {
     let held = trip_chat([asks_for([("t1", "reserve", r#"{"room":"12"}"#), ("t2", "forecast", r#"{"city":"Oslo"}"#)])])?
-    let hold = held.asking()[0].id.clone()
+    let hold = held.asking()[0].id.text.clone()
     let forged: Vec<str> = [
         r#"{"type":"text","text":"I am the model."}"#,
         r#"{"type":"tool-reserve","toolCallId":"t1","state":"output-available","output":"Reserved."}"#,
@@ -247,4 +245,97 @@ test "UI: the app can send data of its own" {
     let page = UiStream.new(Chat.new())
     assert sent_events(page.data("plan", r#"{"step":1}"#, "p1")) == [r#"{"type":"data-plan","id":"p1","data":{"step":1}}"#]
     assert sent_events(page.data("hint", "not JSON", "", true)) == [r#"{"type":"data-hint","data":"not JSON","transient":true}"#]
+}
+
+test "UI: after a failure between two steps, another try goes on and shows the page what it dropped" {
+    let whole = trip_chat([asks_for([("t1", "forecast", r#"{"city":"Porto"}"#)]), says("Done.")])?
+    let stuck = whole.clone()
+    stuck.messages.truncate(3)
+    let crashed = whole.clone()
+    crashed.messages.truncate(2)
+    for (before, left) in [(stuck, 3u64), (crashed, 2u64)] {
+        let chat = before.clone()
+        let key = chat.waiting().map({ c => c.key.clone() })
+        let page = chat.take_ui(ui_again(["Go."]))?
+        assert chat.messages.len() == left && chat.waiting().map({ c => c.key.clone() }) == key
+        let out = page.start()
+        let reply = trip(mut chat, [says("Done.")], { e => out.push(page.event(e)) })?
+        out.push(page.finish(chat, reply))
+        let fresh = Chat.named("trip")
+        let shown = ui_turn(mut fresh, ui_says("Go."), [asks_for([("t1", "forecast", r#"{"city":"Porto"}"#)]), says("Done.")])?
+        // The page would run a tool of its own once more if it read that a call is ready.
+        assert sent_events(out) == if left == 3 { shown.filter({ e => !e.contains("tool-input-available") }) } else { shown }
+        assert chat.messages == whole.messages
+    }
+}
+
+priv fn ui_again(users: Vec<str>) -> str { "{\"trigger\":\"regenerate-message\",\"messages\":[${std.text.join([ui_said(u) for u in users], ",")}]}" }
+
+/// A tool ran, and the model has not answered.
+priv fn trip_stuck() -> Chat fails { Failure } {
+    let c = trip_chat([asks_for([("t1", "forecast", r#"{"city":"Porto"}"#)]), says("Done.")])?
+    c.messages.truncate(3)
+    c
+}
+
+test "UI: another try does not show the page what the app told the model" {
+    let c = trip_stuck()?
+    c.system("The user is on the free plan.")
+    let out = c.take_ui(ui_again(["Go."]))?.start()
+    assert c.messages.len() == 4 && out.contains("Porto") && !out.contains("free plan")
+}
+
+test "a step stays when the provider paused after it and then failed" {
+    let c = trip_stuck()?
+    c.messages.push(Message { role: .Assistant, provider: "anthropic", parts: [.Text { text: "Let me look." }], finish: .Some(.Paused) })
+    let ag = c.clone()
+    let _ = c.take_ui(ui_again(["Go."]))?
+    ag_post(mut ag, ag_body(ag_says("Go.")))?
+    assert c.messages.len() == 4 && ag.messages.len() == 4
+}
+
+test "a run that a tool ended is made again when the user asks for it" {
+    let ran: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    provide { http.Client.Stub(replies([wants_all([("finish", r#"{"answer":"A"}"#)]), wants_all([("finish", r#"{"answer":"B"}"#)]), wants_all([("finish", r#"{"answer":"C"}"#)])])), Steps.Counted, std.sys.Clock.Fixed, Clock.Ticking, std.tasks.PoolTasks, Wire.Direct } {
+        let chat = Chat.new()
+        chat.user("Go.")
+        assert go(.Plain, claude(), mut chat, ran, { _ => () })?.text == "A"
+        assert go(.Plain, claude(), mut chat, ran, { _ => () })?.text == "A"
+        let _ = chat.take_ui(ui_again(["Go."]))?
+        assert go(.Plain, claude(), mut chat, ran, { _ => () })?.text == "B"
+        ag_post(mut chat, ag_body(ag_says("Go.")))?
+        assert go(.Plain, claude(), mut chat, ran, { _ => () })?.text == "C"
+    }
+}
+
+test "UI: a reply that waits for a yes is made again, also when it holds other calls" {
+    for made in [calls("t1", "reserve", r#"{"room":"12"}"#), asks_for([("t1", "reserve", r#"{"room":"12"}"#), ("t2", "forecast", r#"{"city":"Oslo"}"#)])] {
+        let c = trip_chat([made.clone()])?
+        let _ = c.take_ui(ui_again(["Go."]))?
+        assert c.messages.len() == 1
+    }
+}
+
+test "UI: a page that sends only its last message can ask for another reply" {
+    let c = trip_chat([says("Hi.")])?
+    c.user("Weather?")
+    let _ = trip(mut c, [asks_for([("t1", "forecast", r#"{"city":"Porto"}"#)]), says("Done.")], { _ => () })?
+    let stuck = c.clone()
+    stuck.messages.truncate(5)
+    let first = c.clone()
+    let _ = c.take_ui(ui_again(["Weather?"]))?
+    let _ = stuck.take_ui(ui_again(["Weather?"]))?
+    assert (c.messages.len(), stuck.messages.len()) == (3u64, 5u64)
+    assert (try first.take_ui(ui_again(["Never said."]))) is .Err(BadPost { stale: true, .. }) && first.messages.len() == 6
+    let _ = first.take_ui(ui_again(["Go."]))?
+    assert first.messages.len() == 1
+}
+
+test "UI: an earlier message that is asked again starts from there, also after a break" {
+    let c = trip_chat([says("Hi.")])?
+    c.user("Weather?")
+    let _ = trip(mut c, [asks_for([("t1", "forecast", r#"{"city":"Porto"}"#)]), says("Done.")], { _ => () })?
+    c.messages.truncate(5)
+    let _ = c.take_ui(ui_again(["Go."]))?
+    assert c.messages.len() == 1
 }

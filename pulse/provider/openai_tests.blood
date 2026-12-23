@@ -44,8 +44,8 @@ test "OpenAI's calls arrive in pieces, and their results go back under the same 
         assert waiting.len() == 2
         assert waiting[0].id == "call_03a" && waiting[0].input == r#"{"city":"Lisbon"}"#
         assert waiting[1].id == "call_03b" && waiting[1].name == "roll_die"
-        chat.answer("call_03a", "Sunny.")
-        chat.refuse("call_03b", "No dice.")
+        chat.answer("call_03a", "Sunny.")?
+        chat.refuse("call_03b", "No dice.")?
         assert body_for(astra(), chat)?.contains(r#"{"type":"reasoning","encrypted_content":"sealed-thought-03==","summary":[]},{"type":"function_call","call_id":"call_03a","name":"get_weather","arguments":"{\"city\":\"Lisbon\"}"},{"type":"function_call","call_id":"call_03b","name":"roll_die","arguments":"{}"},{"type":"function_call_output","call_id":"call_03a","output":"Sunny."},{"type":"function_call_output","call_id":"call_03b","output":"Error: No dice."}"#)
     }
 }
@@ -103,7 +103,7 @@ test "an error in the middle of OpenAI's stream says whether to try again" {
     let quota = try draft_of(astra(), events_of([r#"{"type":"error","code":"insufficient_quota","message":"Pay first.","param":null,"sequence_number":1}"#]))
     assert quota is .Err(f) && f.kind == .Rejected && !f.retryable
     let garbled = try draft_of(astra(), events_of([r#"{"type":"response.output_text.delta"}"#]))
-    assert garbled is .Err(f) && f.kind == .Network && f.retryable
+    assert garbled is .Err(f) && f.kind == .Network && !f.retryable
 }
 
 test "a reply cut off by OpenAI says why" {

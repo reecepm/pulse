@@ -19,7 +19,7 @@ The state is the same in all three, so one `draw` function works for all of them
 Add these to the `deps` of the [manifest](../../README.md#use-pulse-in-your-project):
 
 ```text
-Dep { name: "pulse.ui", source: .Git { url: "https://github.com/reecepm/pulse", tag: "v0.1.0", path: "pulse/ui" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+Dep { name: "pulse.ui", source: .Git { url: "https://github.com/reecepm/pulse", tag: "v0.1.0", path: "pulse/ui" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
 Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
 Dep { name: "ui.app", source: .Blood, allow_ffi: true }
 ```
@@ -54,7 +54,7 @@ fn draw(chat: pulse.ui.ChatState, mut v: ui.View<Msg>) {
 ```
 
 When the user acts, call the matching function of `ChatState`: `load`, `send`, `approve`, `deny`, `respond`,
-`stop` or `retry`.
+`stop` or `retry`. `send`, `approve`, `deny` and `respond` return `false` when they changed nothing.
 
 ## Run the agent in the app
 
@@ -73,7 +73,7 @@ fn show(line: pulse.ui.Line) needs { std.sys.Net, ui.WindowHost } {
     let chat = pulse.ui.ChatState.new()
     let r = ui.app.Runner.open<Win, Msg>()
     defer r.close()
-    while r.next(
+    while !r.has_open_error(.Chat) && r.next(
         mut chat,
         { _, mut sh => sh.window(.Chat, "Chat", 600.0, 500.0); sh.fd(line.fd(), .News) },
         { _, chat, mut v => draw(chat, mut v) },

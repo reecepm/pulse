@@ -13,7 +13,7 @@ pub struct Voyage {
 pub fn voyage(model: str, key: str) -> Voyage { Voyage { model: model.clone(), key: key.clone() } }
 
 impl Embedder for Voyage {
-    fn request_limits(_p: Self) -> (u64, u64) { (1000, 120000) }
+    fn request_limits(_p: Self) -> EmbedLimits { EmbedLimits { texts: 1000, bytes: 120000 } }
 
     fn request(p: Self, texts: [str], purpose: EmbedFor, size: u64) -> http.ClientRequest fails { Failure } {
         let w = std.json.Writer.new()
@@ -27,14 +27,16 @@ impl Embedder for Voyage {
         }
         if size > 0 { w.field_u64("output_dimension", size) }
         w.field_str("output_dtype", "float")
-        with_headers(finished_post(move w, p.extra, "${p.base_url}/embeddings", p.key)?, p.headers)?
+        with_headers(finished_post(move w, p.extra, address(p.base_url, "/embeddings"), p.key)?, p.headers)?
     }
 
     fn read(_p: Self, body: [u8]) -> Embedded fails { Failure } {
+        let spent = Usage {}
         try {
             let c = std.json.Cursor.new(body)
-            Embedded { vectors: indexed_vectors(c.field("data")?)?, usage: voyage_usage(c)? }
-        } catch { std.json.Bad { expected, .. } => fail broken("expected $expected"), _ => ? }
+            spent = voyage_usage(c)?
+            Embedded { vectors: indexed_vectors(c.field("data")?)?, usage: spent }
+        } catch { std.json.Bad { expected, .. } => fail Failure { usage: spent, ..bad_reply("expected $expected") }, f => fail Failure { usage: spent, ..f } }
     }
 
     fn refused(_p: Self, status: u16, headers: http.ClientHeaders, body: [u8]) -> Failure { voyage_refusal(status, headers, body) }
@@ -48,14 +50,14 @@ impl Ranker for Voyage {
         w.field_str("query", query)
         put_strings(mut w, "documents", documents)
         w.field_u64("top_k", most)
-        with_headers(finished_post(move w, p.extra, "${p.base_url}/rerank", p.key)?, p.headers)?
+        with_headers(finished_post(move w, p.extra, address(p.base_url, "/rerank"), p.key)?, p.headers)?
     }
 
     fn read(_p: Self, body: [u8]) -> Ranking fails { Failure } {
         try {
             let c = std.json.Cursor.new(body)
             Ranking { items: ranked(c.field("data")?, "relevance_score")?, usage: voyage_usage(c)? }
-        } catch { std.json.Bad { expected, .. } => fail broken("expected $expected") }
+        } catch { std.json.Bad { expected, .. } => fail bad_reply("expected $expected") }
     }
 
     fn refused(_p: Self, status: u16, headers: http.ClientHeaders, body: [u8]) -> Failure { voyage_refusal(status, headers, body) }

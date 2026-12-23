@@ -9,11 +9,12 @@ fn serve(line: pulse.ui.Line, agent: pulse.Agent<pulse.Anthropic>) needs { http.
     }
 }
 
-fn show(line: pulse.ui.Line, note: str) needs { std.sys.Net, ui.WindowHost } {
+fn show(line: pulse.ui.Line, note: str) -> bool needs { std.sys.Net, ui.WindowHost } {
     let model = garden.Model.new(note)
     let r = ui.app.Runner.open<Win, garden.Msg>()
     defer r.close()
-    while turn(mut r, mut model, line) {}
+    while !r.has_open_error(.Chat) && turn(mut r, mut model, line) {}
+    !r.has_open_error(.Chat)
 }
 
 fn turn(mut r: ui.app.Runner<Win, garden.Msg>, mut model: garden.Model, line: pulse.ui.Line) -> bool needs { std.sys.Net, ui.WindowHost } {
@@ -36,14 +37,15 @@ fn turn(mut r: ui.app.Runner<Win, garden.Msg>, mut model: garden.Model, line: pu
     open
 }
 
-fn open(agent: pulse.Agent<pulse.Anthropic>, note: str) needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Unix, std.tasks.Tasks, ui.WindowHost } fails { std.sys.IoError } {
+fn open(agent: pulse.Agent<pulse.Anthropic>, note: str) -> bool needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Unix, std.tasks.Tasks, ui.WindowHost } fails { std.sys.IoError } {
     let line = pulse.ui.Line.open()?
     defer line.release()
     scope {
         let other = fork { serve(line, agent) }
-        show(line, note)
+        let opened = show(line, note)
         line.close()
         other.join_ok()
+        opened
     }
 }
 
@@ -56,6 +58,9 @@ pub fn main() -> u8 needs { std.sys.Host } {
             provide { http.Client.Stub(garden.script()), garden.Scripted } { try open(garden.agent("none"), garden.SCRIPTED) }
         }
     }
-    if went is .Err(e) { std.sys.Stdio.eprintln("$e"); return 1 }
-    0
+    match went {
+        .Ok(true) => 0
+        .Ok(false) => { std.sys.Stdio.eprintln("The window did not open."); 1 }
+        .Err(e) => { std.sys.Stdio.eprintln("$e"); 1 }
+    }
 }

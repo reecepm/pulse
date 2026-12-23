@@ -3,9 +3,9 @@ namespace pulse
 struct TwoAtOnce { bytes: u64 = 0 }
 
 impl Embedder for TwoAtOnce {
-    fn request_limits(p: Self) -> (u64, u64) { (2, p.bytes) }
+    fn request_limits(p: Self) -> EmbedLimits { EmbedLimits { texts: 2, bytes: p.bytes } }
     fn request(_p: Self, texts: [str], _purpose: EmbedFor, _size: u64) -> http.ClientRequest fails { Failure } { json_post("http://vectors.test/embed", "x-key", "k", std.json.encode(texts.to_vec()))? }
-    fn read(_p: Self, body: [u8]) -> Embedded fails { Failure } { try { std.json.decode<Embedded>(std.text.from_utf8_lossy(body))? } catch { _ => fail broken("no vectors") } }
+    fn read(_p: Self, body: [u8]) -> Embedded fails { Failure } { try { std.json.decode<Embedded>(std.text.from_utf8_lossy(body))? } catch { _ => fail Failure { usage: Usage { input: 1 }, ..bad_reply("no vectors") } } }
     fn refused(_p: Self, status: u16, _headers: http.ClientHeaders, _body: [u8]) -> Failure { failure_of(status, "", "") }
 }
 
@@ -26,9 +26,16 @@ test "vectors are read from numbers and from base64" {
     assert Embedder.read(cohere("m", "k"), std.bytes.of_str(r#"{"embeddings":{"float":[[0.5,-3]]},"meta":{"billed_units":{"input_tokens":2}}}"#))? == same
 }
 
-test "vectors that are out of order or broken are not taken" {
-    for data in [r#"{"index":1,"embedding":[1]}"#, r#"{"index":0,"embedding":"AAAAPwA="}"#, r#"{"index":0,"embedding":"?"}"#, r#"{"index":0}"#] {
-        assert (try Embedder.read(voyage("m", "k"), std.bytes.of_str("{\"data\":[$data]}"))) is .Err(Failure { kind: .Network, retryable: true, .. })
+test "vectors take the place that their index names" {
+    let swapped = r#"{"data":[{"index":1,"embedding":[1.0]},{"index":0,"embedding":[2.0]}]}"#
+    provide { http.Client.Stub(answered_in_turn([(200, swapped)])), Batches.Counted, std.sys.Clock.Fixed } {
+        assert embed(voyage("m", "k"), ["a", "b"])?.vectors == [[2.0], [1.0]]
+    }
+}
+
+test "vectors that are missing, doubled or broken are not taken" {
+    for data in [r#"{"index":0,"embedding":[1]},{"index":0,"embedding":[2]}"#, r#"{"index":0,"embedding":[1]},{"index":2,"embedding":[2]}"#, r#"{"index":1,"embedding":[1]}"#, r#"{"index":0,"embedding":"AAAAPwA="}"#, r#"{"index":0,"embedding":"?"}"#, r#"{"index":0}"#] {
+        assert (try Embedder.read(voyage("m", "k"), std.bytes.of_str("{\"data\":[$data]}"))) is .Err(Failure { kind: .Network, retryable: false, .. })
     }
 }
 
@@ -54,14 +61,11 @@ test "only the request that failed is sent again" {
     }
 }
 
-test "a reply with too few or too many vectors is asked for again" {
+test "a reply with too few or too many vectors is an error, and is not bought again" {
     for wrong in [vectors_of([[1.0]]), vectors_of([[1.0], [2.0], [3.0]]), vectors_of([])] {
         provide { http.Client.Stub(answered_in_turn([(200, wrong.clone()), (200, vectors_of([[1.0], [2.0]]))])), Batches.Counted, std.sys.Clock.Fixed } {
-            assert embed(TwoAtOnce {}, ["a", "b"])?.vectors == [[1.0], [2.0]]
-        }
-        provide { http.Client.Stub(http.ClientStubConfig.empty().with_route(http.StubRoute.text(.Post, .Any, 200, wrong))), std.sys.Clock.Fixed } {
-            assert (try embed(TwoAtOnce {}, ["a", "b"])) is .Err(Failure { kind: .Network, .. })
-            assert http.ClientStubCtrl.request_count() == 3
+            assert (try embed(TwoAtOnce {}, ["a", "b"])) is .Err(Failure { kind: .Network, retryable: false, usage: Usage { input: 1, .. }, .. })
+            assert http.ClientStubCtrl.request_count() == 1
         }
     }
 }
@@ -119,7 +123,7 @@ fn each_request(headers: Vec<(str, str)>, extra: str) -> Vec<http.ClientRequest>
         Ranker.request(c, "q", ["a"], 1)?
         Embedder.request(v, ["a"], .Anything, 0)?
         Ranker.request(v, "q", ["a"], 1)?
-        Decider.request(t, .Text("x"), [Ask { name: "a", about: "?" }])?
+        Decider.request(t, .Text("x"), [DecisionQuestion { name: "a", about: "?" }])?
     ]
 }
 
@@ -140,5 +144,40 @@ test "the user's members take the place of those of Pulse" {
 test "Voyage explains a refusal in its own field" {
     provide { http.Client.Stub(answered_in_turn([(400, r#"{"detail":"The batch is too large."}"#)])), Batches.Counted, std.sys.Clock.Fixed } {
         assert (try embed(voyage("m", "k"), ["a"])) == .Err(Failure { kind: .Rejected, status: 400, message: "The batch is too large." })
+    }
+}
+
+layer Batches.Most: http.Client needs { http.Client } {
+    fn execute_all(reqs: [http.ClientRequest], most: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        [try http.Client.execute(numbered(r, most)) for r in reqs]
+    }
+    ..
+}
+
+test "four requests are open at once" {
+    let config = http.ClientStubConfig.empty().with_route(http.StubRoute.text(.Post, .Exact("/4"), 200, vectors_of([[1.0], [2.0]])))
+    provide { http.Client.Stub(config), Batches.Most, std.sys.Clock.Fixed } {
+        assert embed(TwoAtOnce {}, ["a", "b", "c", "d"])?.vectors.len() == 4
+    }
+}
+
+test "vectors that cannot be used say what they cost" {
+    let twice = r#"[{"index":0,"embedding":[1]},{"index":0,"embedding":[1]}]"#
+    let costs: Vec<Usage> = []
+    for (n, body) in [(0u64, "{\"data\":$twice,\"usage\":{\"prompt_tokens\":7}}"), (1, "{\"data\":$twice,\"usage\":{\"total_tokens\":7}}"), (2, r#"{"embeddings":{"float":[7]},"meta":{"billed_units":{"input_tokens":7}}}"#), (3, r#"{"data":[{"index":0,"embedding":[1]},{"index":1,"embedding":[1,2]}],"usage":{"prompt_tokens":7}}"#)] {
+        provide { http.Client.Stub(answered_in_turn([(200, body.clone())])), Batches.Counted, std.sys.Clock.Fixed } {
+            let went = if n == 1 { try embed(voyage("m", "k"), ["a", "b"]) } else if n == 2 { try embed(cohere("m", "k"), ["a", "b"]) } else { try embed(openai("m", "k"), ["a", "b"]) }
+            if went is .Err(f) { costs.push(f.usage) }
+        }
+    }
+    assert [u.input for u in costs] == [7, 7, 7, 7]
+}
+
+test "a request that failed does not hide what the ones beside it cost" {
+    provide { http.Client.Stub(answered_in_turn([(400, "{}"), (200, vectors_of([[1.0], [2.0]]))])), Batches.Counted, std.sys.Clock.Fixed } {
+        assert (try embed(TwoAtOnce {}, ["a", "b", "c", "d"])) is .Err(Failure { kind: .Rejected, usage: Usage { input: 1, .. }, .. })
+    }
+    provide { http.Client.Stub(answered_in_turn([(200, "?"), (200, "?")])), Batches.Counted, std.sys.Clock.Fixed } {
+        assert (try embed(TwoAtOnce {}, ["a", "b", "c", "d"])) is .Err(Failure { kind: .Network, usage: Usage { input: 2, .. }, .. })
     }
 }

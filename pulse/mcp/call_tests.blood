@@ -70,7 +70,7 @@ test "a tool that failed says why, or that it does not" {
 test "input that is not an object cannot change the message around it" {
     let sent: Vec<str> = []
     let remote: Option<Remote> = .Some(Remote { shown: "find", name: "find", marks: [] })
-    let _ = try settle(remote, AnyCall { name: "find", input: "{}},\"method\":\"other\"" }, "", "shelf", [], { call => { sent.push(rpc_request("1", call, true)); .Err(broken("x")) } })
+    let _ = try settle(remote, AnyCall { name: "find", input: "{}},\"method\":\"other\"" }, "", "shelf", [], { call => { sent.push(rpc_request("1", call, true)); .Err(bad_reply("x")) } })
     assert std.json.Cursor.new(sent[0]).field("params")?.field("arguments")?.str_or("INVALID_JSON", "")? == "{}},\"method\":\"other\""
 }
 

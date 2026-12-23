@@ -59,8 +59,8 @@ test "an answer that is no object is asked for as the value of one" {
 
 test "a question can ask for a list" {
     provide { http.Client.Stub(replies([says(r#"{"value":["oak","elm"]}"#)])), Steps.Counted, std.sys.Clock.Fixed } {
-        let trees: Vec<str> = object(anthropic("claude-opus-5-6", "k"), "Two trees.")?
-        assert trees == ["oak", "elm"]
+        let trees: Answer<Vec<str>> = object(Agent { model: anthropic("claude-opus-5-6", "k") }, "Two trees.")?
+        assert trees.value == ["oak", "elm"]
         assert http.ClientStubCtrl.requests()[0].body is .Json(body) && body.contains(r#""properties":{"value":{"type":"array","items":{"type":"string"}}}"#)
     }
 }

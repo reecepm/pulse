@@ -68,28 +68,29 @@ If you delete the `.RollDie` line, the compiler stops you:
 
 ## Run it
 
-Pulse needs Blood 0.0.19 and libcurl. macOS includes libcurl. On Debian and Ubuntu, run
+Pulse needs Blood 0.0.20 and libcurl. macOS includes libcurl. On Debian and Ubuntu, run
 `apt install libcurl4-openssl-dev`.
 
 Clone this repository, set `ANTHROPIC_API_KEY`, and run:
 
 ```sh
+blood pkg fetch
 blood run agent.main
 ```
 
 ## Use Pulse in your project
 
-A Blood package cannot use the network, files or clock until your manifest allows it. Copy this into
-`package.blood`:
+A Blood package cannot use the network, files or clock until your manifest allows it. Make
+an empty folder, save the program above in it as `main.blood`, and save this beside it as `package.blood`:
 
 ```text
 Package {
-    name: "app"
+    name: "agent"
     version: "0.1.0"
-    entry: "app.main"
+    entry: "agent.main"
     deps: [
-        Dep { name: "pulse", source: .Git { url: "https://github.com/reecepm/pulse", tag: "v0.1.0", path: "pulse" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
-        Dep { name: "pulse.curl", source: .Git { url: "https://github.com/reecepm/pulse", tag: "v0.1.0", path: "pulse/curl" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "pulse", source: .Git { url: "https://github.com/reecepm/pulse", tag: "v0.1.0", path: "pulse" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "pulse.curl", source: .Git { url: "https://github.com/reecepm/pulse", tag: "v0.1.0", path: "pulse/curl" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     grants: [
@@ -100,16 +101,29 @@ Package {
 }
 ```
 
-Then run `blood pkg lock`. The less obvious entries are `.Process`, which lets Pulse start MCP servers and
-model-written scripts, and `allow_ffi`, which lets `pulse.curl` call libcurl from a C file.
+Then fetch the packages and run the program:
+
+```sh
+blood pkg lock
+blood run agent.main
+```
+
+To give your project another name, change `agent` in both files. Three entries are less obvious. `.Process` lets
+Pulse start local MCP servers and scripts that the model writes. `.Env` lets it pick the few environment variables
+that such a server gets. `allow_ffi` lets `pulse.curl` call libcurl from a C file.
 
 ## Ask one question
 
-If you need no tools and no conversation, send one prompt and get the text back:
+If you need no tools and no conversation, send one prompt and get the reply back:
 
 ```blood
-    pulse.text(pulse.anthropic("claude-opus-5-6", key), "Say hello in Welsh.")?
+    pulse.text(pulse.Agent { model: pulse.anthropic("claude-opus-5-6", key) }, "Say hello in Welsh.")?.text
 ```
+
+The reply also has `usage`, the tokens it cost. An `Agent` can hold a system prompt, a time limit and more.
+
+For a conversation without tools, use `pulse.reply`. It answers a `Chat` as `pulse.run` does, and takes no
+tools.
 
 To get a value of your own type, derive `pulse.Schema` for a struct. Pulse tells the model which fields to
 fill in, using the doc comments as descriptions, and decodes the answer:
@@ -124,8 +138,8 @@ struct Recipe {
 }
 
 fn soup(key: str) -> Recipe needs { http.Client, std.sys.Clock } fails { pulse.Failure } {
-    let r: Recipe = pulse.object(pulse.anthropic("claude-opus-5-6", key), "A quick soup.")?
-    r
+    let soup: pulse.Answer<Recipe> = pulse.object(pulse.Agent { model: pulse.anthropic("claude-opus-5-6", key) }, "A quick soup.")?
+    soup.value
 }
 ```
 
@@ -135,7 +149,8 @@ fn soup(key: str) -> Recipe needs { http.Client, std.sys.Clock } fails { pulse.F
 
 A `Chat` is plain data. `std.json` can write it out and read it back, even in the middle of a run. So to
 survive a crash or a restart, or to wait a day for a person's answer, save the chat. Later, load it and call
-the agent on it again. It continues where it stopped.
+the agent on it again. It continues where it stopped. [Save and resume](docs/agents.md#save-and-resume) has the
+code.
 
 [`examples/harness`](examples/harness/main.blood) is a small coding agent that works this way. It saves the
 chat before each request to the model, asks you before it runs a command, and continues in a new process:
@@ -176,11 +191,11 @@ In a benchmark where a local server plays the model, one agent makes nine tool c
 
 | How the tools run | Seconds |
 |---|---|
-| One after another (`pulse.run`) | 8.0 |
-| In parallel (`pulse.run_parallel`) | 6.8 |
+| One after another (`pulse.run`) | 7.9 |
+| In parallel (`pulse.run_parallel`) | 6.7 |
 | In parallel, and started while the model still writes (`early`) | 4.3 |
 
-One thread holds 900 chats that stream at once, in 63 MB of memory. [Speed](docs/speed.md) explains the
+One thread holds 900 chats that stream at once, in 65 MB of memory. [Speed](docs/speed.md) explains the
 measurement.
 
 ## Work on Pulse
@@ -188,12 +203,14 @@ measurement.
 ```sh
 blood check
 blood test
-python3 docs/check.py           # fails if a Blood sample in the docs is not in a compiled file
-python3 bench/mock/check.py     # runs an agent against mock providers, needs Go
+node --test pulse/ui/chat.test.mjs   # the script of the web page
+python3 docs/check.py                # fails if a Blood sample in the docs is not in a compiled file
+python3 bench/mock/check.py          # runs an agent against mock providers, needs Go
 (cd bench/signin && npm run check)   # MCP sign-in against local servers, needs Node.js 24
 ```
 
-`blood test` needs no network and no API key.
+`blood test` needs Node.js, but no network and no API key. Blood 0.0.20 cannot link the one test of
+`examples/desktop` on Debian 13, or on any Linux that has the Wayland headers.
 
 In Blood, a folder with a `package.blood` is a package, and its path is its name. The other folders only group
 files. All files in `pulse/` share the namespace `pulse`, apart from the two packages inside it.

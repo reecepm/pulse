@@ -13,7 +13,7 @@ pub struct Cohere {
 pub fn cohere(model: str, key: str) -> Cohere { Cohere { model: model.clone(), key: key.clone() } }
 
 impl Embedder for Cohere {
-    fn request_limits(_p: Self) -> (u64, u64) { (96, 0) }
+    fn request_limits(_p: Self) -> EmbedLimits { EmbedLimits { texts: 96 } }
 
     /// Cohere has to know the purpose. `.Anything` counts as a document.
     fn request(p: Self, texts: [str], purpose: EmbedFor, size: u64) -> http.ClientRequest fails { Failure } {
@@ -24,17 +24,19 @@ impl Embedder for Cohere {
         put_strings(mut w, "texts", texts)
         put_strings(mut w, "embedding_types", ["float"])
         if size > 0 { w.field_u64("output_dimension", size) }
-        with_headers(finished_post(move w, p.extra, "${p.base_url}/embed", p.key)?, p.headers)?
+        with_headers(finished_post(move w, p.extra, address(p.base_url, "/embed"), p.key)?, p.headers)?
     }
 
     fn read(_p: Self, body: [u8]) -> Embedded fails { Failure } {
+        let spent = Usage {}
         try {
             let c = std.json.Cursor.new(body)
+            spent = cohere_usage(c)?
             let vectors: Vec<Vec<f32>> = []
             let list = c.field("embeddings")?.field("float")?
             while list.next_elem()? is .Some(v) { vectors.push(floats(v)?) }
-            Embedded { vectors, usage: cohere_usage(c)? }
-        } catch { std.json.Bad { expected, .. } => fail broken("expected $expected") }
+            Embedded { vectors, usage: spent }
+        } catch { std.json.Bad { expected, .. } => fail Failure { usage: spent, ..bad_reply("expected $expected") } }
     }
 
     fn refused(_p: Self, status: u16, headers: http.ClientHeaders, body: [u8]) -> Failure { copied_refusal("Cohere", status, headers, body) }
@@ -48,14 +50,14 @@ impl Ranker for Cohere {
         w.field_str("query", query)
         put_strings(mut w, "documents", documents)
         w.field_u64("top_n", most)
-        with_headers(finished_post(move w, p.extra, "${p.base_url}/rerank", p.key)?, p.headers)?
+        with_headers(finished_post(move w, p.extra, address(p.base_url, "/rerank"), p.key)?, p.headers)?
     }
 
     fn read(_p: Self, body: [u8]) -> Ranking fails { Failure } {
         try {
             let c = std.json.Cursor.new(body)
             Ranking { items: ranked(c.field("results")?, "relevance_score")?, usage: cohere_usage(c)? }
-        } catch { std.json.Bad { expected, .. } => fail broken("expected $expected") }
+        } catch { std.json.Bad { expected, .. } => fail bad_reply("expected $expected") }
     }
 
     fn refused(_p: Self, status: u16, headers: http.ClientHeaders, body: [u8]) -> Failure { copied_refusal("Cohere", status, headers, body) }

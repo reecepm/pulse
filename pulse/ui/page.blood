@@ -9,7 +9,7 @@ namespace pulse.ui
 pub fn Remote.post(mut r: Remote, mut state: ChatState, mut out: [u8]) -> u32 {
     if r.outbox.len() == 0 {
         let .Some(order) = state.next_order() else { return 0 }
-        let post = r.start(order)
+        let post = remote_start(mut r, order)
         let w = std.json.Writer.new()
         w.begin_object()
         w.field("run", r.runs)
@@ -38,10 +38,10 @@ pub fn Remote.post(mut r: Remote, mut state: ChatState, mut out: [u8]) -> u32 {
 pub fn Remote.receive(mut r: Remote, mut state: ChatState, run: u32, what: u32, data: [u8]) {
     if run.to_u64() != r.runs { return }
     let news = match what {
-        0 => r.feed(data)
-        1 => r.ended()
-        2 => r.lost()
-        _ => { r.began(what.to_u16()); [] }
+        0 => remote_feed(mut r, data)
+        1 => remote_ended(mut r)
+        2 => remote_lost(mut r)
+        _ => { remote_began(mut r, what.to_u16()); [] }
     }
     for n in news { state.take(n) }
 }

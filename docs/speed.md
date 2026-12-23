@@ -13,18 +13,18 @@ take:
 
 ## Measurements
 
-Measured on 23 December 2026 on a Mac mini (M4 Pro, 48 GB), with Blood 0.0.19, a release build and libcurl. A
+Measured on 23 December 2026 on a Mac mini (M4 Pro, 48 GB), with Blood 0.0.20, a release build and libcurl. A
 server on the same machine plays the model and writes at a steady pace.
 
 | | Median | Range |
 |---|---|---|
-| Agent, tools one after another | 8.02 s | 8.00 to 8.05 |
-| Agent, `pulse.run_parallel` | 6.79 s | 6.76 to 6.80 |
-| Agent, tools marked `early` | 4.30 s | 4.29 to 4.31 |
-| One request over an open connection | 0.11 ms | 0.06 to 0.27 |
-| Processor time for each piece of streamed text, 900 chats at once | 9.4 µs | 8.9 to 9.9 |
-| Peak memory, 900 chats at once | 63 MB | 63 to 64 |
-| Size of the program | 0.83 MB | |
+| Agent, tools one after another | 7.94 s | 7.92 to 7.99 |
+| Agent, `pulse.run_parallel` | 6.74 s | 6.72 to 6.76 |
+| Agent, tools marked `early` | 4.28 s | 4.27 to 4.28 |
+| One request over an open connection | 0.13 ms | 0.10 to 0.36 |
+| Processor time for each piece of streamed text, 900 chats at once | 8.6 µs | 8.4 to 9.9 |
+| Peak memory, 900 chats at once | 65 MB | 63 to 65 |
+| Size of the program | 0.87 MB | |
 
 These numbers measure Pulse, not a model. The request times include no network distance.
 

@@ -1,0 +1,75 @@
+namespace web
+
+fn dial(l: std.os.Fd, raw: str) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let port = std.sys.Net.local_port(l)?
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    let _ = try std.sys.Net.send(fd, raw.replace("PORT", "$port"))
+    fd
+}
+
+fn ask(l: std.os.Fd, raw: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = dial(l, raw)?
+    defer std.sys.Net.close_quiet(move fd)
+    let said = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut said, 65536)? > 0 {}
+    std.text.from_utf8_lossy(said.view_of())
+}
+
+fn post(path: str, body: str) -> str {
+    "POST $path HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\nOrigin: http://127.0.0.1:PORT\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+}
+
+const LOAD: str = r#"{"threadId":"garden","runId":"r","state":{},"messages":[],"context":[]}"#
+
+fn visit(l: std.os.Fd) needs { std.sys.Net, std.test.Asserts } fails { std.sys.IoError } {
+    let hi = post("/chat", LOAD.replace("[]", r#"[{"id":"u1","role":"user","content":"Hi é"}]"#))
+    for raw in [
+        "POST\r\n\r\n"
+        "\r\n\r\n"
+        "POST /chat HTTP/1.1\r\nHost: localhost:PORT\r\nContent-Length: 18446744073709551615\r\n\r\n{}"
+        "POST /chat HTTP/1.1\r\nHost: localhost:PORT\r\nContent-Length: 1\r\n\r\né"
+    ] { assert ask(l, raw)?.starts_with("HTTP/1.1 4") }
+    assert ask(l, hi.replace("Origin: http://127.0.0.1:PORT", "Origin: http://evil.test"))?.starts_with("HTTP/1.1 403")
+    assert ask(l, hi.replace("Host: 127.0.0.1", "Host: evil.test"))?.starts_with("HTTP/1.1 403")
+    let before = ask(l, post("/chat/load", LOAD))?
+    assert before.starts_with("HTTP/1.1 200") && !before.contains("Hi é")
+    let page = ask(l, "GET / HTTP/1.1\r\nHost: localhost:PORT\r\n\r\n")?
+    assert page.starts_with("HTTP/1.1 200") && page.contains("a note") && page.trim().ends_with("</html>")
+    let said = ask(l, hi)?
+    assert said.starts_with("HTTP/1.1 200") && said.contains("RUN_FINISHED")
+    let after = ask(l, post("/chat/load", LOAD))?
+    assert after.contains("Hi é") && after.contains(r#""role":"assistant""#)
+}
+
+fn visit_and_stop(l: std.os.Fd, server: std.tasks.CancelToken) -> Result<(), std.sys.IoError> needs { std.sys.Net, std.tasks.Tasks, std.test.Asserts } {
+    let went = try visit(l)
+    server.cancel()
+    for _ in 0..8 { if (try dial(l, "")) is .Ok(fd) { std.sys.Net.close_quiet(move fd) } }
+    went
+}
+
+test "the page loads and talks, and a broken or foreign request in between changes nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(garden.script()), garden.Scripted } {
+        let place = Place { site: "examples/web", note: "a note", agent: garden.agent("none") }
+        let l = http.listen(0)?
+        defer std.sys.Net.close_quiet(move l)
+        let (went, _) = scope {
+            let server = std.tasks.scope_token()
+            all { visit_and_stop(l, server), listen(place, l) }
+        }
+        went?
+    }
+}
+
+test "what a reply did is kept when its page has gone, and does not replace what a newer post asked for" {
+    let chat = pulse.Chat.named("garden")
+    let stored = std.sync.Mutex.new<Stored>(Stored { chat: chat.clone() })
+    chat.user("Water the moss.")
+    let first = begin(stored, chat)
+    let second = begin(stored, chat)
+    let done = chat.clone()
+    done.user("It ran.")
+    store(stored, second, done)
+    store(stored, first, chat)
+    assert std.sync.Mutex.into_inner(move stored).chat == done
+}

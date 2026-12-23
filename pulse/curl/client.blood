@@ -25,6 +25,8 @@ priv fn News.take_in(mut n: News, move heard: pulse.WireEvent) {
     }
 }
 
+priv const END_CHECKS: u64 = 5
+
 /// Follows no redirect. A cancelled `std.tasks` scope ends a wait within 50 ms.
 pub layer Client.Curl(config: Config): http.Client needs { Curl } {
     let cap: http.BodyMintCap = http.next_client_issuer()
@@ -53,7 +55,10 @@ pub layer Client.Curl(config: Config): http.Client needs { Curl } {
     fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
         let .Some((slot, gen)) = http.BodyHandle.unpack(cap, move handle) else { fail stranger() }
         let at = slot.to_u64()
-        lines.with { mut l => if l[at].gen == gen && l[at].busy { give_back(mut l[at]) } }
+        let ours = lines.with { mut l => l[at].gen == gen && l[at].busy }
+        if !ours { return }
+        await_end(lines, at)
+        lines.with { mut l => give_back(mut l[at]) }
     }
     fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
         let wire = open_wire(config)
@@ -99,10 +104,26 @@ priv fn answer_to(lines: std.sync.Mutex<Vec<Line>>, at: u64, wire: u64, gen: u32
     }
 }
 
+/// The reader closes when the reply is whole, which can be just before the response ends. Only a
+/// response that has ended leaves its connection to the next request. Some servers never end one.
+priv fn await_end(lines: std.sync.Mutex<Vec<Line>>, at: u64) needs { Curl } {
+    for _ in 0..END_CHECKS {
+        let (wire, over) = lines.with { mut l => (l[at].wire, l[at].news.over || l[at].news.lost is .Some(_)) }
+        if over || std.tasks.scope_cancelled() { return }
+        let news = try heard(wire, CANCEL_CHECK_MS)
+        let .Ok(news) = move news else { return }
+        hand_out(lines, at, move news)
+    }
+}
+
 priv fn listen(lines: std.sync.Mutex<Vec<Line>>, at: u64, wire: u64) needs { Curl } fails { http.ClientError } {
     let news = try { wait(wire)? } catch {
         kind => fail lines.with { mut l => http.ClientError.Request { method: l[at].method, url: l[at].url.clone(), kind: kind.clone() } }
     }
+    hand_out(lines, at, move news)
+}
+
+priv fn hand_out(lines: std.sync.Mutex<Vec<Line>>, at: u64, move news: Vec<(u64, pulse.WireEvent)>) {
     for (tag, heard) in move news {
         let held: Option<pulse.WireEvent> = .Some(move heard)
         lines.with { mut l =>

@@ -2,7 +2,7 @@ namespace pulse
 
 impl VoiceProvider for OpenAI {
     fn endpoint(p: Self) -> Endpoint fails { Failure } {
-        Endpoint { url: "${p.base_url}/realtime?model=${p.model}", headers: with_pairs(("Authorization", "Bearer ${p.key}"), p.headers) }
+        Endpoint { url: address(p.base_url, "/realtime?model=${p.model}"), headers: with_pairs(("Authorization", "Bearer ${p.key}"), p.headers) }
     }
 
     fn start(p: Self, v: Voice, _past: bool) -> str fails { Failure } {
@@ -19,7 +19,7 @@ impl VoiceProvider for OpenAI {
     }
 
     fn read(_p: Self, message: str) -> Vec<VoiceMessage> fails { Failure } {
-        try { realtime_message(std.json.Cursor.new(message))? } catch { std.json.Bad { expected, .. } => fail broken("expected $expected"), _ => ? }
+        try { realtime_message(std.json.Cursor.new(message))? } catch { std.json.Bad { expected, .. } => fail bad_reply("expected $expected"), _ => ? }
     }
 
     fn write(_p: Self, command: VoiceCommand) -> Vec<str> fails { Failure } {
@@ -41,7 +41,7 @@ impl VoiceProvider for OpenAI {
     fn secret(p: Self, v: Voice) -> (http.ClientRequest, str) fails { Failure } {
         let session = try { realtime_session(p, v, true)? } catch { std.json.Bad { expected, .. } => fail unwritable(expected), _ => ? }
         let body = "{\"expires_after\":{\"anchor\":\"created_at\",\"seconds\":60},\"session\":$session}"
-        (with_headers(json_post("${p.base_url}/realtime/client_secrets", "authorization", "Bearer ${p.key}", body)?, p.headers)?, "value")
+        (with_headers(json_post(address(p.base_url, "/realtime/client_secrets"), "authorization", "Bearer ${p.key}", body)?, p.headers)?, "value")
     }
 }
 
@@ -122,7 +122,7 @@ priv fn realtime_message(c: std.json.Cursor) -> Vec<VoiceMessage> fails { std.js
             let bytes = try std.enc.base64_decode_vec(std.bytes.of_str(label(c, "delta")?), .Standard)
             match bytes {
                 .Ok(b) => [.Audio { item: label(c, "item_id")?, bytes: b.clone() }]
-                .Err(_) => fail broken("the audio is not base64")
+                .Err(_) => fail bad_reply("the audio is not base64")
             }
         }
         "response.output_audio_transcript.delta" | "response.output_text.delta" => [.Words { item: label(c, "item_id")?, role: .Assistant, text: label(c, "delta")? }]

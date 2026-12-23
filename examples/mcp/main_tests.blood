@@ -1,0 +1,26 @@
+namespace mcp
+
+fn visit(l: std.os.Fd, raw: str) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let port = std.sys.Net.local_port(l)?
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    let _ = try std.sys.Net.send(fd, raw.replace("PORT", "$port"))
+    fd
+}
+
+test "the sign-in waits for its own callback, past an unused connection and other requests" {
+    provide { std.sys.Host } {
+        let l = http.listen(0)?
+        defer std.sys.Net.close_quiet(move l)
+        let from = std.sys.Clock.now()
+        let unused = visit(l, "")?
+        defer std.sys.Net.close_quiet(move unused)
+        let icon = visit(l, "GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\n\r\n")?
+        defer std.sys.Net.close_quiet(move icon)
+        let other = visit(l, "GET /callback?x=1 HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\n\r\n")?
+        defer std.sys.Net.close_quiet(move other)
+        let ours = visit(l, "GET /callback?code=c&state=s1 HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\n\r\n")?
+        defer std.sys.Net.close_quiet(move ours)
+        assert wait_for_callback(l, "s1")? == "/callback?code=c&state=s1"
+        assert std.sys.Clock.now() - from < 5000000000
+    }
+}
