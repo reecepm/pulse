@@ -1,0 +1,40 @@
+namespace pulse
+
+const SHELF: str = "https://shelf.test/mcp"
+const SHELF_TOOLS: str = r#"{"tools":[{"name":"find","description":"Finds a book.","inputSchema":{"type":"object","properties":{"title":{"type":"string"}}}},{"name":"lend","description":"Lends a book.","inputSchema":{"type":"object"}}]}"#
+
+layer McpTurns: http.Client needs { http.Client } {
+    let seen: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let n = seen.with({ mut s => { s.push(req.url.clone()); s.filter({ u => u == req.url }).len() } })
+        http.Client.open(http.ClientRequest { url: "${req.url}/$n", ..req.clone() })?
+    }
+    ..
+}
+
+fn mcp_turn(path: str, status: u16, body: str, headers: Vec<(str, str)> = []) -> http.StubRoute fails { http.InvalidHeader } {
+    let all = http.ClientHeaders.new()
+    for (name, value) in headers { all.set(name, value)? }
+    http.StubRoute.any(.Exact(path.clone()), .Ok { status, headers: all, body: std.bytes.of_str(body) })
+}
+
+fn mcp_stub(routes: Vec<http.StubRoute>) -> http.ClientStubConfig { http.ClientStubConfig { routes: routes.clone() } }
+
+fn mcp_result(result: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":\"0\",\"result\":$result}" }
+fn mcp_error(code: i64, message: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":\"0\",\"error\":{\"code\":$code,\"message\":\"$message\"}}" }
+fn mcp_said(text: str) -> str { mcp_result("{\"content\":[{\"type\":\"text\",\"text\":\"$text\"}]}") }
+
+fn mcp_sent(path: str) -> Vec<http.ClientRequest> needs { http.ClientStubCtrl } { http.ClientStubCtrl.requests().filter({ r => r.url.contains(path) }) }
+
+fn mcp_body(r: http.ClientRequest) -> str { match r.body { .Text { data, .. } => data.clone(), .Json { data } => data.clone(), _ => "" } }
+
+fn mcp_why<T>(r: Result<T, Failure>) -> str { match r { .Ok(_) => "", .Err(f) => f.message.clone() } }
+
+fn shelf() -> http.ClientRequest { http.ClientRequest.post(SHELF) }
+fn find_book() -> AnyCall { AnyCall { name: "find", input: r#"{"title":"Moss"}"# } }
+
+fn shelf_login(token: str, refresh: str) -> McpLogin {
+    McpLogin { token: token.clone(), refresh: refresh.clone(), server: SHELF, resource: SHELF, issuer: "https://door.test", token_url: "https://door.test/token", callback: "", id: "app_01test", scopes: ["shelf:read"] }
+}
+
+fn door_gives(token: str, refresh: str) -> str { "{\"access_token\":\"$token\",\"token_type\":\"Bearer\",\"expires_in\":600,\"refresh_token\":\"$refresh\"}" }

@@ -1,0 +1,8 @@
+Workspace {
+    members: ["pulse", "pulse/curl", "pulse/ui", "docs/samples", "docs/samples/window", "examples/*", "examples/web/page", "bench/signin/driver", "bench/speed"]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

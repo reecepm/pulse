@@ -1,0 +1,46 @@
+namespace pulse
+
+/// `attempt` is 1 at first, and one more each time the run is started again from the stored chat.
+pub struct EventLog { pub attempt: u64 = 1, priv sent: u64 = 0 }
+
+@derive(std.Json)
+priv struct Record { attempt: u64, at: u64, event: Option<Event> }
+
+pub fn EventLog.event(mut l: EventLog, e: Event) -> str {
+    l.sent += 1
+    std.json.encode(Record { attempt: l.attempt, at: l.sent, event: .Some(e.clone()) })
+}
+
+pub fn EventLog.end(mut l: EventLog) -> str {
+    l.sent += 1
+    std.json.encode(Record { attempt: l.attempt, at: l.sent, event: .None })
+}
+
+@derive(Eq, Show)
+pub enum LogEntry {
+    Event(Event)
+    /// The run began again, so forget what the model wrote since the last `Event.StepEnd`. See
+    /// `UiStream.restart` and `AgUiStream.restart`.
+    Restart
+    /// The run ended or waits.
+    End
+}
+
+/// Reads the records of a turn in the order of the log. A log may give a record twice.
+pub struct EventReader { priv attempt: u64 = 0, priv seen: u64 = 0 }
+
+/// Returns nothing for a record that came twice or is from a try that was given up.
+pub fn EventReader.take(mut r: EventReader, record: str) -> Vec<LogEntry> fails { std.json.Bad } {
+    let got = std.json.decode<Record>(record)?
+    let out: Vec<LogEntry> = []
+    if got.attempt < r.attempt { return out }
+    if got.attempt > r.attempt {
+        if r.seen > 0 { out.push(.Restart) }
+        r.attempt = got.attempt
+        r.seen = 0
+    }
+    if got.at <= r.seen { return out }
+    r.seen = got.at
+    out.push(match got.event { .Some(e) => .Event(e), .None => .End })
+    out
+}

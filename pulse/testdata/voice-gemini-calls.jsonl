@@ -1,0 +1,7 @@
+{"serverContent":{"inputTranscription":{"text":"Roll "}}}
+{"serverContent":{"inputTranscription":{"text":"a die."}}}
+{"toolCall":{"functionCalls":[{"id":"function-call-test1","name":"roll_die","args":{}}]}}
+{"serverContent":{"turnComplete":true},"usageMetadata":{"promptTokenCount":12,"responseTokenCount":3}}
+{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}]},"outputTranscription":{"text":"A four."}}}
+{"serverContent":{"generationComplete":true}}
+{"serverContent":{"turnComplete":true},"usageMetadata":{"promptTokenCount":20,"cachedContentTokenCount":8,"responseTokenCount":6,"thoughtsTokenCount":2}}

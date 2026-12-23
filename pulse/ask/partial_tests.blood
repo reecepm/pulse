@@ -1,0 +1,86 @@
+namespace pulse
+
+@derive(std.Json, pulse.Schema, Eq, Show)
+priv struct PartialTrip {
+    place: str = ""
+    stops: Vec<str> = []
+    days: Option<u32> = .None
+    booked: bool = false
+}
+
+test "every start of a text gives JSON that can be read" {
+    let text = r#"{"place":"a \"b\" \\ \u00e9 é","stops":["x","y, z"],"days":12,"booked":true}"#
+    let whole = std.json.decode<PartialTrip>(text)?
+    let bytes: [u8] = text
+    for n in 1..text.len() + 1 {
+        if n < bytes.len() && (bytes[n] & 192) == 128 { continue }
+        let part = std.json.decode<PartialTrip>(whole_json(text[0..n]))?
+        assert whole.stops.len() >= part.stops.len()
+        assert part.days is .None || part.days == .Some(12)
+    }
+    assert whole_json(text) == text
+}
+
+test "nothing yet is nothing" {
+    assert whole_json("") == "" && whole_json("  ") == ""
+}
+
+test "a text that has begun is closed" {
+    assert whole_json(r#"{"place":"Li"#) == r#"{"place":"Li"}"#
+    assert whole_json(r#"{"place":""#) == r#"{"place":""}"#
+    assert whole_json(r#""Li"#) == r#""Li""#
+}
+
+test "half an escape is left out" {
+    for end in ["\\", "\\u", "\\u0", "\\u00", "\\u00e"] { assert whole_json("{\"place\":\"Li$end") == r#"{"place":"Li"}"# }
+    assert whole_json(r#"{"place":"Li\u00e9"#) == r#"{"place":"Li\u00e9"}"#
+    assert whole_json(r#"{"place":"Li\\"#) == r#"{"place":"Li\\"}"#
+}
+
+test "a key, a number or a word that may go on is left out" {
+    assert whole_json(r#"{"place":"Lima","sto"#) == r#"{"place":"Lima"}"#
+    assert whole_json(r#"{"place":"Lima","stops""#) == r#"{"place":"Lima"}"#
+    assert whole_json(r#"{"place":"Lima","stops":"#) == r#"{"place":"Lima"}"#
+    assert whole_json(r#"{"place":"Lima","days":1"#) == r#"{"place":"Lima"}"#
+    assert whole_json(r#"{"place":"Lima","booked":tru"#) == r#"{"place":"Lima"}"#
+    assert whole_json(r#"{"days":1,"#) == r#"{"days":1}"#
+    assert whole_json(r#"{"days":1 "#) == r#"{"days":1}"#
+}
+
+test "open lists and objects are closed from the inside" {
+    assert whole_json(r#"{"a":[{"b":["x","y"#) == r#"{"a":[{"b":["x","y"]}]}"#
+    assert whole_json(r#"[[1,2],[3"#) == "[[1,2],[]]"
+    assert whole_json(r#"{"a":[1,2]"#) == r#"{"a":[1,2]}"#
+}
+
+test "marks inside a text are not JSON" {
+    assert whole_json(r#"{"place":"a]},{:"#) == r#"{"place":"a]},{:"}"#
+}
+
+priv fn grows_by(text: str) -> str { "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":${std.json.encode(text)}}}" }
+
+test "a typed answer grows while it streams" {
+    let body = events_of([
+        r#"{"type":"message_start","message":{"usage":{"input_tokens":4,"output_tokens":1}}}"#,
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+        grows_by("{\"place\":\"Li"),
+        grows_by("ma\",\"sto"),
+        grows_by("ps\":[\"sea\""),
+        grows_by("],\"days\":1"),
+        grows_by("2}"),
+        r#"{"type":"content_block_stop","index":0}"#,
+        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":9}}"#,
+        r#"{"type":"message_stop"}"#,
+    ])
+    provide { http.Client.Stub(replies([body])), Steps.Counted, std.sys.Clock.Fixed } {
+        let seen: Vec<PartialTrip> = []
+        let trip = object_live(anthropic("claude-opus-5-6", "k"), "A trip.", { t: PartialTrip => seen.push(t.clone()) })?
+        assert trip == PartialTrip { place: "Lima", stops: ["sea"], days: .Some(12) }
+        assert seen == [
+            PartialTrip { place: "Li" },
+            PartialTrip { place: "Lima" },
+            PartialTrip { place: "Lima", stops: ["sea"] },
+            trip,
+        ]
+    }
+}

@@ -1,0 +1,191 @@
+namespace pulse
+
+@derive(Eq, Show)
+pub struct Skill {
+    pub name: str
+    /// The model sees this all the time and `text` only after it asks.
+    pub about: str
+    pub text: str
+    /// The other files of the folder, such as `forms/w9.pdf`.
+    pub files: Vec<str> = []
+    pub folder: str
+}
+
+@derive(Eq, Show)
+pub struct Skills { pub all: Vec<Skill> }
+
+/// Leaves out names that begin with a dot. Links in `dir` are not followed: a linked folder is no
+/// skill, a linked `SKILL.md` is a failure, and a linked file is not in `Skill.files`.
+pub fn load_skills(dir: str) -> Skills needs { std.sys.Fs } fails { Failure } {
+    let all: Vec<Skill> = []
+    let wrong: Vec<str> = []
+    let folders = try { std.sys.Fs.list(dir)? } catch { e => fail unreadable(dir, "$e") }
+    for f in folders {
+        if f.name.starts_with(".") || !(f.kind is .Dir) { continue }
+        let folder = "$dir/${f.name}"
+        let main = try std.sys.Fs.lstat("$folder/SKILL.md")
+        let .Ok(main) = main else { continue }
+        if !(main.kind is .File) {
+            wrong.push("$folder: SKILL.md is no plain file")
+            continue
+        }
+        let one = try read_skill(folder)
+        match one {
+            .Ok(s) => if all.any({ o => o.name == s.name }) { wrong.push("$folder: another skill is named `${s.name}` too") } else { all.push(s.clone()) }
+            .Err(e) => wrong.push("$folder: ${e.reason}")
+        }
+    }
+    if wrong.len() > 0 { fail unreadable(dir, std.text.join(wrong, "; ")) }
+    all.sort_by_key({ s => s.name.clone() })
+    Skills { all }
+}
+
+priv fn unreadable(dir: str, why: str) -> Failure { Failure { kind: .Rejected, message: "The skills in $dir cannot be used. $why" } }
+
+priv fn read_skill(folder: str) -> Skill needs { std.sys.Fs } fails { BadCall } {
+    let raw = try { std.sys.Fs.read_text("$folder/SKILL.md")? } catch {
+        std.sys.IoError { kind, .. } => fail BadCall { reason: "SKILL.md cannot be read ($kind)" }
+        std.Malformed { .. } => fail BadCall { reason: "SKILL.md is not text" }
+    }
+    let text = raw.replace("\r\n", "\n").trim()
+    if !text.starts_with("---\n") { fail BadCall { reason: "SKILL.md has to begin with a line of three dashes" } }
+    let end = text.find("\n---") ?? fail BadCall { reason: "the front matter of SKILL.md needs a line of three dashes after it" }
+    let front: str = text[4..(if end < 4 { 4 } else { end })].clone()
+    let rest: str = text[end + 4..text.len()].trim().clone()
+    let name = front_field(front, "name")
+    let about = front_field(front, "description")
+    if name.len() == 0 { fail BadCall { reason: "SKILL.md has no `name`" } }
+    if about.len() == 0 { fail BadCall { reason: "SKILL.md has no `description`" } }
+    let files: Vec<str> = []
+    list_files(folder, "", mut files)
+    files.sort()
+    Skill { name, about, text: rest, files, folder: folder.clone() }
+}
+
+/// Much front matter in the wild is no valid YAML, because of a colon in the description, so then
+/// the line stands for itself.
+priv fn front_field(front: str, key: str) -> str {
+    let doc = try yaml.parse(front)
+    if doc is .Ok(d) && d.root_id() is .Some(root) {
+        if d.get(root, key) is .Some(at) { return (d.as_str(at) ?? "").trim().clone() }
+        return ""
+    }
+    for line in front.split("\n") {
+        if line.starts_with("$key:") { return line[key.len() + 1..line.len()].trim().clone() }
+    }
+    ""
+}
+
+priv fn list_files(folder: str, under: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let found = try { std.sys.Fs.list("$folder/$under")? } catch { std.sys.IoError { .. } => return }
+    for f in found {
+        if f.name.starts_with(".") { continue }
+        let path: str = if under.len() == 0 { f.name.clone() } else { "$under/${f.name}" }
+        if f.kind is .Dir { list_files(folder, path, mut out) } else if f.kind is .File && path != "SKILL.md" { out.push(path) }
+    }
+}
+
+/// Put it in `Agent.system`.
+pub fn Skills.prompt(s: Skills) -> str {
+    if s.all.len() == 0 { return "" }
+    let out: str = "These skills tell you how to do certain work. If one of them covers what you are asked to do, read it with load_skill first and follow it.\n"
+    for k in s.all { out.push("\n- ${k.name}: ${k.about}") }
+    out
+}
+
+@derive(std.Json, Tools)
+priv enum SkillCall {
+    /// Opens a skill: the text to follow, and a list of the files that belong to it.
+    LoadSkill {
+        /// The name of the skill.
+        name: str
+    }
+    /// Reads a file of a skill. A long text comes in pieces.
+    ReadSkillFile {
+        /// The name of the skill.
+        skill: str
+        /// The file, as load_skill named it.
+        file: str
+        /// Where to go on in a long text, in bytes.
+        offset: u64 = 0
+    }
+}
+
+pub fn Skills.tools(s: Skills) -> Vec<ToolSpec> { if s.all.len() == 0 { [] } else { specs_of<SkillCall>() } }
+
+pub fn Skills.has(s: Skills, call: AnyCall) -> bool { s.all.len() > 0 && (call.name == "load_skill" || call.name == "read_skill_file") }
+
+priv fn skill_named(s: Skills, name: str) -> Skill fails { ToolError } {
+    for k in s.all { if k.name == name { return k.clone() } }
+    fail ToolError { message: "There is no skill named `$name`." }
+}
+
+priv const PIECE: u64 = 50000
+priv const MOST_FILE: u64 = 5000000
+
+priv struct Outside {}
+priv struct TooLarge {}
+
+/// The folder may have changed since `load_skills`.
+priv fn read_inside(folder: str, file: str) -> Vec<u8> needs { std.sys.Fs } fails { Outside, TooLarge, std.sys.IoError } {
+    let path = "$folder/$file"
+    if std.sys.Fs.resolve(path)? != "${std.sys.Fs.resolve(folder)?}/$file" { fail Outside {} }
+    let found = std.sys.Fs.lstat(path)?
+    if !(found.kind is .File) { fail Outside {} }
+    if found.len > MOST_FILE { fail TooLarge {} }
+    std.sys.Fs.read(path)?
+}
+
+/// Reads only files that are in the folder of the skill.
+pub fn Skills.answer(s: Skills, call: AnyCall) -> Output needs { std.sys.Fs } fails { ToolError } {
+    let wanted = try { Tools.from_call<SkillCall>(call.name, call.input)? } catch { e => fail ToolError { message: e.reason } }
+    match wanted {
+        .LoadSkill { name } => {
+            let k = skill_named(s, name)?
+            let out: str = "<skill name=\"${k.name}\">\n${k.text}\n</skill>"
+            if k.files.len() > 0 { out.push("\n\nFiles for read_skill_file:\n- ${std.text.join(k.files, "\n- ")}") }
+            Output { text: out }
+        }
+        .ReadSkillFile { skill, file, offset } => {
+            let k = skill_named(s, skill)?
+            if !k.files.contains(file) { fail ToolError { message: "The skill `$skill` has no file `$file`." } }
+            let bytes = try { read_inside(k.folder, file)? } catch {
+                Outside {} => fail ToolError { message: "`$file` is a link, or is not in the folder of the skill." }
+                TooLarge {} => fail ToolError { message: "`$file` is too large to read." }
+                std.sys.IoError { .. } => fail ToolError { message: "`$file` cannot be read." }
+            }
+            piece_of(file, bytes, offset)?
+        }
+    }
+}
+
+priv fn media_of(file: str) -> str {
+    let at = file.rfind(".") ?? return ""
+    let end: str = file[at..file.len()].clone()
+    match std.text.ascii_lower_str(end) {
+        ".png" => "image/png"
+        ".jpg" | ".jpeg" => "image/jpeg"
+        ".gif" => "image/gif"
+        ".webp" => "image/webp"
+        ".pdf" => "application/pdf"
+        _ => ""
+    }
+}
+
+priv fn piece_of(file: str, bytes: [u8], offset: u64) -> Output fails { ToolError } {
+    let media = media_of(file)
+    if media.len() > 0 { return Output { text: "The file $file.", files: [File { name: file.clone(), ..File.of(media, bytes) }] } }
+    let text = try { std.text.from_utf8_slice(bytes)? } catch { _ => fail ToolError { message: "`$file` is not text." } }
+    if offset >= text.len() && offset > 0 { fail ToolError { message: "`$file` has only ${text.len()} bytes." } }
+    let from = char_start(bytes, offset)
+    let to = char_start(bytes, if text.len() - from > PIECE { from + PIECE } else { text.len() })
+    let out: str = text[from..to].clone()
+    if to < text.len() { out.push("\n\n[This is a piece of $file. Call read_skill_file with offset $to for the next one.]") }
+    Output { text: out }
+}
+
+priv fn char_start(bytes: [u8], at: u64) -> u64 {
+    let i = at
+    while i > 0 && i < bytes.len() && (bytes[i] & 192) == 128 { i -= 1 }
+    i
+}

@@ -1,0 +1,65 @@
+namespace signin
+
+@derive(std.Json)
+struct Order {
+    step: str
+    server: str = ""
+    callback: str = ""
+    page: str = ""
+    id: str = ""
+    secret: str = ""
+    issuer: str = ""
+    scopes: Vec<str> = []
+    pending: str = ""
+    login: str = ""
+    tool: str = ""
+    input: str = "{}"
+}
+
+@derive(std.Json)
+struct Answer { ok: bool, text: str = "", kind: str = "", code: str = "", sign_in: Vec<str> = [] }
+
+fn done(text: str) -> Answer { Answer { ok: true, text: text.clone() } }
+
+fn unreadable() -> pulse.Failure { pulse.Failure { kind: .Rejected, message: "The order cannot be read." } }
+
+fn login_in(o: Order) -> Option<pulse.McpLogin> fails { pulse.Failure } {
+    if o.login.len() == 0 { return .None }
+    try { .Some(std.json.decode<pulse.McpLogin>(o.login)?) } catch { _ => fail unreadable() }
+}
+
+fn step(o: Order) -> Answer needs { http.Client, std.sys.Clock, std.sys.Random } fails { pulse.Failure, pulse.ToolError } {
+    match o.step {
+        "begin" => {
+            let app = pulse.McpApp { name: "Pulse check", callback: o.callback.clone(), metadata_url: o.page.clone(), client_id: o.id.clone(), client_secret: o.secret.clone(), issuer: o.issuer.clone() }
+            done(std.json.encode(pulse.mcp_sign_in(http.ClientRequest.post(o.server), app, login_in(o)?, o.scopes)?))
+        }
+        "finish" => {
+            let pending = try { std.json.decode<pulse.McpSignIn>(o.pending)? } catch { _ => fail unreadable() }
+            done(std.json.encode(pending.finish(o.callback)?))
+        }
+        "renew" => {
+            let .Some(login) = login_in(o)? else { fail unreadable() }
+            let _ = login.renew(true)?
+            done(std.json.encode(login))
+        }
+        _ => {
+            let s = pulse.mcp_connect(http.ClientRequest.post(o.server), login_in(o)?)?
+            defer s.close()
+            done(s.answer(pulse.AnyCall { name: o.tool.clone(), input: o.input.clone() }, "key")?.text)
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() < 2 { return 64 }
+    let answer = provide { pulse.curl.Curl, pulse.curl.Client.Curl(pulse.curl.Config { ca_file: args[0].clone() }) } {
+        try { step(try { std.json.decode<Order>(args[1])? } catch { _ => fail unreadable() })? } catch {
+            pulse.Failure { kind, code, message, .. } => Answer { ok: false, text: message, kind: "$kind", code }
+            pulse.ToolError { message, sign_in, .. } => Answer { ok: false, text: message, kind: "Tool", sign_in: sign_in ?? [] }
+        }
+    }
+    let _ = try std.sys.Stdio.write_out(std.json.encode(answer))
+    0
+}

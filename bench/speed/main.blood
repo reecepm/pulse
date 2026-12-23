@@ -1,0 +1,77 @@
+namespace speed
+
+@derive(std.Json, pulse.Tools)
+enum Plain {
+    /// Looks at a page.
+    Look { page: str }
+}
+
+@derive(std.Json, pulse.Tools)
+enum Early {
+    /// Looks at a page.
+    @pulse.Tools(early: true)
+    Look { page: str }
+}
+
+fn look(page: str) -> Result<str, pulse.ToolError> needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(if page.starts_with("0") { 1000 } else if page.starts_with("1") { 300 } else { 100 }))
+    .Ok("nothing there")
+}
+
+fn model(url: str) -> pulse.Anthropic { pulse.Anthropic { base_url: url.clone(), ..pulse.anthropic("m", "k") } }
+
+fn agent(how: str, url: str) -> str needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { pulse.Failure } {
+    let chat = pulse.Chat.new()
+    chat.user("Go.")
+    let a = pulse.Agent { model: model(url) }
+    let from = std.sys.Clock.now()
+    let _ = match how {
+        "one" => pulse.run(a, mut chat, { _ => () }, { call: Plain, _ => match call { .Look { page } => look(page) } })?
+        "early" => pulse.run_parallel(a, mut chat, { _ => () }, |call: Early, _: pulse.ToolCall| -> Result<str, pulse.ToolError> { match call { .Look { page } => look(page) } })?
+        _ => pulse.run_parallel(a, mut chat, { _ => () }, |call: Plain, _: pulse.ToolCall| -> Result<str, pulse.ToolError> { match call { .Look { page } => look(page) } })?
+    }
+    "${(std.sys.Clock.now() - from) / 1000000}"
+}
+
+fn turns(n: u64, url: str) -> str needs { http.Client, std.sys.Clock } fails { pulse.Failure } {
+    let out: Vec<str> = []
+    pulse.warm_up(model(url))
+    for _ in 0..n {
+        let from = std.sys.Clock.now()
+        let _ = pulse.text(model(url), "Go.")?
+        out.push("${(std.sys.Clock.now() - from) / 1000}")
+    }
+    std.text.join(out, " ")
+}
+
+fn many(n: u64, url: str) -> str needs { pulse.Wire, std.sys.Clock, std.sys.Stdio } fails { pulse.Failure } {
+    let chats: Vec<pulse.Chat> = []
+    for _ in 0..n {
+        let c = pulse.Chat.new()
+        c.user("Go.")
+        chats.push(c)
+    }
+    let pieces: u64 = 0
+    let out = pulse.run_all(pulse.Agent { model: model(url) }, mut chats, n, { _, e => if e is .Text { .. } { pieces += 1 } }, { _: u64, _: pulse.NoTools, _ => .Ok("") })?
+    let failed: u64 = 0
+    for r in out {
+        if r is .Err(f) {
+            if failed == 0 { std.sys.Stdio.eprintln(f.message) }
+            failed += 1
+        }
+    }
+    "$pieces $failed"
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() != 3 { std.sys.Stdio.eprintln("usage: speed agent|turns|many HOW URL"); return 2 }
+    provide { pulse.curl.Curl, pulse.curl.Client.Curl(pulse.curl.Config {}), pulse.curl.Wire.Curl(pulse.curl.Config {}), std.tasks.PoolTasks } {
+        try {
+            let n = std.text.parse_u64(args[1]) ?? 1
+            let out = match args[0] { "agent" => agent(args[1], args[2])?, "turns" => turns(n, args[2])?, _ => many(n, args[2])? }
+            let _ = try std.sys.Stdio.write_out("$out\n")
+            0
+        } catch { f => { std.sys.Stdio.eprintln(f.message); 1 } }
+    }
+}

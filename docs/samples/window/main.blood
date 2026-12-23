@@ -1,0 +1,48 @@
+namespace samples.window
+
+@derive(Copy, Eq) enum Win { Chat }
+
+enum Msg { News, Ask, Stop }
+
+fn on_call(_: pulse.NoTools, _: pulse.ToolCall) -> Result<str, pulse.ToolError> { .Ok("") }
+
+fn draw(chat: pulse.ui.ChatState, mut v: ui.View<Msg>) {
+    for i in 0..chat.messages.len() {
+        for p in chat.messages[i].parts { if p is .Text { text, .. } { v.text("message $i", text, v.style(ui.Style {})) } }
+    }
+    if chat.busy() { v.button("stop", "Stop", .Stop) } else { v.button("ask", "Ask", .Ask) }
+}
+
+fn serve(line: pulse.ui.Line, agent: pulse.Agent<pulse.Anthropic>) needs { http.Client, std.sys.Clock, std.sys.Net, std.tasks.Tasks } {
+    let chat = pulse.Chat.new()
+    while line.next(mut chat) {
+        line.answer(mut chat) { mut c => try pulse.run(agent, mut c, { e => line.tell(e) }, on_call) }
+    }
+}
+
+fn show(line: pulse.ui.Line) needs { std.sys.Net, ui.WindowHost } {
+    let chat = pulse.ui.ChatState.new()
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    while r.next(
+        mut chat,
+        { _, mut sh => sh.window(.Chat, "Chat", 600.0, 500.0); sh.fd(line.fd(), .News) },
+        { _, chat, mut v => draw(chat, mut v) },
+        { mut chat, move msg, _ =>
+            if msg is .Ask { let _ = chat.send("Tell me a story.") }
+            if msg is .Stop { chat.stop() }
+            line.sync(mut chat)
+        },
+    ) {}
+}
+
+fn show_remote() needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Unix, std.tasks.Tasks, ui.WindowHost } fails { std.sys.IoError } {
+    let line = pulse.ui.Line.open()?
+    defer line.release()
+    scope {
+        let other = fork { line.follow(pulse.ui.Remote.new("https://example.com/chat", "thread-1")) }
+        show(line)
+        line.close()
+        other.join_ok()
+    }
+}

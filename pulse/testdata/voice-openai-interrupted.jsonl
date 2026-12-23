@@ -1,0 +1,13 @@
+{"type":"response.created","response":{"id":"resp_test1","status":"in_progress"}}
+{"type":"response.output_audio_transcript.delta","response_id":"resp_test1","item_id":"item_model1","delta":"Your parcel is on its way to Oslo."}
+{"type":"response.output_audio.delta","response_id":"resp_test1","item_id":"item_model1","delta":"////////////////////////////////////////////////////////////////"}
+{"type":"response.output_audio.delta","response_id":"resp_test1","item_id":"item_model1","delta":"////////////////////////////////////////////////////////////////"}
+{"type":"input_audio_buffer.speech_started","audio_start_ms":400,"item_id":"item_user1"}
+{"type":"response.output_audio_transcript.delta","response_id":"resp_test1","item_id":"item_model1","delta":" It left today."}
+{"type":"response.output_audio.delta","response_id":"resp_test1","item_id":"item_model1","delta":"////////////////////////////////////////////////////////////////"}
+{"type":"response.done","response":{"id":"resp_test1","status":"cancelled","status_details":{"type":"cancelled","reason":"turn_detected"},"output":[],"usage":{"total_tokens":11,"input_tokens":5,"output_tokens":6,"input_token_details":{"cached_tokens":0}}}}
+{"type":"conversation.item.added","item":{"id":"item_user1","type":"message","role":"user","content":[{"type":"input_audio"}]}}
+{"type":"response.created","response":{"id":"resp_test2","status":"in_progress"}}
+{"type":"response.output_audio_transcript.delta","response_id":"resp_test2","item_id":"item_model2","delta":"Sorry."}
+{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_user1","transcript":"Stop."}
+{"type":"response.done","response":{"id":"resp_test2","status":"completed","status_details":null,"output":[],"usage":{"total_tokens":9,"input_tokens":7,"output_tokens":2,"input_token_details":{"cached_tokens":0}}}}

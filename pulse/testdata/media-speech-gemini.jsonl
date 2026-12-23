@@ -1,0 +1,6 @@
+{"event_type":"interaction.created","interaction":{"id":"v1_speechtest","status":"in_progress"}}
+{"event_type":"step.start","index":0,"step":{"type":"model_output"}}
+{"event_type":"step.delta","index":0,"delta":{"type":"audio","mime_type":"audio/l16","sample_rate":16000,"channels":1,"data":"ECAwQA=="}}
+{"event_type":"step.delta","index":0,"delta":{"type":"audio","mime_type":"audio/l16","sample_rate":16000,"channels":1,"data":"UGA="}}
+{"event_type":"step.stop","index":0}
+{"event_type":"interaction.completed","interaction":{"id":"v1_speechtest","status":"completed","usage":{"total_input_tokens":6,"total_output_tokens":31}}}

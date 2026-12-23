@@ -1,0 +1,232 @@
+namespace pulse
+
+impl ImageProvider for OpenAI {
+    fn images_per_request(_p: Self) -> u64 { 10 }
+
+    fn request(p: Self, want: ImageRequest) -> http.ClientRequest fails { Failure } {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("model", p.model)
+        w.field_str("prompt", want.prompt)
+        if want.images.len() > 0 {
+            w.key("images")
+            w.begin_array()
+            for f in want.images { picture_url(mut w, f) }
+            w.end_array()
+        }
+        if want.mask is .Some(f) {
+            w.key("mask")
+            picture_url(mut w, f)
+        }
+        w.field_u64("n", want.count)
+        if want.size.len() > 0 { w.field_str("size", want.size) } else if want.ratio.len() > 0 { w.field_str("size", size_of(want.ratio)?) }
+        if want.media_type.len() > 0 { w.field_str("output_format", want.media_type.replace("image/", "")) }
+        with_headers(finished_post(move w, p.extra, "${p.base_url}/images/${if want.images.len() > 0 { "edits" } else { "generations" }}", p.key)?, p.headers)?
+    }
+
+    fn read(_p: Self, want: ImageRequest, body: [u8]) -> Images fails { Failure } {
+        try {
+            let c = std.json.Cursor.new(body)
+            let out = Images { files: [] }
+            if c.opt_field("usage")? is .Some(_) { openai_usage(c, mut out.usage)? }
+            let made = c.str_or("output_format", "")?
+            let media: str = if made.len() > 0 { "image/$made" } else if want.media_type.len() > 0 { want.media_type.clone() } else { "image/png" }
+            let list = c.field("data")?
+            while list.next_elem()? is .Some(x) {
+                let f = File { media_type: media.clone(), data: x.str_or("b64_json", "")?, url: x.str_or("url", "")? }
+                if f.data.len() + f.url.len() > 0 { out.files.push(f) }
+            }
+            if out.files.len() == 0 { fail broken("it holds no picture") }
+            out
+        } catch { std.json.Bad { expected, .. } => fail broken("expected $expected"), _ => ? }
+    }
+
+    fn refused(p: Self, status: u16, headers: http.ClientHeaders, body: [u8]) -> Failure {
+        let f = copied_refusal(p.host, status, headers, body)
+        if f.code == "content_policy_violation" || f.code == "image_content_policy_violation" || f.code == "moderation_blocked" {
+            return Failure { kind: .Output, retryable: false, ..f }
+        }
+        f
+    }
+}
+
+priv fn picture_url(mut w: std.json.Writer, f: File) {
+    w.begin_object()
+    w.field_str("image_url", if f.url.len() > 0 { f.url } else { data_url(f) })
+    w.end_object()
+}
+
+/// OpenAI takes sides that are multiples of 16.
+priv fn size_of(ratio: str) -> str fails { Failure } {
+    let sides = ratio.split(":")
+    let wide = if sides.len() == 2 { (try std.num.parse_f64(sides[0])).ok() ?? 0.0 } else { 0.0 }
+    let high = if sides.len() == 2 { (try std.num.parse_f64(sides[1])).ok() ?? 0.0 } else { 0.0 }
+    if !(wide > 0.0 && high > 0.0 && wide <= 3.0 * high && high <= 3.0 * wide) {
+        fail Failure { kind: .Rejected, message: "The ratio `$ratio` is not one between 1:3 and 3:1." }
+    }
+    let h = std.f64.sqrt(1048576.0 * high / wide)
+    let x = std.f64.round(h * wide / high / 16.0).to_u64() * 16
+    let y = std.f64.round(h / 16.0).to_u64() * 16
+    "${x}x$y"
+}
+
+impl SpeechProvider for OpenAI {
+    fn request(p: Self, want: SpeechRequest) -> http.ClientRequest fails { Failure } {
+        if want.voice.len() == 0 { fail Failure { kind: .Rejected, message: "OpenAI needs a voice, such as marin." } }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("model", p.model)
+        w.field_str("input", want.text)
+        if want.voice.starts_with("voice_") {
+            w.key("voice")
+            w.begin_object()
+            w.field_str("id", want.voice)
+            w.end_object()
+        } else { w.field_str("voice", want.voice) }
+        if want.media_type.len() > 0 {
+            w.field_str("response_format", match want.media_type {
+                "audio/mpeg" => "mp3"
+                "audio/ogg" => "opus"
+                other => other.replace("audio/", "")
+            })
+        }
+        if want.speed > 0.0 { w.field_f64("speed", want.speed) }
+        if want.style.len() > 0 { w.field_str("instructions", want.style) }
+        with_headers(finished_post(move w, p.extra, "${p.base_url}/audio/speech", p.key)?, p.headers)?
+    }
+
+    fn began(_p: Self, want: SpeechRequest, headers: http.ClientHeaders, mut out: SpeechDraft) {
+        let given = headers.get("content-type") ?? ""
+        out.media_type = if want.media_type == "audio/pcm" { "audio/pcm;rate=24000" } else if given.starts_with("audio/") { given.clone() } else if want.media_type.len() > 0 { want.media_type.clone() } else { "audio/mpeg" }
+    }
+
+    fn read(_p: Self, _want: SpeechRequest, bytes: [u8], mut out: SpeechDraft) fails { Failure } {
+        if bytes.len() == 0 { out.done = true } else { out.ready = bytes.to_vec() }
+    }
+
+    fn refused(p: Self, status: u16, headers: http.ClientHeaders, body: [u8]) -> Failure { copied_refusal(p.host, status, headers, body) }
+}
+
+impl TranscriptProvider for OpenAI {
+    fn request(p: Self, want: TranscriptRequest, live: bool) -> http.ClientRequest fails { Failure } {
+        let f = want.audio.clone()
+        let whisper = p.model.contains("whisper")
+        let diarize = p.model.contains("diarize")
+        let older = whisper || p.model.starts_with("gpt-4o-")
+        let ending = sound_ending(f.media_type)
+        if f.data.len() == 0 { fail cannot_send(f, "OpenAI", "recordings only as data") }
+        if ending.len() == 0 { fail cannot_send(f, "OpenAI", "FLAC, M4A, MP3, MP4, OGG, WAV and WebM") }
+        if want.speakers && !diarize { fail Failure { kind: .Rejected, message: "${p.model} cannot tell speakers apart. gpt-4o-transcribe-diarize can." } }
+        if want.timestamps && !whisper && !diarize { fail Failure { kind: .Rejected, message: "${p.model} gives no times. whisper-1 does." } }
+        if older && want.keywords.len() > 0 { fail Failure { kind: .Rejected, message: "${p.model} takes no keywords." } }
+        let .Some(audio) = f.bytes() else { fail cannot_send(f, "OpenAI", "base64 data") }
+        let mark = "pulse-${fingerprint([p.model.clone(), "${f.data.len()}", f.data[0..std.num.min<u64>(f.data.len(), 256)].clone()])}"
+        let form = std.bytes.Bytes.new()
+        form_field(mut form, mark, "model", p.model)
+        for l in want.languages { form_field(mut form, mark, if older { "language" } else { "languages[]" }, l) }
+        for k in want.keywords { form_field(mut form, mark, "keywords[]", k) }
+        if diarize {
+            if want.timestamps || want.speakers { form_field(mut form, mark, "response_format", "diarized_json") }
+            form_field(mut form, mark, "chunking_strategy", "auto")
+        } else if want.timestamps { form_field(mut form, mark, "response_format", "verbose_json") }
+        if live && !whisper { form_field(mut form, mark, "stream", "true") }
+        try {
+            let c = std.json.Cursor.new(if p.extra.len() > 0 { p.extra } else { "{}" })
+            while c.next_field()? is .Some(x) { form_field(mut form, mark, x.key_str()?, if x.value.kind()? is .Str { x.value.as_str()? } else { std.text.from_utf8_lossy(x.value.raw()?) }) }
+        } catch { std.json.Bad { expected, .. } => fail unwritable(expected) }
+        form.push_str("--$mark\r\ncontent-disposition: form-data; name=\"file\"; filename=\"audio.$ending\"\r\ncontent-type: ${f.media_type}\r\n\r\n")
+        form.push_bytes(audio)
+        form.push_str("\r\n--$mark--\r\n")
+        let post = with_headers(json_post("${p.base_url}/audio/transcriptions", "authorization", "Bearer ${p.key}", "")?, p.headers)?
+        try { post.with_bytes_body(form.view_of().to_vec()).with_header("content-type", "multipart/form-data; boundary=$mark")? } catch { _ => fail broken("a header could not be written") }
+    }
+
+    fn read(p: Self, _want: TranscriptRequest, live: bool, bytes: [u8], mut out: TranscriptDraft) fails { Failure } {
+        if !live || p.model.contains("whisper") {
+            if bytes.len() > 0 {
+                out.body.push_bytes(bytes)
+                return
+            }
+            try { openai_transcript(std.json.Cursor.new(out.body), mut out.text)? } catch { std.json.Bad { expected, .. } => fail broken("expected $expected") }
+            out.ready = out.text.text.clone()
+            out.done = true
+            return
+        }
+        for data in events_in(mut out.sse, bytes)? {
+            let over = try { openai_transcript_event(std.bytes.of_str(data), mut out.text, mut out.ready)? } catch { std.json.Bad { expected, .. } => fail broken("expected $expected"), _ => ? }
+            if over {
+                out.done = true
+                return
+            }
+        }
+    }
+
+    fn refused(p: Self, status: u16, headers: http.ClientHeaders, body: [u8]) -> Failure { copied_refusal(p.host, status, headers, body) }
+}
+
+/// OpenAI goes by the name of the file and not by its type.
+priv fn sound_ending(media: str) -> str {
+    match media.split(";")[0].trim() {
+        "audio/flac" | "audio/x-flac" => "flac"
+        "audio/m4a" | "audio/mp4" | "audio/x-m4a" => "m4a"
+        "audio/mpeg" | "audio/mp3" => "mp3"
+        "audio/ogg" | "audio/opus" => "ogg"
+        "audio/wav" | "audio/wave" | "audio/x-wav" | "audio/vnd.wave" => "wav"
+        "audio/webm" | "video/webm" => "webm"
+        "video/mp4" => "mp4"
+        "video/mpeg" => "mpeg"
+        _ => ""
+    }
+}
+
+priv fn form_field(mut form: std.bytes.Bytes, mark: str, name: str, value: str) {
+    form.push_str("--$mark\r\ncontent-disposition: form-data; name=\"$name\"\r\n\r\n$value\r\n")
+}
+
+priv fn openai_transcript(c: std.json.Cursor, mut out: Transcript) fails { std.json.Bad } {
+    out.text = c.field("text")?.as_str()?
+    if c.opt_str("language")? is .Some(l) { out.languages.push(l) }
+    if c.opt_field("languages")? is .Some(list) { while list.next_elem()? is .Some(l) { out.languages.push(l.str_or("code", "")?) } }
+    if c.opt_field("usage")? is .Some(u) {
+        out.usage = Usage { input: u.u64_or("input_tokens", 0)?, output: u.u64_or("output_tokens", 0)? }
+        if u.opt_field("seconds")? is .Some(s) { out.length_ms = in_ms(s.as_f64()?) }
+    }
+    if c.opt_field("duration")? is .Some(s) { out.length_ms = in_ms(if s.kind()? is .Str { (try std.num.parse_f64(s.as_str()?)).ok() ?? 0.0 } else { s.as_f64()? }) }
+    for name in ["segments", "words"] {
+        if out.pieces.len() > 0 { break }
+        if c.opt_field(name)? is .Some(list) && list.kind()? is .Array { while list.next_elem()? is .Some(x) { out.pieces.push(openai_utterance(x)?) } }
+    }
+}
+
+priv fn openai_utterance(x: std.json.Cursor) -> Utterance fails { std.json.Bad } {
+    let text = x.opt_str("text")? ?? x.opt_str("word")? ?? ""
+    Utterance {
+        text: text.trim().clone()
+        start_ms: if x.opt_field("start")? is .Some(s) { in_ms(s.as_f64()?) } else { 0 }
+        end_ms: if x.opt_field("end")? is .Some(s) { in_ms(s.as_f64()?) } else { 0 }
+        speaker: x.opt_str("speaker")? ?? ""
+    }
+}
+
+priv fn in_ms(seconds: f64) -> u64 { std.f64.round(seconds * 1000.0).to_u64() }
+
+priv fn openai_transcript_event(data: [u8], mut out: Transcript, mut ready: str) -> bool fails { std.json.Bad, Failure } {
+    let c = std.json.Cursor.new(data)
+    match c.str_or("type", "")? {
+        "transcript.text.delta" => {
+            let piece = c.str_or("delta", "")?
+            out.text.push(piece)
+            ready.push(piece)
+        }
+        "transcript.text.segment" => out.pieces.push(openai_utterance(c)?)
+        "transcript.text.done" => {
+            let shown = out.text.len()
+            openai_transcript(c, mut out)?
+            if shown == 0 { ready.push(out.text) }
+            return true
+        }
+        "error" => fail copied_error(c, 0)?
+        _ => ()
+    }
+    false
+}

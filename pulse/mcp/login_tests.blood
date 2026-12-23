@@ -1,0 +1,183 @@
+namespace pulse
+
+layer McpDice: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } { [i.to_u8() for i in 1..n + 1] }
+}
+
+const DICE_TEXT: str = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA"
+const DICE_HASH: str = "658WgAyQKf_KhWlXY9I8Os5xARz0DpNUrNgQIF4lD4c"
+const SHELF_ABOUT: str = r#"{"resource":"https://shelf.test/mcp","authorization_servers":["https://door.test/a"],"scopes_supported":["shelf:all"]}"#
+const DOOR_ABOUT: str = r#"{"issuer":"https://door.test/a","authorization_endpoint":"https://door.test/open?lang=en","token_endpoint":"https://door.test/token","registration_endpoint":"https://door.test/register","code_challenge_methods_supported":["plain","S256"],"scopes_supported":["offline_access"],"token_endpoint_auth_methods_supported":["client_secret_basic"],"authorization_response_iss_parameter_supported":true}"#
+const APP_MADE: str = r#"{"client_id":"app 01","client_secret":"p&q:r","token_endpoint_auth_method":"client_secret_basic"}"#
+const CAME_BACK: str = "https://reader.test/back?code=code%2B01&state=$DICE_TEXT&iss=https%3A%2F%2Fdoor.test%2Fa"
+
+const FIRST_TOKEN: str = r#"{"access_token":"t-1","token_type":"Bearer","expires_in":600,"refresh_token":"r-1"}"#
+
+struct Door { shelf: str = SHELF_ABOUT, door: str = DOOR_ABOUT, made: u16 = 201, app: str = APP_MADE, status: u16 = 200, token: str = FIRST_TOKEN }
+
+fn door_stub(d: Door) -> http.ClientStubConfig fails { http.InvalidHeader } {
+    mcp_stub([
+        mcp_turn("/mcp", 401, "", [("www-authenticate", "Digest realm=\"a, b\", Bearer scope=\"shelf:read\", resource_metadata=\"https://shelf.test/about\"")])?
+        mcp_turn("/about", 200, d.shelf)?, mcp_turn("/.well-known/oauth-authorization-server/a", 200, d.door)?
+        mcp_turn("/register", d.made, d.app)?, mcp_turn("/token", d.status, d.token)?
+    ]).with_default_reply(.Ok { status: 404 })
+}
+
+fn reader() -> McpApp { McpApp { name: "Reader", callback: "https://reader.test/back" } }
+
+test "a user signs in through an app that the service never met" {
+    provide { http.Client.Stub(door_stub(Door {})?), std.sys.Clock.Test, McpDice } {
+        let pending = mcp_sign_in(shelf(), reader())?
+        assert pending.state == DICE_TEXT
+        let asked = pending.url
+        assert asked.starts_with("https://door.test/open?lang=en&response_type=code&client_id=app+01&")
+        let query = asked[asked.find("?")? + 1..asked.len()]
+        let fields: Vec<(str, str)> = [
+            ("redirect_uri", "https://reader.test/back"), ("code_challenge", DICE_HASH), ("code_challenge_method", "S256"), ("state", DICE_TEXT)
+            ("resource", "https://shelf.test/mcp"), ("scope", "shelf:read offline_access"), ("prompt", "consent")
+        ]
+        for (name, value) in fields { assert std.url.query_param(query, name)? == value }
+        assert mcp_body(mcp_sent("/register")[0]) == r#"{"client_name":"Reader","redirect_uris":["https://reader.test/back"],"grant_types":["authorization_code","refresh_token"],"response_types":["code"],"token_endpoint_auth_method":"client_secret_basic","application_type":"web","scope":"shelf:read offline_access"}"#
+        let stored = std.json.decode<McpSignIn>(std.json.encode(pending))?
+        let login = stored.finish(CAME_BACK)?
+        assert login.token == "t-1" && login.scopes == ["shelf:read", "offline_access"]
+        let sent = mcp_sent("/token")[0]
+        assert sent.headers.get("authorization") is .Some("Basic YXBwKzAxOnAlMjZxJTNBcg==")
+        assert mcp_body(sent) == "grant_type=authorization_code&code=code%2B01&redirect_uri=https%3A%2F%2Freader.test%2Fback&code_verifier=$DICE_TEXT&resource=https%3A%2F%2Fshelf.test%2Fmcp"
+        assert std.json.decode<McpLogin>(std.json.encode(login))? == login
+    }
+}
+
+test "an answer that this sign-in did not ask for is refused before its code leaves" {
+    provide { http.Client.Stub(door_stub(Door {})?), std.sys.Clock.Test, McpDice } {
+        let pending = mcp_sign_in(shelf(), reader())?
+        let cases: Vec<(str, str)> = [
+            ("code=c&iss=https%3A%2F%2Fdoor.test%2Fa", "another sign-in.")
+            ("code=c&state=x$DICE_TEXT", "another sign-in.")
+            ("code=c&state=$DICE_TEXT", "another sign-in service")
+            ("code=c&state=$DICE_TEXT&iss=https%3A%2F%2Fthief.test", "another sign-in service")
+            ("error=access_denied&state=$DICE_TEXT&iss=https%3A%2F%2Fthief.test", "another sign-in service")
+            ("error=access_denied&state=$DICE_TEXT&iss=https%3A%2F%2Fdoor.test%2Fa", "The user did not allow the sign-in.")
+            ("error=server_error&error_description=Out+of+keys&state=$DICE_TEXT&iss=https%3A%2F%2Fdoor.test%2Fa", "The sign-in failed: Out of keys")
+            ("state=$DICE_TEXT&iss=https%3A%2F%2Fdoor.test%2Fa", "without a code")
+        ]
+        for (callback, expected) in cases { assert mcp_why(try pending.finish("https://reader.test/back?$callback")).contains(expected) }
+        assert mcp_sent("/token").len() == 0
+    }
+}
+
+test "a server or service that is not what it says is refused before the app names itself" {
+    let cases: Vec<(str, str, str)> = [
+        (SHELF_ABOUT.replace("shelf.test/mcp", "bank.test/mcp"), DOOR_ABOUT, "which is another server")
+        (SHELF_ABOUT.replace("[\"https://door.test/a\"]", "[]"), DOOR_ABOUT, "does not name a sign-in service")
+        (SHELF_ABOUT.replace("https://door", "http://door"), DOOR_ABOUT, "not a plain HTTPS address")
+        (SHELF_ABOUT.replace("https://door", "https://me@door"), DOOR_ABOUT, "not a plain HTTPS address")
+        (SHELF_ABOUT, DOOR_ABOUT.replace("\"issuer\":\"https://door.test/a\"", "\"issuer\":\"https://bank.test\""), "calls itself `https://bank.test`")
+        (SHELF_ABOUT, DOOR_ABOUT.replace(",\"S256\"", ""), "does not protect the sign-in")
+        (SHELF_ABOUT, DOOR_ABOUT.replace("https://door.test/open?lang=en", "file:///etc/hosts"), "not a plain HTTPS address")
+        (SHELF_ABOUT, DOOR_ABOUT.replace("https://door.test/open?lang=en", "https://door.test/$(id)|sh"), "is not an address")
+        (SHELF_ABOUT, DOOR_ABOUT.replace("https://door.test/token", "http://127.0.0.1/token"), "not a plain HTTPS address")
+        (SHELF_ABOUT, DOOR_ABOUT.replace("https://door.test/register", "https://door.test/register#x"), "not a plain HTTPS address")
+        (SHELF_ABOUT, "<html>", "does not describe itself")
+    ]
+    for (server, door, expected) in cases {
+        provide { http.Client.Stub(door_stub(Door { shelf: server.clone(), door: door.clone() })?), std.sys.Clock.Test, McpDice } {
+            assert mcp_why(try mcp_sign_in(shelf(), reader())).contains(expected)
+            assert mcp_sent("/register").len() == 0 && mcp_sent("/token").len() == 0
+        }
+    }
+}
+
+test "an app that is known already is not registered, and its secret goes to its own service" {
+    provide { http.Client.Stub(door_stub(Door { door: DOOR_ABOUT.replace("{\"issuer\"", "{\"client_id_metadata_document_supported\":true,\"issuer\"").replace("client_secret_basic", "client_secret_post") })?), std.sys.Clock.Test, McpDice } {
+        let page = mcp_sign_in(shelf(), McpApp { metadata_url: "https://reader.test/app.json", ..reader() })?
+        assert page.url.contains("client_id=https%3A%2F%2Freader.test%2Fapp.json")
+        let known = McpApp { client_id: "app_02test", client_secret: "hush", issuer: "https://door.test/a", ..reader() }
+        let _ = mcp_sign_in(shelf(), known)?.finish(CAME_BACK)?
+        let sent = mcp_sent("/token")[0]
+        assert mcp_body(sent).ends_with("&client_id=app_02test&client_secret=hush") && sent.headers.get("authorization") is .None
+        assert mcp_why(try mcp_sign_in(shelf(), McpApp { issuer: "https://bank.test", ..known.clone() })).contains("does not use the sign-in service `https://bank.test`")
+        assert mcp_why(try mcp_sign_in(shelf(), McpApp { issuer: "", ..known.clone() })) == "`McpApp.secret` needs `McpApp.issuer`."
+        assert mcp_sent("/register").len() == 0
+    }
+    provide { http.Client.Stub(door_stub(Door { door: DOOR_ABOUT.replace("\"registration_endpoint\":\"https://door.test/register\",", "") })?), std.sys.Clock.Test, McpDice } {
+        assert mcp_why(try mcp_sign_in(shelf(), reader())).contains("has to know the app first")
+    }
+}
+
+test "asking for more keeps what the user allowed and who the app is" {
+    provide { http.Client.Stub(door_stub(Door {})?), std.sys.Clock.Test, McpDice } {
+        let login = mcp_sign_in(shelf(), reader())?.finish(CAME_BACK)?
+        let more = mcp_sign_in(shelf(), reader(), .Some(login.clone()), ["shelf:lend"])?
+        assert more.url.contains("scope=shelf%3Aread+offline_access+shelf%3Alend") && more.url.contains("client_id=app+01")
+        assert mcp_sent("/register").len() == 1
+        let moved = McpApp { callback: "https://reader.test/elsewhere", ..reader() }
+        let _ = mcp_sign_in(shelf(), moved, .Some(login), [])?
+        assert mcp_sent("/register").len() == 2
+    }
+}
+
+test "a login is renewed in its last minute, and the old one is replaced" {
+    provide { http.Client.Stub(door_stub(Door { token: door_gives("t-2", "r-2") })?), std.sys.Clock.Test } {
+        let login = McpLogin { until: 600, ..shelf_login("t-1", "r-1") }
+        std.sys.Clock.Test.advance(std.time.seconds(540))
+        assert !login.renew()? && login.token == "t-1"
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert login.renew()? && login.token == "t-2" && login.refresh == "r-2"
+        assert !login.renew()? && login.renew(true)?
+        assert mcp_body(mcp_sent("/token")[0]) == "grant_type=refresh_token&refresh_token=r-1&resource=https%3A%2F%2Fshelf.test%2Fmcp&client_id=app_01test"
+        let never = shelf_login("t-1", "")
+        assert !never.renew()?
+        let over = McpLogin { until: 541, ..shelf_login("t-1", "") }
+        assert mcp_why(try over.renew()).contains("sign in again")
+    }
+}
+
+test "a refusal to renew says whether the user has to come or the service is down" {
+    let cases: Vec<(u16, str, str, bool)> = [
+        (400, r#"{"error":"invalid_grant"}"#, "sign in again", false), (401, r#"{"error":"invalid_client","error_description":"Who?"}"#, "refused: Who?", false)
+        (503, "", "status 503", true), (429, "", "status 429", true), (200, "{}", "cannot be read", false)
+        (200, r#"{"access_token":"t","token_type":"DPoP"}"#, "cannot be read", false)
+    ]
+    for (status, body, expected, retryable) in cases {
+        provide { http.Client.Stub(door_stub(Door { status, token: body.clone() })?), std.sys.Clock.Test } {
+            let login = shelf_login("t-1", "r-1")
+            let went = try login.renew(true)
+            assert went is .Err(f) && f.message.contains(expected) && f.retryable == retryable && f.kind is .Auth == !retryable
+            assert login == shelf_login("t-1", "r-1")
+        }
+    }
+}
+
+test "a service that wants no scopes in a registration is asked again without them" {
+    provide { http.Client.Stub(door_stub(Door { made: 400, app: r#"{"error":"invalid_client_metadata"}"# })?), std.sys.Clock.Test, McpDice } {
+        assert mcp_why(try mcp_sign_in(shelf(), reader())).starts_with("The app could not be registered.")
+        let tries = mcp_sent("/register")
+        assert tries.len() == 2 && mcp_body(tries[0]).contains("\"scope\"") && !mcp_body(tries[1]).contains("\"scope\"")
+    }
+}
+
+test "only a Bearer challenge is read, however it is written" {
+    let cases: Vec<(str, Vec<str>, str)> = [
+        ("Bearer scope=\"a b\", error=\"insufficient_scope\"", ["a", "b"], "insufficient_scope")
+        ("bearer  Scope = a , error=x", ["a"], "x")
+        ("Bearer error_description=\"say \\\"no\\\", scope=z\", scope=\"a\"", ["a"], "")
+        ("Basic scope=\"a\"", [], ""), ("Basic scope=\"a\", Bearer scope=\"b\"", ["b"], ""), ("Bearer", [], ""), ("", [], ""), ("Bearer scope=\"a", ["a"], "")
+    ]
+    for (header, scopes, error) in cases {
+        let got = read_challenge([header.clone()])
+        assert got.scopes == scopes && got.error == error
+    }
+}
+
+test "a login for an address holds for what is below it" {
+    let below: Vec<(str, str)> = [("https://a.test", "https://a.test/mcp"), ("https://a.test/", "https://a.test/mcp"), ("https://a.test/x", "https://a.test/x/mcp"), ("https://a.test/mcp", "https://a.test/mcp")]
+    for (resource, server) in below { assert covers(resource, server) }
+    let beside: Vec<(str, str)> = [("https://a.test/m", "https://a.test/mcp"), ("https://a.test/mcp/x", "https://a.test/mcp"), ("https://b.test", "https://a.test"), ("https://a.test:444", "https://a.test"), ("http://a.test", "https://a.test"), ("https://a.test/?q=1", "https://a.test/"), ("a.test", "https://a.test")]
+    for (resource, server) in beside { assert !covers(resource, server) }
+}
+
+test "every way to write a lifetime is read or counts as none" {
+    let cases: Vec<(str, i64)> = [("90", 90), ("\"90\"", 90), ("90.5", 90), ("1e2", 100), ("0", 0), ("-90", 0), ("1e300", 3155760000), ("\"NaN\"", 0), ("true", 0), ("{}", 0)]
+    for (given, seconds) in cases { assert seconds_in(std.json.Cursor.new("{\"expires_in\":$given}"), "expires_in")? == seconds }
+}

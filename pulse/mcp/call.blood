@@ -1,0 +1,108 @@
+namespace pulse
+
+priv const MOST_ROUNDS: u64 = 32
+
+priv fn remote_of(tools: Vec<ToolSpec>, remotes: Vec<Remote>, shown: str) -> Option<Remote> {
+    if !tools.any({ t => t.name == shown }) { return .None }
+    for r in remotes { if r.shown == shown { return .Some(r.clone()) } }
+    .None
+}
+
+priv fn settle(remote: Option<Remote>, call: AnyCall, key: str, asker: str, answers: Vec<str>, send: RpcCall -> Result<Rpc, Failure>) -> Output fails { ToolError } {
+    let .Some(r) = remote else { fail ToolError { message: "There is no tool named `${call.name}`." } }
+    let input = call_input(call.input)
+    let ask = RpcCall { method: "tools/call", key: key.clone(), tool: r.name.clone(), marked: marked(input, r.marks) }
+    let members = "\"name\":${std.json.encode(r.name)},\"arguments\":$input"
+    let more: str = ""
+    let used: u64 = 0
+    for _ in 0..MOST_ROUNDS {
+        ask.members = "$members$more"
+        let result = match send(ask) {
+            .Ok(.Done(r)) => r.clone()
+            .Ok(.Wrong { message, .. }) => fail ToolError { message: message.clone() }
+            .Ok(.SignIn(scopes)) => fail signed_out(asker, scopes)
+            .Err(f) => fail if f.status == 401 { signed_out(asker, []) } else { ToolError { message: f.message.clone() } }
+        }
+        match read_call(result, asker, answers, mut used)? {
+            .Came(o) => return o
+            .Again(with) => more = with
+        }
+    }
+    fail ToolError { message: "The tool keeps asking for more." }
+}
+
+priv fn signed_out(asker: str, scopes: Vec<str>) -> ToolError {
+    let what: str = if scopes.len() > 0 { " and allow: ${std.text.join(scopes, ", ")}" } else { "" }
+    ToolError { message: "The user has to sign in to $asker$what.", sign_in: .Some(scopes.clone()) }
+}
+
+priv enum Went { Came(Output), Again(str) }
+
+priv fn read_call(result: str, asker: str, answers: Vec<str>, mut used: u64) -> Went fails { ToolError } {
+    let (output, failed) = try {
+        let c = std.json.Cursor.new(result)
+        if label(c, "resultType")? == "input_required" { return .Again(asked_for(c, asker, answers, mut used)?) }
+        read_content(c)?
+    } catch {
+        std.json.Bad { .. } => fail ToolError { message: "The server's answer cannot be read." }
+        _ => ?
+    }
+    if !failed { return .Came(output) }
+    fail ToolError { message: if output.text.len() > 0 { output.text } else { "The server reported a failed call and gave no reason." } }
+}
+
+priv fn asked_for(c: std.json.Cursor, asker: str, answers: Vec<str>, mut used: u64) -> str fails { std.json.Bad, ToolError } {
+    let given: str = ""
+    if c.opt_field("inputRequests")? is .Some(all) {
+        while all.next_field()? is .Some(f) {
+            let params = f.value.opt_field("params")?
+            if label(f.value, "method")? != "elicitation/create" { fail ToolError { message: "The tool wants something that this app cannot give." } }
+            let .Some(form) = params else { fail ToolError { message: "The tool has a question and does not say which." } }
+            if label(form, "mode")? == "url" { fail ToolError { message: "The tool wants the user to open a page: ${label(form, "url")?}" } }
+            if used >= answers.len() {
+                let schema: str = if form.opt_field("requestedSchema")? is .Some(s) { std.text.from_utf8_lossy(s.raw()?) } else { "{\"type\":\"object\"}" }
+                let text = "$asker asks: ${label(form, "message")?}"
+                fail ToolError { message: text.clone(), question: .Some(Question { text, schema }) }
+            }
+            if given.len() > 0 { given.push(",") }
+            given.push("${std.json.encode(f.key_str()?)}:{\"action\":\"accept\",\"content\":${call_input(answers[used])}}")
+            used += 1
+        }
+    }
+    let out: str = if given.len() > 0 { ",\"inputResponses\":{$given}" } else { "" }
+    if c.opt_field("requestState")? is .Some(state) { out.push(",\"requestState\":${std.text.from_utf8_lossy(state.raw()?)}") }
+    if out.len() == 0 { fail ToolError { message: "The tool wants more, and does not say what." } }
+    out
+}
+
+priv fn read_content(c: std.json.Cursor) -> (Output, bool) fails { std.json.Bad } {
+    let texts: Vec<str> = []
+    let files: Vec<File> = []
+    if c.opt_field("content")? is .Some(list) {
+        while list.next_elem()? is .Some(p) {
+            match label(p, "type")? {
+                "text" => texts.push(label(p, "text")?)
+                "image" | "audio" => files.push(File { media_type: label(p, "mimeType")?, data: label(p, "data")? })
+                "resource_link" => {
+                    let link: str = "Link to the resource ${label(p, "uri")?}"
+                    for more in ["name", "title", "description", "mimeType"] { let m = label(p, more)?; if m.len() > 0 { link.push("\n$m") } }
+                    texts.push(link)
+                }
+                "resource" => read_resource(p.field("resource")?, mut texts, mut files)?
+                other => texts.push("The server also sent a $other, which is left out.")
+            }
+        }
+    }
+    texts.retain({ t => t.len() > 0 })
+    if texts.len() == 0 && files.len() == 0 && c.opt_field("structuredContent")? is .Some(s) { texts.push(std.text.from_utf8_lossy(s.raw()?)) }
+    (Output { text: std.text.join(texts, "\n"), files }, c.bool_or("isError", false)?)
+}
+
+priv fn read_resource(r: std.json.Cursor, mut texts: Vec<str>, mut files: Vec<File>) fails { std.json.Bad } {
+    let uri = label(r, "uri")?
+    let media = label(r, "mimeType")?
+    if r.opt_field("blob")? is .None { texts.push("Resource $uri:\n${label(r, "text")?}") } else if media.starts_with("image/") || media.starts_with("audio/") || media == "application/pdf" {
+        let name: str = if uri.contains("/") { uri[(uri.rfind("/") ?? 0) + 1..uri.len()].clone() } else { uri.clone() }
+        files.push(File { media_type: media, data: label(r, "blob")?, name })
+    } else { texts.push("Resource $uri is a file of the type $media, which is not shown.") }
+}

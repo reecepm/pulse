@@ -1,0 +1,47 @@
+namespace pulse.ui
+
+/// Writes the next thing for `chat.js` to do into `out`, as JSON, and returns its length. When
+/// `out` is too short it writes nothing, so call it again with more room. `0` says that there is
+/// nothing to do.
+///
+/// The JSON is `{"run":1,"url":..,"headers":{..},"body":..}`. A new run replaces the one before it.
+/// `{"run":2}` only ends that one.
+pub fn Remote.post(mut r: Remote, mut state: ChatState, mut out: [u8]) -> u32 {
+    if r.outbox.len() == 0 {
+        let .Some(order) = state.next_order() else { return 0 }
+        let post = r.start(order)
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field("run", r.runs)
+        if post is .Some(p) {
+            w.field_str("url", p.url)
+            w.key("headers")
+            w.begin_object()
+            for (name, value) in p.headers { w.field_str(name, value) }
+            w.end_object()
+            w.field_str("body", p.body)
+        }
+        w.end_object()
+        r.outbox = w.finish()
+    }
+    let n = r.outbox.len()
+    if n <= out.len() {
+        let bytes = std.bytes.of_str(r.outbox)
+        for i in 0..n { out[i] = bytes[i] }
+        r.outbox = ""
+    }
+    n.to_u32()
+}
+
+/// `what` is the HTTP status when the response begins, `0` for more of its bytes in `data`, `1` for
+/// its end, and `2` when the request failed.
+pub fn Remote.receive(mut r: Remote, mut state: ChatState, run: u32, what: u32, data: [u8]) {
+    if run.to_u64() != r.runs { return }
+    let news = match what {
+        0 => r.feed(data)
+        1 => r.ended()
+        2 => r.lost()
+        _ => { r.began(what.to_u16()); [] }
+    }
+    for n in news { state.take(n) }
+}

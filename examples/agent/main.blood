@@ -1,0 +1,37 @@
+namespace agent
+
+@derive(std.Json, pulse.Tools)
+enum Kit {
+    /// The weather in a city right now.
+    Weather {
+        /// The city, by its English name.
+        city: str
+    }
+    /// Rolls one die.
+    RollDie
+}
+
+fn weather(city: str) -> str fails { pulse.ToolError } {
+    if city == "Berlin" { "4 °C, rain" } else { fail pulse.ToolError { message: "No station in $city." } }
+}
+
+fn ask(question: str) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { pulse.Failure } {
+    let claude = pulse.anthropic("claude-opus-5-6", std.sys.Env.var("ANTHROPIC_API_KEY") ?? "")
+    let chat = pulse.Chat.new()
+    chat.user(question)
+    let reply = pulse.run(pulse.Agent { model: claude }, mut chat, { e =>
+        if e is .Text { delta, .. } { let _ = try std.sys.Stdio.write_out(delta) }
+    }, { call: Kit, _ => match call {
+        .Weather { city } => try weather(city)
+        .RollDie => .Ok("4")
+    } })?
+    std.sys.Stdio.eprintln("\n${reply.steps} steps, ${reply.usage.output} tokens out")
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { pulse.curl.Curl, pulse.curl.Client.Curl(pulse.curl.Config {}) } {
+        try { ask("What should I wear in Berlin today?")?; 0 } catch {
+            f => { std.sys.Stdio.eprintln(f.message); 1 }
+        }
+    }
+}

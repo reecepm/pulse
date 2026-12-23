@@ -1,0 +1,283 @@
+namespace pulse
+
+@derive(std.Json, pulse.Tools)
+priv enum Till {
+    /// Reads the balance.
+    Balance
+    /// Pays somebody.
+    Pay { to: str }
+    /// Asks when.
+    Book
+    /// Cancels the run that it is part of.
+    Stop
+    /// Runs in the page of the user.
+    @pulse.Tools(external: true)
+    Locate
+    /// Hands in the answer.
+    @pulse.Tools(ends_run: true)
+    Finish { answer: str }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Way { Plain, Checked, Parallel, Many, Own }
+
+priv const WAYS: Vec<Way> = [.Plain, .Checked, .Parallel, .Many, .Own]
+
+layer Wire.Direct: Wire needs { http.Client } {
+    let news: std.sync.Mutex<Vec<(u64, WireEvent)>> = std.sync.Mutex.new([])
+    fn send(tag: u64, move request: http.ClientRequest) {
+        let got = try http.Client.execute(request)
+        news.with { mut n => match got {
+            .Ok(r) => {
+                n.push((tag, .Began { status: r.status, headers: r.headers.clone() }))
+                n.push((tag, .Bytes(r.body.clone())))
+                n.push((tag, .Ended))
+            }
+            .Err(e) => n.push((tag, .Lost(e.clone())))
+        } }
+    }
+    fn hear(_within_ms: u64) -> Vec<(u64, WireEvent)> { news.with { mut n => std.mem.replace(mut n, []) } }
+    fn drop(tag: u64) { news.with { mut n => n.retain({ e => e.0 != tag }) } }
+}
+
+layer Clock.Ticking: std.sys.Clock needs { std.sys.Clock } {
+    let read: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn now() -> u64 { read.with { mut n => { n += 1000000; n } } }
+    fn sleep(_d: std.time.Duration) { read.with { mut n => { n += 1000000000 } } }
+    ..
+}
+
+priv fn till(call: Till, info: ToolCall, ran: std.sync.Atomic<u64>, stop: std.tasks.CancelToken) -> Result<str, ToolError> needs { std.tasks.Tasks } {
+    let _ = ran.fetch_add(1, .SeqCst)
+    match call {
+        .Balance => .Ok("100")
+        .Pay { to } => .Ok("Paid $to.")
+        .Book => if info.answers.len() == 0 { .Err(pulse.ask("When?")) } else { .Ok("Booked for ${info.answers[0]}.") }
+        .Stop => { stop.cancel(); .Ok("Stopped.") }
+        .Locate => .Ok("never")
+        .Finish { answer } => .Ok(answer.clone())
+    }
+}
+
+priv fn go(way: Way, agent: Agent<Anthropic>, mut chat: Chat, ran: std.sync.Atomic<u64>, on_event: Event -> ()) -> Reply
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks, Wire } fails { Failure }
+{
+    scope {
+        let stop = std.tasks.scope_token()
+        go_until(way, agent, mut chat, ran, stop, on_event)?
+    }
+}
+
+priv fn go_until(way: Way, agent: Agent<Anthropic>, mut chat: Chat, ran: std.sync.Atomic<u64>, stop: std.tasks.CancelToken, on_event: Event -> ()) -> Reply
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks, Wire } fails { Failure }
+{
+    match way {
+        .Plain => run(agent, mut chat, on_event, { (c: Till, i: ToolCall) -> Result<str, ToolError> => till(c, i, ran, stop) })?
+        .Checked => run_checked(agent, mut chat, on_event, { _: Till => .Go }, { (c: Till, i: ToolCall) -> Result<str, ToolError> => till(c, i, ran, stop) })?
+        .Parallel => run_parallel(agent, mut chat, on_event, |c: Till, i: ToolCall| -> Result<str, ToolError> { till(c, i, ran, stop) })?
+        .Many => {
+            let chats: Vec<Chat> = [chat.clone()]
+            let out = run_all(agent, mut chats, 0, { _, e => on_event(e) }, { (_: u64, c: Till, i: ToolCall) -> Result<str, ToolError> => till(c, i, ran, stop) })?
+            chat = chats[0].clone()
+            match out[0] { .Ok(r) => r.clone(), .Err(f) => fail f.clone() }
+        }
+        .Own => {
+            let r = Run.new<Till>()
+            loop {
+                match r.advance(agent, mut chat, on_event)? {
+                    .Over(reply) => break reply
+                    .Calls(calls) => for call in calls { r.answer(mut chat, call, on_event, { (c: Till, i: ToolCall) -> Result<str, ToolError> => till(c, i, ran, stop) }) }
+                }
+            }
+        }
+    }
+}
+
+priv fn wants_all(names: Vec<(str, str)>) -> str {
+    let out: Vec<str> = [r#"{"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}"#]
+    for i in 0..names.len() {
+        out.push("{\"type\":\"content_block_start\",\"index\":$i,\"content_block\":{\"type\":\"tool_use\",\"id\":\"c$i\",\"name\":\"${names[i].0}\",\"input\":{}}}")
+        out.push("{\"type\":\"content_block_delta\",\"index\":$i,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":${std.json.encode(names[i].1)}}}")
+        out.push("{\"type\":\"content_block_stop\",\"index\":$i}")
+    }
+    out.push(r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}"#)
+    out.push(r#"{"type":"message_stop"}"#)
+    events_of(out)
+}
+
+priv fn ended_with(text: str, stop: str) -> str { says(text).replace("end_turn", stop) }
+
+test "a call that waits for a person runs in no way of running" {
+    for way in WAYS {
+        let ran: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        provide { http.Client.Stub(replies([wants_all([("balance", "{}"), ("pay", r#"{"to":"bob"}"#)]), says("Done.")])), Steps.Counted, std.sys.Clock.Fixed, Clock.Ticking, std.tasks.PoolTasks, Wire.Direct } {
+            let chat = Chat.new()
+            chat.user("Pay Bob.")
+            let first = run_checked(claude(), mut chat, { _ => () }, { c: Till => if c is .Pay { .. } { .Ask { why: "Pay?" } } else { .Go } }, { (_: Till, _: ToolCall) -> Result<str, ToolError> => .Ok("never") })?
+            assert first.finish == .Waiting
+            assert go(way, claude(), mut chat, ran, { _ => () })?.finish == .Waiting
+            assert ran.load(.SeqCst) == 0 && http.ClientStubCtrl.request_count() == 1
+            chat.approve(chat.asking()[0].id)?
+            assert go(way, claude(), mut chat, ran, { _ => () })?.text == "Done."
+            assert ran.load(.SeqCst) == 2 && chat.holds.len() == 0
+        }
+    }
+}
+
+test "nothing runs after a tool that ends the run" {
+    for way in WAYS {
+        let ran: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        provide { http.Client.Stub(replies([wants_all([("balance", "{}"), ("finish", r#"{"answer":"42"}"#), ("pay", r#"{"to":"bob"}"#)])])), Steps.Counted, std.sys.Clock.Fixed, Clock.Ticking, std.tasks.PoolTasks, Wire.Direct } {
+            let chat = Chat.new()
+            chat.user("Go.")
+            let ends: Vec<str> = []
+            let reply = go(way, claude(), mut chat, ran, { e => if e is .CallResult { id, .. } { ends.push(id.clone()) } })?
+            assert reply.text == "42" && reply.finish == .Stop
+            assert ran.load(.SeqCst) == 2 && ends == ["c0", "c1", "c2"]
+            assert chat.waiting().len() == 0
+            assert chat.messages[2].parts[2] is .Result { failed: true, .. }
+        }
+    }
+}
+
+test "a question stops the calls after it, and they run when it is answered" {
+    for way in [Way.Plain, .Checked, .Many, .Own] {
+        let ran: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        provide { http.Client.Stub(replies([wants_all([("book", "{}"), ("pay", r#"{"to":"bob"}"#)]), says("Done.")])), Steps.Counted, std.sys.Clock.Fixed, Clock.Ticking, std.tasks.PoolTasks, Wire.Direct } {
+            let chat = Chat.new()
+            chat.user("Go.")
+            assert go(way, claude(), mut chat, ran, { _ => () })?.finish == .Waiting
+            assert ran.load(.SeqCst) == 1 && chat.waiting().len() == 2
+            chat.respond(chat.asking()[0].id, "May 3")?
+            assert go(way, claude(), mut chat, ran, { _ => () })?.text == "Done."
+            assert ran.load(.SeqCst) == 3
+            assert chat.messages[2].parts[0] is .Result { output: "Booked for May 3.", .. }
+        }
+    }
+}
+
+test "a tool of the app waits, and the calls beside it run" {
+    for way in WAYS {
+        let ran: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        provide { http.Client.Stub(replies([wants_all([("locate", "{}"), ("balance", "{}")]), says("Done.")])), Steps.Counted, std.sys.Clock.Fixed, Clock.Ticking, std.tasks.PoolTasks, Wire.Direct } {
+            let chat = Chat.new()
+            chat.user("Go.")
+            assert go(way, claude(), mut chat, ran, { _ => () })?.finish == .Waiting
+            assert ran.load(.SeqCst) == 1 && chat.waiting().len() == 1
+            chat.respond(chat.asking()[0].id, "Lisbon")?
+            assert go(way, claude(), mut chat, ran, { _ => () })?.text == "Done."
+            assert ran.load(.SeqCst) == 1
+        }
+    }
+}
+
+test "a cancelled run starts no further call" {
+    for way in WAYS {
+        let ran: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        provide { http.Client.Stub(replies([wants_all([("stop", "{}"), ("finish", r#"{"answer":"42"}"#)])])), Steps.Counted, std.sys.Clock.Fixed, Clock.Ticking, std.tasks.PoolTasks, Wire.Direct } {
+            let chat = Chat.new()
+            chat.user("Go.")
+            let out = try go(way, claude(), mut chat, ran, { _ => () })
+            assert out is .Err(Failure { kind: .Cancelled, .. }) && ran.load(.SeqCst) == 1
+            assert chat.waiting().len() == 1 && chat.waiting()[0].name == "finish"
+        }
+    }
+}
+
+test "a forced tool is forced once" {
+    let sure = Agent<Anthropic> { choice: .Any, ..claude() }
+    for way in WAYS {
+        let ran: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        provide { http.Client.Stub(replies([wants_all([("book", "{}")]), says("Done.")])), Steps.Counted, std.sys.Clock.Fixed, Clock.Ticking, std.tasks.PoolTasks, Wire.Direct } {
+            let chat = Chat.new()
+            chat.user("Go.")
+            let _ = go(way, sure, mut chat, ran, { _ => () })?
+            chat.respond(chat.asking()[0].id, "May 3")?
+            assert go(way, sure, mut chat, ran, { _ => () })?.text == "Done."
+            let sent = http.ClientStubCtrl.requests()
+            assert sent[0].body is .Json(body) && body.contains(r#""tool_choice":{"type":"any""#)
+            assert sent[1].body is .Json(body) && !body.contains(r#""tool_choice":{"type":"any""#)
+        }
+    }
+}
+
+test "a run stops at its most steps, with the last calls answered" {
+    let short = Agent<Anthropic> { max_steps: 2, ..claude() }
+    for way in WAYS {
+        let ran: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        provide { http.Client.Stub(replies([wants_all([("balance", "{}")]), wants_all([("balance", "{}")])])), Steps.Counted, std.sys.Clock.Fixed, Clock.Ticking, std.tasks.PoolTasks, Wire.Direct } {
+            let chat = Chat.new()
+            chat.user("Go.")
+            let reply = go(way, short, mut chat, ran, { _ => () })?
+            assert reply.finish == .ToolCalls && reply.steps == 2
+            assert ran.load(.SeqCst) == 2 && chat.waiting().len() == 0
+        }
+    }
+}
+
+test "a failure that can pass is told and tried again, in every way of running" {
+    for way in WAYS {
+        let ran: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        let config = http.ClientStubConfig.empty().with_route(http.StubRoute.text(.Post, .Exact("/1"), 529, r#"{"type":"error","error":{"type":"overloaded_error","message":"Busy"}}"#)).with_route(http.StubRoute.text(.Post, .Exact("/2"), 200, says("Hi")))
+        provide { http.Client.Stub(config), Steps.Counted, std.sys.Clock.Fixed, Clock.Ticking, std.tasks.PoolTasks, Wire.Direct } {
+            let chat = Chat.new()
+            chat.user("Go.")
+            let again: u64 = 0
+            assert go(way, claude(), mut chat, ran, { e => if e is .Retry { why, .. } { if why.kind == .Server && why.retryable { again += 1 } } })?.text == "Hi"
+            assert again == 1
+        }
+    }
+}
+
+test "a turn that the provider paused goes on by itself" {
+    for way in WAYS {
+        let ran: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        provide { http.Client.Stub(replies([ended_with("Searching.", "pause_turn"), says("Found it.")])), Steps.Counted, std.sys.Clock.Fixed, Clock.Ticking, std.tasks.PoolTasks, Wire.Direct } {
+            let chat = Chat.new()
+            chat.user("Go.")
+            let reply = go(way, claude(), mut chat, ran, { _ => () })?
+            assert reply.text == "Found it." && reply.steps == 2 && chat.messages.len() == 3
+        }
+    }
+}
+
+test "text that was cut off or refused is not returned as whole" {
+    for stop in ["max_tokens", "refusal"] {
+        provide { http.Client.Stub(replies([ended_with("Half of", stop)])), Steps.Counted, std.sys.Clock.Fixed } {
+            let seen: str = ""
+            let out = try stream(anthropic("m", "k"), "Hi", { t => seen.push(t) })
+            assert out is .Err(Failure { kind: .Output, .. }) && seen == "Half of"
+        }
+    }
+}
+
+test "what was refused does not stay in the chat" {
+    provide { http.Client.Stub(replies([ended_with("I start to", "refusal")])), Steps.Counted, std.sys.Clock.Fixed } {
+        let chat = Chat.new()
+        chat.user("Go.")
+        let reply = run(claude(), mut chat, { _ => () }, { (_: NoTools, _: ToolCall) -> Result<str, ToolError> => .Ok("") })?
+        assert reply.finish == .Refusal && chat.messages.len() == 1
+    }
+}
+
+test "a second summary still knows the first request, and archives nothing twice" {
+    let chat = Chat.named("long")
+    chat.user("Paint the shed green.")
+    chat.messages.push(Message { role: .Assistant, parts: [.Text { text: "Working. ".repeat(300) }] })
+    let limits = Limits { max_tokens: 200 }
+    provide { http.Client.Stub(replies([says("Notes one."), says("Notes two.")])), Steps.Counted, std.sys.Clock.Fixed } {
+        chat.messages.push(Message { role: .Assistant, parts: [.Text { text: "Done." }] })
+        assert chat.compact(limits, claude().model)? is .Some(_)
+        let first = chat.archive()
+        assert first.len() == 2 && chat.archive().len() == 0
+        chat.user("Now the fence.")
+        chat.messages.push(Message { role: .Assistant, parts: [.Text { text: "Fencing. ".repeat(300) }] })
+        chat.messages.push(Message { role: .Assistant, parts: [.Text { text: "Done." }] })
+        assert chat.compact(limits, claude().model)? is .Some(_)
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[1].body is .Json(body) && body.contains("Notes one.") && body.contains("Paint the shed green.") && body.contains("Now the fence.") == false
+        let second = chat.archive()
+        for m in second { for p in m.parts { assert !(p is .Text { text, .. } && (text.contains("Notes") || text.contains("green"))) } }
+        assert second.len() == 3
+    }
+}

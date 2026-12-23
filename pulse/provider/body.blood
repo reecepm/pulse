@@ -1,0 +1,106 @@
+namespace pulse
+
+priv fn is_object(text: str) -> bool {
+    let c = std.json.Cursor.new(text)
+    try {
+        if !(c.kind()? is .Object) { return false }
+        c.skip_value()?
+        c.at_end()
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+/// Every API insists on a JSON object, even when the model wrote something else.
+priv fn call_input(input: str) -> str {
+    if input.trim().len() == 0 { return "{}" }
+    if is_object(input) { input.clone() } else { "{\"INVALID_JSON\":${std.json.encode(input)}}" }
+}
+
+/// For an API that has no field for a failure.
+priv fn result_text(output: str, failed: bool) -> str { if failed { "Error: $output" } else { output.clone() } }
+
+priv fn put_hosted(mut w: std.json.Writer, items: [str]) fails { std.json.Bad } { for item in items { w.raw(item)? } }
+
+/// For an API that takes no instruction in the middle of a conversation.
+priv fn reminder(text: str) -> str { "<system-reminder>\n$text\n</system-reminder>" }
+
+priv fn data_url(f: File) -> str { "data:${f.media_type};base64,${f.data}" }
+
+/// Some APIs take a text file only as text.
+priv fn file_text(f: File) -> str {
+    let .Some(bytes) = f.bytes() else { return "" }
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn overlaid(base: str, more: str) -> str fails { std.json.Bad } {
+    if more.len() == 0 { return base.clone() }
+    let w = std.json.Writer.with_capacity(base.len() + more.len())
+    w.begin_object()
+    let old = std.json.Cursor.new(base)
+    let fresh = std.json.Cursor.new(more)
+    while old.next_field()? is .Some(f) {
+        let name = f.key_str()?
+        if fresh.get_field(name)? is .None { w.field_raw(name, std.text.from_utf8_lossy(f.value.raw()?))? }
+    }
+    let c = std.json.Cursor.new(more)
+    while c.next_field()? is .Some(f) { w.field_raw(f.key_str()?, std.text.from_utf8_lossy(f.value.raw()?))? }
+    w.end_object()
+    w.finish()
+}
+
+priv fn put_extra(mut w: std.json.Writer, extra: str) fails { std.json.Bad } {
+    if extra.len() == 0 { return }
+    let c = std.json.Cursor.new(extra)
+    while c.next_field()? is .Some(f) {
+        w.key(f.key_str()?)
+        w.raw(std.text.from_utf8_lossy(f.value.raw()?))?
+    }
+}
+
+priv fn label(c: std.json.Cursor, name: str) -> str fails { std.json.Bad } {
+    let .Some(v) = c.opt_field(name)? else { return "" }
+    match v.kind()? {
+        .Str => v.as_str()?
+        .Number => std.text.from_utf8_lossy(v.raw()?)
+        _ => ""
+    }
+}
+
+priv fn signed_post(url: str, name: str, key: str, body: str) -> http.ClientRequest fails { Failure } {
+    try {
+        let r = http.ClientRequest.post(url).with_header("accept", "text/event-stream")?
+        if key.len() > 0 { r = r.with_header(name, key)? }
+        r.with_json_body(body)
+    } catch {
+        _ => fail Failure { kind: .Auth, message: "The API key holds characters that cannot be sent." }
+    }
+}
+
+priv fn json_post(url: str, name: str, key: str, body: str) -> http.ClientRequest fails { Failure } {
+    let r = signed_post(url, name, key, body)?
+    try { r.with_header("accept", "application/json")? } catch { _ => fail broken("a header could not be written") }
+}
+
+priv fn put_strings(mut w: std.json.Writer, name: str, items: [str]) {
+    w.key(name)
+    w.begin_array()
+    for item in items { w.str(item) }
+    w.end_array()
+}
+
+priv fn with_headers(move r: http.ClientRequest, headers: [(str, str)]) -> http.ClientRequest fails { Failure } {
+    let out = move r
+    for (name, value) in headers {
+        out = try { out.with_header(name, value)? } catch {
+            _ => fail Failure { kind: .Rejected, message: "The header `$name` holds characters that cannot be sent." }
+        }
+    }
+    out
+}
+
+priv fn finished_post(move w: std.json.Writer, extra: str, url: str, key: str) -> http.ClientRequest fails { Failure } {
+    w.end_object()
+    let body = try { overlaid(w.finish(), extra)? } catch { std.json.Bad { expected, .. } => fail unwritable(expected) }
+    json_post(url, "authorization", "Bearer $key", body)?
+}

@@ -1,0 +1,157 @@
+namespace pulse
+
+pub struct McpServer {
+    pub name: str
+    pub version: str = "1.0.0"
+    pub instructions: str = ""
+    /// Beside those of the enum, for tools that are known only while the program runs.
+    pub tools: Vec<ToolSpec> = []
+    /// The web pages that may call `mcp_http`, such as `https://example.com`. Any other page is
+    /// refused.
+    pub origins: Vec<str> = []
+}
+
+/// Returns `""` when the message wants no answer. `on_call` also gets the client's key for the
+/// call, which is `""` when it sent none. Nobody can approve a call here or answer a question, so
+/// let `on_call` fail for what needs a person.
+pub fn mcp_reply<T: Tools, R: ToolOutput>(server: McpServer, message: str, on_call: (T, str) -> Result<R, ToolError>) -> str {
+    let asked = try { read_asked(message)? } catch { std.json.Bad { .. } => return rpc_error("null", -32700, "This is not a valid message.", "") }
+    if asked.id.len() == 0 { return "" }
+    match answer_asked(server, asked, on_call) {
+        .Ok(members) => result_of(asked.id, members)
+        .Err(w) => rpc_error(asked.id, w.code, w.message, w.more)
+    }
+}
+
+priv struct Mistake { code: i64, message: str, more: str = "" }
+
+priv fn answer_asked<T: Tools, R: ToolOutput>(server: McpServer, asked: Asked, on_call: (T, str) -> Result<R, ToolError>) -> Result<str, Mistake> {
+    if asked.now.len() > 0 && asked.now != MCP_NOW {
+        return .Err(Mistake { code: -32022, message: "Unsupported protocol version", more: ",\"data\":{\"supported\":[\"$MCP_NOW\",\"$MCP_BEFORE\"],\"requested\":${std.json.encode(asked.now)}}" })
+    }
+    let kind: str = if asked.now.len() > 0 { "\"resultType\":\"complete\"," } else { "" }
+    let about: str = "\"capabilities\":{\"tools\":{}},\"instructions\":${std.json.encode(server.instructions)}"
+    let who: str = "{\"name\":${std.json.encode(server.name)},\"version\":${std.json.encode(server.version)}}"
+    match asked.method {
+        "initialize" => {
+            let version: str = if MCP_OLD.contains(asked.wants) { asked.wants.clone() } else { MCP_BEFORE }
+            .Ok("\"protocolVersion\":\"$version\",\"serverInfo\":$who,$about")
+        }
+        "server/discover" => .Ok("$kind\"supportedVersions\":[\"$MCP_NOW\",\"$MCP_BEFORE\"],\"ttlMs\":0,\"cacheScope\":\"private\",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":$who},$about")
+        "ping" => .Ok("")
+        "tools/list" => .Ok("$kind${listed_tools(server, specs_of<T>())}${if kind.len() > 0 { ",\"ttlMs\":0,\"cacheScope\":\"private\"" } else { "" }}")
+        "tools/call" => {
+            let known = specs_of<T>().any({ s => s.name == asked.tool }) || server.tools.any({ s => s.name == asked.tool })
+            if !known { return .Err(Mistake { code: -32602, message: "There is no tool named `${asked.tool}`." }) }
+            let wanted = try Tools.from_call<T>(asked.tool, asked.input)
+            let came: Result<R, ToolError> = match wanted {
+                .Ok(w) => on_call(w, asked.key)
+                .Err(e) => .Err(ToolError { message: e.reason.clone() })
+            }
+            .Ok("$kind${result_content(came)}")
+        }
+        _ => .Err(Mistake { code: -32601, message: "There is no method `${asked.method}`." })
+    }
+}
+
+priv struct Asked { id: str, method: str, now: str, wants: str, tool: str, input: str, key: str }
+
+priv fn read_asked(message: str) -> Asked fails { std.json.Bad } {
+    let c = std.json.Cursor.new(message)
+    let a = Asked { id: if c.opt_field("id")? is .Some(id) { std.text.from_utf8_lossy(id.raw()?) } else { "" }, method: c.str_or("method", "")?, now: "", wants: "", tool: "", input: "{}", key: "" }
+    if a.method.len() == 0 { a.id = "" }
+    let .Some(p) = c.opt_field("params")? else { return a }
+    if !(p.kind()? is .Object) { return a }
+    a.wants = label(p, "protocolVersion")?
+    a.tool = label(p, "name")?
+    if p.opt_field("arguments")? is .Some(i) && i.kind()? is .Object { a.input = std.text.from_utf8_lossy(i.raw()?) }
+    if p.opt_field("_meta")? is .Some(m) && m.kind()? is .Object {
+        a.now = label(m, "io.modelcontextprotocol/protocolVersion")?
+        a.key = label(m, "pulse/call-key")?
+    }
+    a
+}
+
+priv fn rpc_error(id: str, code: i64, message: str, more: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${std.json.encode(message)}$more}}"
+}
+
+priv fn listed_tools(server: McpServer, own: Vec<ToolSpec>) -> str {
+    let out: str = "\"tools\":["
+    let first = true
+    for list in [own.clone(), server.tools.clone()] {
+        for t in list {
+            if !first { out.push(",") }
+            first = false
+            out.push("{\"name\":${std.json.encode(t.name)},\"description\":${std.json.encode(t.description)},\"inputSchema\":${t.input_schema}}")
+        }
+    }
+    out.push("]")
+    out
+}
+
+priv fn result_content<R: ToolOutput>(came: Result<R, ToolError>) -> str {
+    let failed = came is .Err(_)
+    let output = match came {
+        .Ok(r) => ToolOutput.output(r)
+        .Err(e) => Output { text: if e.question is .Some(_) { "This tool needs an answer from a person, which it cannot get over MCP." } else { e.message.clone() } }
+    }
+    let out: str = "\"content\":["
+    if output.text.len() > 0 || output.files.len() == 0 { out.push("{\"type\":\"text\",\"text\":${std.json.encode(output.text)}}") }
+    for f in output.files {
+        if !out.ends_with("[") { out.push(",") }
+        let media = std.json.encode(f.media_type)
+        let name: str = if f.name.len() > 0 { f.name.clone() } else { "file" }
+        out.push(if f.url.len() > 0 { "{\"type\":\"resource_link\",\"uri\":${std.json.encode(f.url)},\"name\":${std.json.encode(name)},\"mimeType\":$media}" }
+            else if f.media_type.starts_with("image/") { "{\"type\":\"image\",\"data\":${std.json.encode(f.data)},\"mimeType\":$media}" }
+            else if f.media_type.starts_with("audio/") { "{\"type\":\"audio\",\"data\":${std.json.encode(f.data)},\"mimeType\":$media}" }
+            else { "{\"type\":\"resource\",\"resource\":{\"uri\":${std.json.encode("attachment:$name")},\"mimeType\":$media,\"blob\":${std.json.encode(f.data)}}}" })
+    }
+    out.push("],\"isError\":$failed")
+    out
+}
+
+/// Runs until the input ends. Print nothing else to standard output meanwhile.
+pub fn mcp_serve<T: Tools, R: ToolOutput>(server: McpServer, on_call: (T, str) -> Result<R, ToolError>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let inbox = std.bytes.Bytes.new()
+    let scanned: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(inbox.view_of(), scanned, inbox.len(), 10)
+        if end == inbox.len() {
+            scanned = end
+            if std.sys.Stdio.read_in(mut inbox)? == 0 { return }
+            continue
+        }
+        let line = std.text.from_utf8_lossy(inbox.view_range(0, end))
+        inbox.consume(end + 1)
+        scanned = 0
+        if line.trim().len() == 0 { continue }
+        let answer = mcp_reply(server, line, on_call)
+        if answer.len() > 0 { std.sys.Stdio.write_out(std.bytes.of_str("${one_line(answer)}\n"))? }
+    }
+}
+
+/// Its content type is `application/json`.
+@derive(Eq, Show)
+pub struct McpHttp { pub status: u16, pub body: str }
+
+/// `header` gets a name in lower case, and returns `""` for one that is not there. Check who calls
+/// before you call this. Answer any other method than POST with the status 405.
+pub fn mcp_http<T: Tools, R: ToolOutput>(server: McpServer, header: str -> str, body: str, on_call: (T, str) -> Result<R, ToolError>) -> McpHttp {
+    let origin = header("origin")
+    if origin.len() > 0 && !server.origins.contains(origin) { return McpHttp { status: 403, body: "" } }
+    let asked = try { read_asked(body)? } catch { std.json.Bad { .. } => return McpHttp { status: 400, body: rpc_error("null", -32700, "This is not a valid message.", "") } }
+    if asked.id.len() == 0 { return McpHttp { status: 202, body: "" } }
+    let version = header("mcp-protocol-version")
+    let modern = asked.now.len() > 0 || !(version.len() == 0 || MCP_OLD.contains(version))
+    if modern {
+        let named = header("mcp-method") == asked.method && (asked.method != "tools/call" || plain_header(header("mcp-name")) == asked.tool)
+        if version != asked.now || version == MCP_NOW && !named { return McpHttp { status: 400, body: rpc_error(asked.id, -32020, "The headers do not match the message.", "") } }
+    }
+    match answer_asked(server, asked, on_call) {
+        .Ok(members) => McpHttp { status: 200, body: result_of(asked.id, members) }
+        .Err(w) => McpHttp { status: if !modern { 200 } else if w.code == -32601 { 404 } else { 400 }, body: rpc_error(asked.id, w.code, w.message, w.more) }
+    }
+}
+
+priv fn result_of(id: str, members: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{$members}}" }

@@ -1,0 +1,103 @@
+namespace pulse
+
+priv const MCP_NOW: str = "2026-07-28"
+priv const MCP_BEFORE: str = "2025-11-25"
+priv const MCP_OLD: Vec<str> = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+priv const MCP_SELF: str = r#"{"name":"pulse","version":"0.1.0"}"#
+
+/// Only a server of today gives these: headers that do not match, a capability that is missing, and
+/// a version it does not know.
+priv const MCP_MODERN_ERRORS: Vec<i64> = [-32020, -32021, -32022]
+
+priv struct RpcCall {
+    method: str
+    members: str = ""
+    key: str = ""
+    tool: str = ""
+    marked: Vec<(str, str)> = []
+}
+
+@derive(Eq, Show)
+priv enum Rpc {
+    Done(str)
+    Wrong { code: i64, message: str, versions: Vec<str> = [] }
+    SignIn(Vec<str>)
+}
+
+priv fn rpc_request(id: str, call: RpcCall, modern: bool) -> str {
+    let meta: Vec<str> = []
+    if modern {
+        meta.push("\"io.modelcontextprotocol/protocolVersion\":\"$MCP_NOW\"")
+        meta.push("\"io.modelcontextprotocol/clientInfo\":$MCP_SELF")
+        meta.push("\"io.modelcontextprotocol/clientCapabilities\":{\"elicitation\":{\"form\":{}}}")
+    }
+    if call.key.len() > 0 { meta.push("\"pulse/call-key\":${std.json.encode(call.key)}") }
+    let params: Vec<str> = []
+    if meta.len() > 0 { params.push("\"_meta\":{${std.text.join(meta, ",")}}") }
+    if call.members.len() > 0 { params.push(call.members.clone()) }
+    "{\"jsonrpc\":\"2.0\",\"id\":\"$id\",\"method\":\"${call.method}\",\"params\":{${std.text.join(params, ",")}}}"
+}
+
+priv fn initialize() -> RpcCall { RpcCall { method: "initialize", members: "\"protocolVersion\":\"$MCP_BEFORE\",\"capabilities\":{},\"clientInfo\":$MCP_SELF" } }
+priv const MCP_READY: str = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+
+priv fn rpc_reply(text: str, id: str) -> Option<Rpc> {
+    try {
+        let c = std.json.Cursor.new(text)
+        if !(c.kind()? is .Object) || c.opt_field("method")? is .Some(_) { return .None }
+        if c.opt_field("result")? is .Some(r) {
+            return if label(c, "id")? == id { .Some(.Done(std.text.from_utf8_lossy(r.raw()?))) } else { .None }
+        }
+        let .Some(e) = c.opt_field("error")? else { return .None }
+        let of = label(c, "id")?
+        if of != id && of.len() > 0 { return .None }
+        let code = e.i64_or("code", 0)?
+        let versions: Vec<str> = []
+        if code == -32022 && e.opt_field("data")? is .Some(d) && d.kind()? is .Object { versions = texts_of(d, "supported")? }
+        let message = label(e, "message")?
+        .Some(.Wrong { code, message: if message.len() > 0 { message } else { "error $code" }, versions })
+    } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn may_be_old(code: i64, versions: Vec<str>) -> bool { !MCP_MODERN_ERRORS.contains(code) || versions.any({ v => MCP_OLD.contains(v) }) }
+
+priv fn version_agreed(rpc: Rpc) -> str fails { Failure } {
+    let result = match rpc {
+        .Done(r) => r.clone()
+        .Wrong { message, .. } => fail mcp_refused(message)
+        .SignIn(_) => fail failure_of(401, "", "The MCP server wants the user to sign in.")
+    }
+    let version = try { label(std.json.Cursor.new(result), "protocolVersion")? } catch { std.json.Bad { .. } => "" }
+    if !MCP_OLD.contains(version) { fail mcp_unfit("it speaks the unknown protocol version `$version`") }
+    version
+}
+
+priv fn server_name(result: str) -> str {
+    try {
+        let c = std.json.Cursor.new(result)
+        if c.opt_field("serverInfo")? is .Some(about) { return label(about, "name")? }
+        let .Some(meta) = c.opt_field("_meta")? else { return "" }
+        let .Some(about) = meta.opt_field("io.modelcontextprotocol/serverInfo")? else { return "" }
+        label(about, "name")?
+    } catch { std.json.Bad { .. } => "" }
+}
+
+priv fn mcp_refused(message: str) -> Failure { Failure { kind: .Server, message: "The MCP server answered: $message" } }
+
+priv fn mcp_unfit(why: str) -> Failure { Failure { kind: .Server, message: "The MCP server cannot be used: $why." } }
+
+/// Raw line breaks can only stand between the tokens of JSON.
+priv fn one_line(json: str) -> str { json.replace("\n", " ").replace("\r", " ") }
+
+priv fn header_text(text: str) -> str {
+    let plain = text.trim() == text && !(text.starts_with("=?base64?") && text.ends_with("?="))
+    for b in std.bytes.of_str(text) { if b < 32 || b > 126 { plain = false } }
+    if plain { text.clone() } else { "=?base64?${std.enc.base64_str(std.bytes.of_str(text), .Standard)}?=" }
+}
+
+priv fn plain_header(text: str) -> str {
+    if !(text.starts_with("=?base64?") && text.ends_with("?=")) || text.len() < 11 { return text.clone() }
+    let inner: str = text[9..text.len() - 2].clone()
+    let bytes = try std.enc.base64_decode_vec(std.bytes.of_str(inner), .Standard)
+    if bytes is .Ok(b) { std.text.from_utf8_lossy(b) } else { text.clone() }
+}

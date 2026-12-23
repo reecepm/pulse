@@ -1,0 +1,209 @@
+namespace pulse
+
+/// Runs scripts with the `node` that is on the `PATH`. It has to be version 22.13 or later, but not
+/// 23.0 to 23.4, which have no `--permission`.
+///
+/// This stops the mistakes of a model. It is no sandbox for hostile code: a script that is written
+/// to break out can stop any process of the same user, keep one processor busy for
+/// `Scripts.wait_ms` between two calls and, before Node 25, use the network. For a model that reads
+/// text of strangers, give `Scripts.engine` a container without a network.
+///
+/// Another engine is any command that takes a JavaScript module as its last argument, and runs it
+/// in such a version of Node with the standard input and output of the command.
+pub fn node_engine() -> std.sys.Command {
+    let args: Vec<str> = ["--permission", "--disallow-code-generation-from-strings", "--no-warnings", "--max-old-space-size=256", "--input-type=module", "-e"]
+    std.sys.Command { args, env: .Some([]), ..std.sys.command("node") }
+}
+
+priv fn old_node(engine: std.sys.Command) -> Option<str> needs { std.sys.Process } {
+    let asked = try std.sys.Process.run_status(std.sys.Command { args: ["--version"], timeout_ns: 5000000000, ..engine.clone() })
+    let .Ok(said) = asked else { return .None }
+    let version = said.stdout.trim().clone()
+    if !version.starts_with("v") { return .None }
+    let digits: str = version[1..version.len()].clone()
+    let parts = digits.split(".")
+    if parts.len() < 3 { return .None }
+    let major = std.text.parse_u64(parts[0]) ?? return .None
+    let minor = std.text.parse_u64(parts[1]) ?? return .None
+    let old = major < 22 || (major == 22 && minor < 13) || (major == 23 && minor < 5)
+    if old { .Some(version) } else { .None }
+}
+
+@derive(std.Json)
+priv struct Scripted { pub name: str, pub input: str }
+
+@derive(std.Json)
+priv struct ScriptStart { pub names: Vec<str>, pub script: str, pub now: u64, pub seed: u64, pub most_text: u64 }
+
+@derive(std.Json)
+priv struct ScriptSaid {
+    pub calls: Vec<Scripted> = []
+    pub value: Option<str> = .None
+    pub size: u64 = 0
+    pub error: Option<str> = .None
+    pub logs: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct ScriptAnswer { pub output: str, pub failed: bool }
+
+priv fn start_script(engine: std.sys.Command, first: ScriptStart) -> std.sys.IoChild needs { std.sys.Process } fails { ToolError } {
+    let args = engine.args.clone()
+    args.push(SCRIPT_ENGINE.clone())
+    let options = std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() }
+    let started = try std.sys.spawn_io(std.sys.Command { args, ..engine.clone() }, options)
+    let child = match move started {
+        .Ok(c) => move c
+        .Err(_) => fail ToolError { message: "Scripts cannot run here, because `${engine.program}` did not start." }
+    }
+    let _ = try child.write_all(std.bytes.of_str("${std.json.encode(first)}\n"))
+    child
+}
+
+priv const MOST_SAID: u64 = 8000000
+
+priv fn script_line(mut child: std.sys.IoChild, mut inbox: std.bytes.Bytes, wait_ms: u64) -> ScriptSaid needs { std.sys.Clock } fails { ToolError } {
+    let from = std.sys.Clock.now()
+    loop {
+        let end = std.bytes.find_byte(inbox.view_of(), 0, inbox.len(), 10)
+        if end < inbox.len() {
+            let line = std.text.from_utf8_lossy(inbox.view_range(0, end))
+            inbox.consume(end + 1)
+            return try { std.json.decode<ScriptSaid>(line)? } catch { _ => fail ToolError { message: "The script's engine said something that is not in its protocol." } }
+        }
+        if inbox.len() > MOST_SAID { fail ToolError { message: "The script gave more than ${MOST_SAID / 1000000} MB to its tools." } }
+        let spent = (std.sys.Clock.now() - from) / 1000000
+        if spent >= wait_ms { fail ToolError { message: "The script was stopped after ${wait_ms / 1000} seconds without a call or an end." } }
+        let got = try child.read_stdout_within(mut inbox, (wait_ms - spent) * 1000000)
+        match got {
+            .Ok(n) => if n == 0 { fail ToolError { message: "The script's engine ended early, perhaps because it ran out of memory." } }
+            .Err(e) => if !(e.kind is .TimedOut) { fail ToolError { message: "The script's engine ended early." } }
+        }
+    }
+}
+
+priv const SCRIPT_ENGINE: str = r#"
+import vm from "node:vm";
+const inside = (opening, post, soon) => {
+  const start = JSON.parse(opening);
+  const encode = value => JSON.stringify(value, (_, item) => {
+    switch (typeof item) {
+      case "bigint": return JSON.rawJSON(item.toString());
+      case "string": return item.toWellFormed();
+      default: return item;
+    }
+  });
+  const decode = text => {
+    if (!/^\s*[[{]/.test(text)) return text;
+    const whole = (_, item, { source }) => typeof item !== "number" || Number.isSafeInteger(item) || /[.e]/i.test(source) ? item : BigInt(source);
+    try { return JSON.parse(text, whole); } catch { return text; }
+  };
+
+  let state = start.seed | 0 || 1;
+  Math.random = () => {
+    state ^= state << 13;
+    state ^= state >>> 17;
+    state ^= state << 5;
+    return (state >>> 0) / 2 ** 32;
+  };
+  for (let i = 0; i < 8; i++) Math.random();
+  globalThis.Date = new Proxy(Date, {
+    apply: real => new real(start.now).toString(),
+    construct: (real, given) => given.length ? new real(...given) : new real(start.now),
+    get: (real, name) => name === "now" ? () => start.now : real[name],
+  });
+  Date.prototype.constructor = Date;
+
+  const notes = [];
+  let room = 4000, dropped = 0;
+  const words = item => {
+    try {
+      const text = typeof item === "string" || item instanceof Error ? undefined : encode(item);
+      return text === undefined ? String(item) : text;
+    } catch { return "[cannot be shown]"; }
+  };
+  const note = (...items) => {
+    if (room <= 0) { dropped++; return; }
+    const text = items.map(words).join(" ").slice(0, room);
+    room -= text.length + 1;
+    notes.push(text);
+  };
+  globalThis.console = Object.freeze({ debug: note, error: note, info: note, log: note, warn: note });
+
+  globalThis.ToolError = class extends Error {};
+  ToolError.prototype.name = "ToolError";
+  const Refused = ToolError;
+  let asked = [], waiting = [], over;
+  const kit = Object.create(null);
+  for (const name of start.names) {
+    kit[name] = input => {
+      const answer = new Promise((resolve, reject) => {
+        asked.push({ ask: { name, input: encode(input ?? {}) ?? "{}" }, resolve, reject });
+      });
+      answer.catch(() => {});
+      return answer;
+    };
+  }
+  globalThis.tools = Object.freeze(kit);
+
+  const fault = e => {
+    let error = "The script threw a value that cannot be shown.";
+    try {
+      const at = /script:(\d+)/.exec(e?.stack);
+      if (e?.code === "ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING") error = "A script cannot import modules.";
+      else error = e instanceof Error ? e.name + ": " + e.message : "The script threw " + encode(e);
+      if (at) error += " (line " + at[1] + ")";
+    } catch {}
+    return { error: error.slice(0, 4000) };
+  };
+  const report = () => {
+    if (asked.length > 0) {
+      waiting = asked;
+      asked = [];
+      return post(encode({ calls: waiting.map(w => w.ask) }));
+    }
+    over ??= { error: "The script awaits a promise that nothing will settle." };
+    if (dropped > 0) notes.push("[" + dropped + " more lines]");
+    post(encode({ ...over, logs: notes }));
+  };
+  return {
+    fail(e) {
+      over = fault(e);
+      soon(report);
+    },
+    run(main) {
+      main().then(value => {
+        if (typeof value === "function") throw new TypeError("The script returned a function, and not JSON.");
+        const text = encode(value) ?? "null";
+        over = { value: text.slice(0, start.most_text), size: text.length };
+      }).catch(e => { over = fault(e); });
+      soon(report);
+    },
+    settle(line) {
+      for (const [i, { output, failed }] of JSON.parse(line).entries()) {
+        if (failed) waiting[i].reject(new Refused(output)); else waiting[i].resolve(decode(output));
+      }
+      soon(report);
+    },
+  };
+};
+const context = vm.createContext(Object.create(null), { codeGeneration: { strings: false, wasm: false } });
+let box;
+const hear = line => {
+  if (box) return box.settle(line);
+  box = vm.runInContext("(" + inside + ")", context)(line, text => { process.stdout.write(text + "\n"); }, f => { setImmediate(f); });
+  try {
+    box.run(vm.runInContext("(async () => {\n" + JSON.parse(line).script + "\n})", context, { filename: "script", lineOffset: -1 }));
+  } catch (e) { box.fail(vm.runInContext("(m => new SyntaxError(m))", context)(String(e.message))); }
+};
+process.on("unhandledRejection", () => {});
+let inbox = "";
+process.stdin.setEncoding("utf8").on("data", piece => {
+  inbox += piece;
+  for (let end; (end = inbox.indexOf("\n")) >= 0;) {
+    const line = inbox.slice(0, end);
+    inbox = inbox.slice(end + 1);
+    hear(line);
+  }
+});
+"#

@@ -1,0 +1,168 @@
+namespace pulse
+
+pub struct TypeSafe {
+    pub model: str
+    pub key: str
+    pub base_url: str = "https://api.typesafe.ai/v1"
+    /// A JSON object. Its members replace those that Pulse sends.
+    pub extra: str = ""
+    /// Each replaces the header of the same name that Pulse sends.
+    pub headers: Vec<(str, str)> = []
+}
+
+pub fn typesafe(model: str, key: str) -> TypeSafe { TypeSafe { model: model.clone(), key: key.clone() } }
+
+impl Decider for TypeSafe {
+    fn request(p: Self, about: Subject, asks: [Ask]) -> http.ClientRequest fails { Failure } {
+        let pictures: Vec<(str, File)> = []
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("model", p.model)
+        try { typesafe_body(mut w, about, asks, mut pictures)? } catch { std.json.Bad { expected, .. } => fail unwritable(expected), _ => ? }
+        let post = finished_post(move w, p.extra, "${p.base_url}/systemone", p.key)?
+        if pictures.len() > 0 { post = with_headers(post, [("TypeSafe-Danger-Zone-Images", "true")])? }
+        with_headers(post, p.headers)?
+    }
+
+    fn read(_p: Self, body: [u8]) -> Answers fails { Failure } {
+        try { typesafe_answers(std.json.Cursor.new(body))? } catch { std.json.Bad { expected, .. } => fail broken("expected $expected"), _ => ? }
+    }
+
+    fn refused(_p: Self, status: u16, headers: http.ClientHeaders, body: [u8]) -> Failure { copied_refusal("TypeSafe", status, headers, body) }
+}
+
+priv fn typesafe_body(mut w: std.json.Writer, about: Subject, asks: [Ask], mut pictures: Vec<(str, File)>) fails { std.json.Bad, Failure } {
+    match about {
+        .Text(text) => w.field_str("state", text)
+        .Data(json) => match std.json.Cursor.new(json).kind()? {
+            .Object | .Array | .Str => w.field_raw("state", json)?
+            _ => w.field_str("state", json)
+        }
+        .Talk(messages) => {
+            w.key("state")
+            typesafe_talk(mut w, messages, mut pictures)?
+        }
+    }
+    w.key("questions")
+    w.begin_object()
+    for a in asks {
+        w.key(a.name)
+        w.begin_object()
+        w.field_str("type", match a.kind { .Choice => "choice", .Score => "score", .Chance => "noul" })
+        w.field_str("instructions", a.about)
+        match a.kind {
+            .Chance => ()
+            .Choice => {
+                w.key("criteria")
+                w.begin_object()
+                for o in a.options { if o.about.len() > 0 { w.field_str(o.name, o.about) } else { w.field_raw(o.name, "null")? } }
+                w.end_object()
+            }
+            .Score => {
+                w.key("criteria")
+                w.begin_array()
+                for o in a.options { w.str(if o.about.len() > 0 { o.about } else { o.name }) }
+                w.end_array()
+            }
+        }
+        w.end_object()
+    }
+    w.end_object()
+    if pictures.len() > 0 {
+        w.key("assets")
+        w.begin_object()
+        for (name, f) in pictures {
+            w.key(name)
+            w.begin_object()
+            w.field_str("type", "image")
+            w.field_str("format", if f.media_type == "image/png" { "png" } else { "jpg" })
+            w.field_str("data_base64", f.data)
+            w.end_object()
+        }
+        w.end_object()
+    }
+}
+
+priv fn typesafe_talk(mut w: std.json.Writer, messages: [Message], mut pictures: Vec<(str, File)>) fails { std.json.Bad, Failure } {
+    if messages.len() == 1 && messages[0].role is .User {
+        w.str(typesafe_text(messages[0], mut pictures)?)
+        return
+    }
+    w.begin_object()
+    w.key("messages")
+    w.begin_array()
+    for m in messages {
+        w.begin_object()
+        w.field_str("from", match m.role { .User => "user", .Assistant => "assistant", .Tool => "tool", .System => "system" })
+        w.field_str("text", typesafe_text(m, mut pictures)?)
+        for list in ["calls", "results"] {
+            if !m.parts.any({ x => if list == "calls" { x is .Call { .. } } else { x is .Result { .. } } }) { continue }
+            w.key(list)
+            w.begin_array()
+            for part in m.parts {
+                match part {
+                    .Call { id, name, input, .. } if list == "calls" => {
+                        w.begin_object()
+                        w.field_str("id", id)
+                        w.field_str("tool", name)
+                        w.field_raw("input", call_input(input))?
+                        w.end_object()
+                    }
+                    .Result { id, output, failed, .. } if list == "results" => {
+                        w.begin_object()
+                        w.field_str("call", id)
+                        w.field_str("output", output)
+                        if failed { w.field_bool("failed", true) }
+                        w.end_object()
+                    }
+                    _ => ()
+                }
+            }
+            w.end_array()
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+/// TypeSafe puts a picture where its name stands in the text.
+priv fn typesafe_text(m: Message, mut pictures: Vec<(str, File)>) -> str fails { Failure } {
+    let out: str = ""
+    for part in m.parts {
+        let piece: str = match part {
+            .Text { text, .. } => text.clone()
+            .File { file } => {
+                if file.url.len() > 0 || !(file.media_type == "image/png" || file.media_type == "image/jpeg") { fail cannot_send(file, "TypeSafe", "PNG and JPEG pictures as data") }
+                let name = "image-${fingerprint([file.data.clone()])}"
+                if !pictures.any({ x => x.0 == name }) { pictures.push((name.clone(), file.clone())) }
+                name
+            }
+            _ => ""
+        }
+        if out.len() > 0 && piece.len() > 0 { out.push("\n") }
+        out.push(piece)
+    }
+    out
+}
+
+priv fn typesafe_answers(c: std.json.Cursor) -> Answers fails { std.json.Bad, Failure } {
+    let out = Answers { answers: [], model: c.str_or("model", "")? }
+    if c.opt_field("usage")? is .Some(u) { out.usage = Usage { input: u.u64_or("input_tokens", 0)?, output: u.u64_or("output_tokens", 0)? } }
+    let list = c.field("answers")?
+    while list.next_field()? is .Some(f) {
+        let a = f.value
+        let answer = RawAnswer { name: f.key_str()? }
+        match a.str_or("type", "")? {
+            "noul" => answer.chances.push(Odds { value: "true", chance: a.field("noul")?.as_f64()? })
+            "choice" => answer.choice = a.field("choice")?.as_str()?
+            "score" => answer.score = a.field("score")?.as_f64()?
+            other => fail broken("an answer has the unknown type `$other`")
+        }
+        if a.opt_field("probabilities")? is .Some(p) && p.kind()? is .Object {
+            while p.next_field()? is .Some(x) { answer.chances.push(Odds { value: x.key_str()?, chance: x.value.as_f64()? }) }
+        }
+        out.answers.push(answer)
+    }
+    out
+}

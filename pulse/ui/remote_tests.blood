@@ -1,0 +1,202 @@
+namespace pulse.ui
+
+struct Shopfront {
+    chat: pulse.Chat = pulse.Chat.named("shop")
+    remote: Remote = Remote { url: "/chat", load_url: "/chat/load", thread: "shop" }
+    window: ChatState = ChatState.new()
+    cut: u64 = 1
+}
+
+fn Shopfront.serve(mut f: Shopfront, bodies: Vec<str> = []) fails { pulse.Failure } {
+    let .Some(order) = f.window.next_order() else { return }
+    let .Some(post) = f.remote.start(order) else { return }
+    let (status, stream) = f.answer(post, bodies)?
+    f.remote.began(status)
+    let bytes: [u8] = stream
+    let at: u64 = 0
+    while at < bytes.len() {
+        let to = std.num.min<u64>(at + f.cut, bytes.len())
+        for n in f.remote.feed(bytes[at..to]) { f.window.take(n) }
+        at = to
+    }
+    for n in f.remote.ended() { f.window.take(n) }
+}
+
+fn Shopfront.answer(mut f: Shopfront, post: Post, bodies: Vec<str>) -> (u16, str) fails { pulse.Failure } {
+    let read = try pulse.AgUiInput.read(post.body)
+    let .Ok(input) = move read else { return (400, "") }
+    if post.url == "/chat/load" { return (200, pulse.AgUiStream.new(f.chat, input).load(f.chat)) }
+    if (try f.chat.take_ag_ui(input)) is .Err(e) { return (if e.stale { 409 } else { 400 }, "") }
+    let page = pulse.AgUiStream.new(f.chat, input)
+    let out = page.start()
+    let reply = shop(mut f.chat, bodies, { e => out.push(page.event(e)) })?
+    out.push(page.finish(f.chat, reply))
+    (200, out)
+}
+
+test "what the server streams, cut at every byte, is what it stored" {
+    for cut in [1u64, 2, 3, 7, 1000000] {
+        let f = Shopfront { cut }
+        assert f.window.send("Grüße, was kostet der Hut?")
+        f.serve([
+            model("Ich schaue näher hin 👀.", [("c1", "price", "{\"item\":\"hat\"}"), ("c2", "price", "{\"item\":\"scarf\"}")])
+            model("Er kostet 4 €.")
+        ])?
+        assert f.window.status is .Ready
+        assert f.window.messages[1].parts == [
+            .Text { text: "Ich schaue näher hin 👀." }
+            call("c1", "price", "{\"item\":\"hat\"}", .Done { output: "The hat costs 4." })
+            call("c2", "price", "{\"item\":\"scarf\"}", .Done { output: "The scarf costs 4." })
+            .Text { text: "Er kostet 4 €." }
+        ]
+        assert f.window.send("Danke.")
+        f.serve([model("Gern.")])?
+        assert f.window.messages.len() == 4 && f.chat.messages.len() == 6
+        assert f.window.messages[3] == shown(f.chat)[3]
+    }
+}
+
+test "an approval and a denial go back to the server" {
+    let f = Shopfront {}
+    let _ = f.window.send("Buy both.")
+    f.serve([model("", [("c1", "buy", "{\"item\":\"hat\"}"), ("c2", "buy", "{\"item\":\"moon\"}")])])?
+    assert f.window.status is .Asking
+    let asks = f.window.asking()
+    assert asks.len() == 2 && asks[0].state is .Asking(a) && a.why == "Buy hat?" && a.kind is .Approval
+    if asks[0].state is .Asking(a) { f.window.approve(a.id) }
+    if asks[1].state is .Asking(a) { f.window.deny(a.id, "Too far away.") }
+    f.serve([model("One of two.")])?
+    assert f.window.status is .Ready
+    assert f.window.messages[1].parts[0] == call("c1", "buy", "{\"item\":\"hat\"}", .Done { output: "Bought hat." })
+    assert f.window.messages[1].parts[1] == call("c2", "buy", "{\"item\":\"moon\"}", .Failed { why: "Too far away." })
+    assert f.window.messages[1].parts[2] == .Text { text: "One of two." }
+    assert shown(f.chat)[1].parts[1] == call("c2", "buy", "{\"item\":\"moon\"}", .Failed { why: "Too far away." })
+}
+
+test "a question and a call of the app are answered" {
+    let f = Shopfront {}
+    let _ = f.window.send("Which one?")
+    f.serve([model("", [("c1", "size", "{}")])])?
+    assert f.window.asking()[0].state is .Asking(a) && a.kind == .Question { schema: "" } && a.why == "Which size?"
+    if f.window.asking()[0].state is .Asking(a) { f.window.respond(a.id, "large \"L\"") }
+    f.serve([model("", [("c2", "where", "{}")])])?
+    assert f.window.asking().len() == 1 && f.window.asking()[0].id == "c2"
+    if f.window.asking()[0].state is .Asking(a) { assert a.kind is .External; f.window.respond(a.id, "Lisbon") }
+    f.serve([model("Done.")])?
+    assert f.window.status is .Ready
+    assert shown(f.chat)[1].parts == [
+        call("c1", "size", "{}", .Done { output: "Size large \"L\"." })
+        call("c2", "where", "{}", .Done { output: "Lisbon" })
+        .Text { text: "Done." }
+    ]
+}
+
+test "a page that is loaded again shows the same and can go on" {
+    let f = Shopfront {}
+    let _ = f.window.send_with("Buy this.", [pulse.File.of("image/png", [7u8]), pulse.File.at("application/pdf", "https://example.com/a.pdf")])
+    f.serve([model("Sure?", [("c1", "buy", "{\"item\":\"hat\"}"), ("c2", "where", "{}")])])?
+    let again = Shopfront { chat: f.chat.clone() }
+    again.window.load()
+    again.serve()?
+    assert again.window.status is .Asking
+    assert again.window.messages == f.window.messages
+    assert again.window.messages[0] == shown(f.chat)[0] && again.window.messages[1].parts[0..2] == shown(f.chat)[1].parts[0..2]
+    if again.window.asking()[0].state is .Asking(a) { again.window.approve(a.id) }
+    again.serve([])?
+    assert again.window.asking().len() == 1 && again.window.asking()[0].id == "c2"
+    if again.window.asking()[0].state is .Asking(a) { again.window.respond(a.id, "Lisbon") }
+    again.serve([model("Bought.")])?
+    assert again.window.status is .Ready
+    assert again.window.send("Thanks.")
+    again.serve([model("Bye.")])?
+    assert again.window.messages.len() == 4 && again.window.status is .Ready
+}
+
+test "a retry makes the reply again on the server" {
+    let f = Shopfront {}
+    let _ = f.window.send("Hi")
+    f.serve([model("One.")])?
+    f.window.retry()
+    f.serve([model("Two.")])?
+    assert f.window.messages == [said("Hi"), Message { role: .Assistant, parts: [.Text { text: "Two." }] }]
+    assert shown(f.chat) == f.window.messages
+}
+
+test "a window that shows an old state loads the chat on a retry" {
+    let f = Shopfront {}
+    let _ = f.window.send("Hi")
+    f.serve([model("One.")])?
+    f.chat.user("From another window.")
+    f.chat.messages.push(pulse.Message { role: .Assistant, parts: [.Text { text: "Hello there." }] })
+    let _ = f.window.send("Late.")
+    f.serve()?
+    assert f.window.status is .Failed { why } && why.contains("has changed")
+    f.window.retry()
+    f.serve()?
+    assert f.window.status is .Ready && f.window.messages.len() == 4 && f.window.messages == shown(f.chat)
+}
+
+fn heard_from(status: u16, stream: str) -> ChatState {
+    let s = ChatState.new()
+    let r = Remote { url: "/chat", thread: "t" }
+    let _ = s.send("Hi")
+    if s.next_order() is .Some(o) { let _ = r.start(o) }
+    r.began(status)
+    let bytes: [u8] = stream
+    for n in r.feed(bytes) { s.take(n) }
+    for n in r.ended() { s.take(n) }
+    s
+}
+
+test "a stream that breaks, fails or makes no sense says so" {
+    let begun = "data: {\"type\":\"TEXT_MESSAGE_START\",\"messageId\":\"m1\",\"role\":\"assistant\"}\n\ndata: {\"type\":\"TEXT_MESSAGE_CONTENT\",\"messageId\":\"m1\",\"delta\":\"Hal\"}\n\n"
+    let cut = heard_from(200, begun)
+    assert cut.status == .Failed { why: "The connection ended before the reply was whole." }
+    assert cut.messages[1].parts == [.Text { text: "Hal" }]
+    assert heard_from(200, "${begun}data: {\"type\":\"RUN_ERROR\",\"message\":\"Out of paper.\"}\n\n").status == .Failed { why: "Out of paper." }
+    assert heard_from(200, "${begun}data: {\"type\":\n\n").status is .Failed { why } && why.contains("cannot read")
+    assert heard_from(500, "oops").status == .Failed { why: "The server answered with status 500." }
+    assert heard_from(200, "data: {\"type\":\"RUN_FINISHED\",\"outcome\":{\"type\":\"cancelled\"},\"metadata\":{\"finishReason\":\"length\"}}\n\n").status is .Failed { why } && why.contains("too long")
+}
+
+test "a result that the server marks as failed is a failed call" {
+    let s = heard_from(200, "data: {\"type\":\"TOOL_CALL_START\",\"toolCallId\":\"c1\",\"toolCallName\":\"price\"}\n\ndata: {\"type\":\"TOOL_CALL_RESULT\",\"toolCallId\":\"c1\",\"content\":\"No.\",\"metadata\":{\"failed\":true}}\n\n")
+    assert s.messages[1].parts == [call("c1", "price", "", .Failed { why: "No." })]
+}
+
+test "events that are not known change nothing" {
+    let s = heard_from(200, "event: note\ndata: {\"type\":\"CUSTOM\",\"name\":\"mood\",\"value\":3}\n\n: ping\n\ndata: {\"type\":\"SOMETHING_NEW\",\"messageId\":[1]}\n\ndata: {\"type\":\"RUN_FINISHED\",\"threadId\":\"t\",\"runId\":\"r\"}\n\n")
+    assert s.status is .Ready && s.messages == [said("Hi")]
+}
+
+fn read_post(mut r: Remote, mut s: ChatState) -> str {
+    let small: Vec<u8> = [0u8 for _ in 0u64..4]
+    let n = r.post(mut s, mut small[0..4]).to_u64()
+    if n == 0 { return "" }
+    let room: Vec<u8> = [0u8 for _ in 0u64..n]
+    assert r.post(mut s, mut room[0..n]).to_u64() == n
+    std.text.from_utf8_lossy(room)
+}
+
+test "a page gets each request once, and news of an old one are left out" {
+    let s = ChatState.new()
+    let r = Remote { url: "/chat", thread: "t", headers: [("x-shop", "1")] }
+    assert read_post(mut r, mut s) == ""
+    let _ = s.send("Hi")
+    let first = read_post(mut r, mut s)
+    assert first.starts_with("{\"run\":1,\"url\":\"/chat\",\"headers\":{\"x-shop\":\"1\",\"content-type\":\"application/json\",\"accept\":\"text/event-stream\"},\"body\":\"")
+    assert read_post(mut r, mut s) == ""
+    s.stop()
+    let _ = s.send("Again")
+    assert read_post(mut r, mut s) == "{\"run\":2}"
+    assert read_post(mut r, mut s).starts_with("{\"run\":3,")
+    let text = "data: {\"type\":\"TEXT_MESSAGE_CONTENT\",\"messageId\":\"m1\",\"delta\":\"x\"}\n\n"
+    r.receive(mut s, 1, 200, [])
+    r.receive(mut s, 1, 0, text)
+    assert s.status is .Waiting
+    r.receive(mut s, 3, 200, [])
+    r.receive(mut s, 3, 0, text)
+    assert s.status is .Streaming
+    r.receive(mut s, 3, 2, [])
+    assert s.status is .Failed { .. }
+}

@@ -1,0 +1,107 @@
+namespace pulse
+
+@derive(Eq, Show)
+priv struct Remote { shown: str, name: str, marks: Vec<Mark> }
+
+@derive(Eq, Show)
+priv struct Mark { path: Vec<str>, header: str }
+
+@derive(Eq, Show)
+priv struct Offer { tools: Vec<ToolSpec> = [], remotes: Vec<Remote> = [], left_out: Vec<str> = [], cursors: Vec<str> = [] }
+
+priv const MOST_PAGES: u64 = 100
+
+priv fn read_offer(page: str, prefix: str, on_http: bool, mut offer: Offer) -> str fails { Failure } {
+    try {
+        let c = std.json.Cursor.new(page)
+        let list = c.field("tools")?
+        while list.next_elem()? is .Some(t) {
+            let name = t.field("name")?.as_str()?
+            let shown = fitting_name(if prefix.len() > 0 { "${prefix}_$name" } else { name })
+            let schema = t.field("inputSchema")?
+            let marks: Vec<Mark> = []
+            let wrong = schema_trouble(schema)?
+            if on_http && wrong.len() == 0 { wrong = read_marks(schema, [], mut marks)? }
+            if wrong.len() == 0 && offer.tools.any({ o => o.name == shown }) { wrong = "another tool is known as `$shown` too" }
+            if wrong.len() > 0 {
+                offer.left_out.push("$name: $wrong")
+                continue
+            }
+            offer.tools.push(ToolSpec { name: shown.clone(), description: t.str_or("description", "")?, input_schema: std.text.from_utf8_lossy(schema.raw()?) })
+            offer.remotes.push(Remote { shown, name, marks })
+        }
+        let next = label(c, "nextCursor")?
+        if next.len() == 0 { return "" }
+        if offer.cursors.contains(next) || offer.cursors.len() + 1 >= MOST_PAGES { fail mcp_unfit("its list of tools does not end") }
+        offer.cursors.push(next.clone())
+        next
+    } catch {
+        std.json.Bad { expected, .. } => fail mcp_unfit("its list of tools lacks $expected")
+        _ => ?
+    }
+}
+
+/// Every provider takes letters, digits, `_` and `-`, not first a digit or `-`, up to 128 of them.
+priv fn fitting_name(name: str) -> str {
+    let fitted: str = ""
+    for b in std.bytes.of_str(name) {
+        if (b & 192) == 128 { continue }
+        let taken = std.text.is_ascii_alnum(b) || b == '-' || b == '_'
+        if fitted.len() == 0 && (b == '-' || (b >= '0' && b <= '9')) { fitted.push("_") }
+        fitted.push(if taken { std.text.from_utf8_lossy([b]) } else { "_" })
+    }
+    if fitted.len() <= 128 { return fitted }
+    "${fitted[0..119]}_${fingerprint([name.clone()])[0..8]}"
+}
+
+priv fn schema_trouble(schema: std.json.Cursor) -> str fails { std.json.Bad } {
+    if !(schema.kind()? is .Object) { return "its schema is not an object" }
+    for word in ["oneOf", "anyOf", "allOf"] {
+        if schema.opt_field(word)? is .Some(_) { return "its schema has $word at the top, which Anthropic and OpenAI refuse" }
+    }
+    ""
+}
+
+priv fn read_marks(schema: std.json.Cursor, path: Vec<str>, mut marks: Vec<Mark>) -> str fails { std.json.Bad } {
+    let .Some(members) = schema.opt_field("properties")? else { return "" }
+    if !(members.kind()? is .Object) { return "" }
+    while members.next_field()? is .Some(f) {
+        if !(f.value.kind()? is .Object) { continue }
+        let here = path.clone()
+        here.push(f.key_str()?)
+        if f.value.opt_field("x-mcp-header")? is .Some(h) {
+            let header: str = if h.kind()? is .Str { h.as_str()? } else { "" }
+            let kind = label(f.value, "type")?
+            let token = header.len() > 0
+            for b in std.bytes.of_str(header) { if !std.text.is_ascii_alnum(b) && !"!#$%&'*+-.^_`|~".contains(std.text.from_utf8_lossy([b])) { token = false } }
+            if !token || !(kind == "string" || kind == "integer" || kind == "boolean") { return "its x-mcp-header is not valid" }
+            if marks.any({ m => std.text.ascii_lower_str(m.header) == std.text.ascii_lower_str(header) }) { return "two arguments want the header $header" }
+            marks.push(Mark { path: here.clone(), header })
+        }
+        let wrong = read_marks(f.value, here, mut marks)?
+        if wrong.len() > 0 { return wrong }
+    }
+    ""
+}
+
+priv fn marked(input: str, marks: Vec<Mark>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for m in marks {
+        let found = try { text_at(std.json.Cursor.new(input), m.path, 0)? } catch { std.json.Bad { .. } => .None }
+        if found is .Some(v) { out.push((m.header.clone(), v)) }
+    }
+    out
+}
+
+priv fn text_at(c: std.json.Cursor, path: Vec<str>, at: u64) -> Option<str> fails { std.json.Bad } {
+    if at < path.len() {
+        if !(c.kind()? is .Object) { return .None }
+        let .Some(inner) = c.opt_field(path[at])? else { return .None }
+        return text_at(inner, path, at + 1)?
+    }
+    match c.kind()? {
+        .Str => .Some(c.as_str()?)
+        .Number | .Bool => .Some(std.text.from_utf8_lossy(c.raw()?))
+        _ => .None
+    }
+}

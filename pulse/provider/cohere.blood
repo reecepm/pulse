@@ -1,0 +1,70 @@
+namespace pulse
+
+pub struct Cohere {
+    pub model: str
+    pub key: str
+    pub base_url: str = "https://api.cohere.com/v2"
+    /// A JSON object. Its members replace those that Pulse sends.
+    pub extra: str = ""
+    /// Each replaces the header of the same name that Pulse sends.
+    pub headers: Vec<(str, str)> = []
+}
+
+pub fn cohere(model: str, key: str) -> Cohere { Cohere { model: model.clone(), key: key.clone() } }
+
+impl Embedder for Cohere {
+    fn request_limits(_p: Self) -> (u64, u64) { (96, 0) }
+
+    /// Cohere has to know the purpose. `.Anything` counts as a document.
+    fn request(p: Self, texts: [str], purpose: EmbedFor, size: u64) -> http.ClientRequest fails { Failure } {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("model", p.model)
+        w.field_str("input_type", if purpose is .Query { "search_query" } else { "search_document" })
+        put_strings(mut w, "texts", texts)
+        put_strings(mut w, "embedding_types", ["float"])
+        if size > 0 { w.field_u64("output_dimension", size) }
+        with_headers(finished_post(move w, p.extra, "${p.base_url}/embed", p.key)?, p.headers)?
+    }
+
+    fn read(_p: Self, body: [u8]) -> Embedded fails { Failure } {
+        try {
+            let c = std.json.Cursor.new(body)
+            let vectors: Vec<Vec<f32>> = []
+            let list = c.field("embeddings")?.field("float")?
+            while list.next_elem()? is .Some(v) { vectors.push(floats(v)?) }
+            Embedded { vectors, usage: cohere_usage(c)? }
+        } catch { std.json.Bad { expected, .. } => fail broken("expected $expected") }
+    }
+
+    fn refused(_p: Self, status: u16, headers: http.ClientHeaders, body: [u8]) -> Failure { copied_refusal("Cohere", status, headers, body) }
+}
+
+impl Ranker for Cohere {
+    fn request(p: Self, query: str, documents: [str], most: u64) -> http.ClientRequest fails { Failure } {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("model", p.model)
+        w.field_str("query", query)
+        put_strings(mut w, "documents", documents)
+        w.field_u64("top_n", most)
+        with_headers(finished_post(move w, p.extra, "${p.base_url}/rerank", p.key)?, p.headers)?
+    }
+
+    fn read(_p: Self, body: [u8]) -> Ranking fails { Failure } {
+        try {
+            let c = std.json.Cursor.new(body)
+            Ranking { items: ranked(c.field("results")?, "relevance_score")?, usage: cohere_usage(c)? }
+        } catch { std.json.Bad { expected, .. } => fail broken("expected $expected") }
+    }
+
+    fn refused(_p: Self, status: u16, headers: http.ClientHeaders, body: [u8]) -> Failure { copied_refusal("Cohere", status, headers, body) }
+}
+
+/// Cohere bills most ranking by search and names no tokens for it.
+priv fn cohere_usage(c: std.json.Cursor) -> Usage fails { std.json.Bad } {
+    if c.opt_field("meta")? is .Some(meta) && meta.opt_field("billed_units")? is .Some(units) && units.opt_field("input_tokens")? is .Some(n) {
+        return Usage { input: n.as_f64()?.to_u64() }
+    }
+    Usage {}
+}

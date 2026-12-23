@@ -1,0 +1,77 @@
+namespace pulse
+
+/// OpenAI's strict mode refuses the whole request over one keyword or one object it does not take.
+priv fn can_be_strict(schema: std.json.Cursor) -> bool fails { std.json.Bad } {
+    label(schema, "type")? == "object" && schema.opt_field("anyOf")? is .None && strict_part(schema)?
+}
+
+priv fn strict_part(schema: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if !(schema.kind()? is .Object) { return false }
+    let known = false
+    let c = schema
+    while c.next_field()? is .Some(f) {
+        let v = f.value
+        let fits = match f.key_str()? {
+            "type" | "enum" | "const" | "$$ref" => {
+                known = true
+                true
+            }
+            "anyOf" => {
+                known = true
+                strict_each(v)?
+            }
+            "properties" | "$$defs" | "definitions" => strict_members(v)?
+            "items" => strict_part(v)?
+            "additionalProperties" => v.raw()?.eq(b"false")
+            "format" => strict_format(v.as_str()?)
+            "title" | "description" | "$$schema" | "required" => true
+            "minLength" | "maxLength" | "pattern" | "minItems" | "maxItems" => true
+            "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" | "multipleOf" => true
+            _ => false
+        }
+        if !fits { return false }
+    }
+    let types = strings_in(schema, "type")?
+    if types.contains("array") && schema.opt_field("items")? is .None { return false }
+    let object = types.contains("object") || schema.opt_field("properties")? is .Some(_)
+    known && (!object || is_closed(schema)?)
+}
+
+priv fn strict_each(list: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let c = list
+    while c.next_elem()? is .Some(e) { if !strict_part(e)? { return false } }
+    true
+}
+
+priv fn strict_members(map: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let c = map
+    while c.next_field()? is .Some(f) { if !strict_part(f.value)? { return false } }
+    true
+}
+
+priv fn is_closed(schema: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if schema.opt_field("additionalProperties")? is .None { return false }
+    let .Some(members) = schema.opt_field("properties")? else { return false }
+    let required = strings_in(schema, "required")?
+    let count: u64 = 0
+    while members.next_field()? is .Some(f) {
+        if !required.contains(f.key_str()?) { return false }
+        count += 1
+    }
+    count == required.len()
+}
+
+priv fn strict_format(name: str) -> bool {
+    match name {
+        "date-time" | "time" | "date" | "duration" | "email" | "hostname" | "ipv4" | "ipv6" | "uuid" => true
+        _ => false
+    }
+}
+
+priv fn strings_in(c: std.json.Cursor, name: str) -> Vec<str> fails { std.json.Bad } {
+    let .Some(v) = c.opt_field(name)? else { return [] }
+    if v.kind()? is .Str { return [v.as_str()?] }
+    let out: Vec<str> = []
+    while v.next_elem()? is .Some(e) { out.push(e.as_str()?) }
+    out
+}

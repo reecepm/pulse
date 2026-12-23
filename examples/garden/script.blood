@@ -1,0 +1,47 @@
+namespace garden
+
+pub const SCRIPTED: str = "Scripted answers, no model"
+
+pub fn script() -> http.ClientStubConfig {
+    http.ClientStubConfig.empty().with_chunk_size(90)
+        .with_route(line("/look", "Let me look at the soil first.", "read_soil", "{\"bed\":\"tomatoes\"}"))
+        .with_route(line("/ask", "That is dry. Ten minutes of water would bring them back.", "open_tap", "{\"bed\":\"tomatoes\",\"minutes\":10}"))
+        .with_route(line("/watered", "Done. The tomatoes had ten minutes of water. Look at them again tomorrow morning, before the sun is on the bed.", "", ""))
+        .with_route(line("/kept", "Then I leave the tap closed. The tomatoes can wait until this evening, but not until tomorrow.", "", ""))
+        .with_route(line("/more", "I only know a few lines, because no model is connected. Ask me to water the tomatoes, or start this example with ANTHROPIC_API_KEY set.", "", ""))
+}
+
+pub layer Scripted: http.Client needs { http.Client, std.sys.Clock } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        std.sys.Clock.sleep(std.time.millis(700))
+        http.Client.open(http.ClientRequest { url: "http://script${next_line(req)}", ..req.clone() })?
+    }
+    fn read_body(mut handle: http.BodyHandle, max: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        std.sys.Clock.sleep(std.time.millis(30))
+        if std.tasks.scope_cancelled() { fail http.ClientError.Request { method: .Post, url: "http://script", kind: .Cancelled } }
+        http.Client.read_body(mut handle, max)?
+    }
+    ..
+}
+
+priv fn next_line(req: http.ClientRequest) -> str {
+    let .Json { data, .. } = req.body else { return "/more" }
+    let last = data[(data.rfind("\"role\":\"user\"") ?? 0)..data.len()]
+    if last.contains("The tap of the") { "/watered" } else if last.contains("did not allow") { "/kept" } else if last.contains("% water") { "/ask" } else if last.contains("tomato") { "/look" } else { "/more" }
+}
+
+priv fn line(path: str, text: str, call: str, input: str) -> http.StubRoute {
+    let out: str = "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n"
+    out.push("data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n")
+    for word in text.split(" ") {
+        out.push("data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":${std.json.encode("$word ")}}}\n\n")
+    }
+    out.push("data: {\"type\":\"content_block_stop\",\"index\":0}\n\n")
+    if call.len() > 0 {
+        out.push("data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"call_$call\",\"name\":\"$call\",\"input\":{}}}\n\n")
+        out.push("data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":${std.json.encode(input)}}}\n\n")
+        out.push("data: {\"type\":\"content_block_stop\",\"index\":1}\n\n")
+    }
+    out.push("data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"${if call.len() > 0 { "tool_use" } else { "end_turn" }}\"},\"usage\":{\"output_tokens\":1}}\n\ndata: {\"type\":\"message_stop\"}\n\n")
+    http.StubRoute.text(.Post, .Exact(path.clone()), 200, out)
+}

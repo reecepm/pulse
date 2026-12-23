@@ -1,0 +1,161 @@
+namespace pulse
+
+struct ReactorFate { status: u16 = 0, parts: Vec<str> = [], end: str = "" }
+
+fn reactor_fates(count: u64) -> Vec<ReactorFate> needs { Wire } fails { Failure } {
+    let out = [ReactorFate {} for _ in 0..count]
+    let open = count
+    while open > 0 {
+        for (tag, heard) in Wire.hear(1000)? {
+            match heard {
+                .Began { status, .. } => out[tag].status = status
+                .Bytes(data) => out[tag].parts.push(std.text.from_utf8_lossy(data))
+                .Ended => { out[tag].end = "done"; open -= 1 }
+                .Lost(e) => { out[tag].end = e.describe(); open -= 1 }
+            }
+        }
+    }
+    out
+}
+
+fn reactor_fate(req: http.ClientRequest) -> ReactorFate needs { Wire } fails { Failure } {
+    Wire.send(0, req.clone())
+    reactor_fates(1)?[0].clone()
+}
+
+fn reactor_config() -> http.ClientReactorConfig { http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true) }
+
+fn reactor_listener() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 64 })?
+}
+
+fn reactor_url(at: std.os.Fd, path: str) -> str needs { std.sys.Net } fails { std.sys.IoError } { "http://127.0.0.1:${std.sys.Net.local_port(at)?}$path" }
+
+fn reactor_heard(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Net.recv_upto(fd, mut got, 4096) ?? 0
+        let text = got.to_str() ?? ""
+        if n == 0 || std.text.contains(text, "\r\n\r\n") { break text }
+    }
+}
+
+fn reactor_serve(at: std.os.Fd, parts: Vec<Vec<str>>, silent: bool) needs { std.sys.Net, std.sys.Clock } {
+    let fd = std.sys.Net.accept(at) ?? return
+    for answer in parts {
+        let _ = reactor_heard(fd)
+        for part in answer {
+            let _ = try std.sys.Net.send(fd, part)
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+    }
+    let rest = std.bytes.Bytes.new()
+    while silent && (std.sys.Net.recv_upto(fd, mut rest, 4096) ?? 0) > 0 {}
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn reactor_serve_together(at: std.os.Fd, count: u64) needs { std.sys.Net } {
+    let open = Vec.new_linear<std.os.Fd>()
+    for _ in 0..count {
+        let came = try std.sys.Net.accept(at)
+        if move came is .Ok(fd) { open.push_linear(move fd) }
+    }
+    Vec.drain_with(move open, { move fd =>
+        let path = reactor_heard(fd).split(" ")[1].clone()
+        let _ = try std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nContent-Length: ${path.len()}\r\n\r\n$path")
+        std.sys.Net.close_quiet(move fd)
+    })
+}
+
+test "the reactor keeps many requests open at once on one thread" {
+    provide { std.sys.Host, http.LiteralLookup, Wire.Reactor(reactor_config()), std.tasks.PoolTasks } {
+        let l = reactor_listener()?
+        defer std.sys.Net.close_quiet(move l)
+        let base = reactor_url(l, "")?
+        for i in 0..50 { Wire.send(i, http.ClientRequest.get("$base/$i")) }
+        let (got, _) = all { reactor_fates(50)?, reactor_serve_together(l, 50) }
+        for i in 0..50 { assert got[i].status == 200 && std.text.join(got[i].parts, "") == "/$i" && got[i].end == "done" }
+    }
+}
+
+test "the reactor hears a stream as it is written, and uses its connection again" {
+    provide { std.sys.Host, http.LiteralLookup, Wire.Reactor(reactor_config()), std.tasks.PoolTasks } {
+        let l = reactor_listener()?
+        defer std.sys.Net.close_quiet(move l)
+        let req = http.ClientRequest.post(reactor_url(l, "/")?).with_json_body("{}")
+        let ((first, second), _) = all {
+            (reactor_fate(req)?, reactor_fate(req)?),
+            reactor_serve(l, [["HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\none", "two"], ["HTTP/1.1 429 Slow Down\r\nContent-Length: 2\r\n\r\nno"]], false),
+        }
+        assert first.status == 200 && first.parts == ["one", "two"] && first.end == "done"
+        assert second.status == 429 && second.parts == ["no"] && second.end == "done"
+    }
+}
+
+test "the reactor gives up a server that stays silent, and says in which phase" {
+    provide { std.sys.Host, http.LiteralLookup, Wire.Reactor(reactor_config()), std.tasks.PoolTasks } {
+        let l = reactor_listener()?
+        defer std.sys.Net.close_quiet(move l)
+        let limits = http.ClientTimeout { connect_ms: 5000, headers_ms: 300, idle_ms: 200, total_ms: 0 }
+        let req = http.ClientRequest.get(reactor_url(l, "/")?).with_timeout(limits)
+        let (mute, _) = all { reactor_fate(req)?, reactor_serve(l, [], true) }
+        assert mute.status == 0 && mute.end == "GET ${req.url}: timed out during headers"
+        let (stuck, _) = all { reactor_fate(req)?, reactor_serve(l, [["HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\none"]], true) }
+        assert stuck.status == 200 && stuck.parts == ["one"] && stuck.end == "GET ${req.url}: timed out during idle"
+    }
+}
+
+test "the reactor carries a big body" {
+    provide { std.sys.Host, http.LiteralLookup, Wire.Reactor(reactor_config()), std.tasks.PoolTasks } {
+        let l = reactor_listener()?
+        defer std.sys.Net.close_quiet(move l)
+        let big = std.text.repeat("0123456789abcdef", 200000)
+        let req = http.ClientRequest.get(reactor_url(l, "/")?)
+        let (got, _) = all { reactor_fate(req)?, reactor_serve(l, [["HTTP/1.1 200 OK\r\nContent-Length: ${big.len()}\r\n\r\n$big"]], false) }
+        assert got.end == "done" && std.text.join(got.parts, "") == big
+    }
+}
+
+test "the reactor loses each request that cannot be sent under its own tag" {
+    provide { std.sys.Host, http.LiteralLookup, Wire.Reactor(reactor_config()) } {
+        for i in 0..5 { Wire.send(i, http.ClientRequest.get("http://127.0.0.1:1/$i")) }
+        Wire.send(5, http.ClientRequest.get("nonsense"))
+        let got = reactor_fates(6)?
+        for i in 0..5 { assert got[i].end.starts_with("GET http://127.0.0.1:1/$i: connect: ") }
+        assert std.text.contains(got[5].end, "invalid url")
+    }
+}
+
+test "the reactor keeps apart requests that the system refuses at once" {
+    provide { std.sys.Host, http.LiteralLookup, Wire.Reactor(reactor_config()) } {
+        for i in 0..3 { Wire.send(i, http.ClientRequest.get("http://255.255.255.255/$i")) }
+        let got = reactor_fates(3)?
+        for i in 0..3 { assert got[i].end.starts_with("GET http://255.255.255.255/$i: ") }
+    }
+}
+
+fn fate_after_a_drop(first: http.ClientRequest, second: http.ClientRequest) -> ReactorFate needs { Wire } fails { Failure } {
+    Wire.send(0, first.clone())
+    let heard: u64 = 0
+    while heard < 2 { heard += Wire.hear(1000)?.len() }
+    Wire.drop(0)
+    Wire.drop(7)
+    reactor_fate(second)?
+}
+
+test "the reactor says nothing more about a request that was dropped" {
+    provide { std.sys.Host, http.LiteralLookup, Wire.Reactor(reactor_config()), std.tasks.PoolTasks } {
+        let l = reactor_listener()?
+        defer std.sys.Net.close_quiet(move l)
+        let other = reactor_listener()?
+        defer std.sys.Net.close_quiet(move other)
+        let first = http.ClientRequest.get(reactor_url(l, "/")?)
+        let second = http.ClientRequest.get(reactor_url(other, "/")?)
+        let (got, _, _) = all {
+            fate_after_a_drop(first, second)?,
+            reactor_serve(l, [["HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\none"]], true),
+            reactor_serve(other, [["HTTP/1.1 201 Created\r\nContent-Length: 3\r\n\r\ntwo"]], false),
+        }
+        assert got.status == 201 && got.parts == ["two"] && got.end == "done"
+    }
+}

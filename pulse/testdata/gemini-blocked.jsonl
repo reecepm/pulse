@@ -1,0 +1,3 @@
+{"event_type":"interaction.created","interaction":{"id":"int_04test","object":"interaction","model":"gemini-test","status":"in_progress"}}
+{"event_type":"interaction.status_update","interaction_id":"int_04test","status":"in_progress"}
+{"event_type":"error","error":{"code":"prohibited_content","message":"The prompt asks for prohibited content."}}

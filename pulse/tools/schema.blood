@@ -1,0 +1,240 @@
+namespace pulse
+
+/// `@derive(std.Json, pulse.Schema)` writes it for a struct or a fieldless enum. The doc comments
+/// of fields become the descriptions the model reads. Asking for the schema of a recursive type
+/// overflows the stack.
+@deriver(pulse.derive_schema, uses: [pulse.internal.schema_field, pulse.internal.schema_open, pulse.internal.schema_close, pulse.internal.schema_enum, pulse.internal.schema_option])
+pub trait Schema {
+    /// Appends this type's schema object to `out`, with `about` as its `description`.
+    fn write_schema(about: str, mut out: std.bytes.Bytes)
+    /// Whether an object member of this type may be left out.
+    fn optional() -> bool
+    /// Only a fieldless enum has any.
+    fn options(mut out: Vec<Named>)
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Named { pub name: str, pub about: str = "" }
+
+pub fn schema_of<T: Schema>() -> str {
+    let out = std.bytes.Bytes.new()
+    Schema.write_schema<T>("", mut out)
+    out.to_str() ?? ""
+}
+
+/// A model answers only with an object, so anything else is asked for as the member `value` of one.
+priv fn answer_schema<T: Schema>() -> str {
+    let schema = schema_of<T>()
+    if is_object_schema(schema) { return schema }
+    "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"value\":$schema},\"required\":[\"value\"]}"
+}
+
+priv fn is_object_schema(schema: str) -> bool { schema.starts_with("{\"type\":\"object\"") }
+
+priv fn read_answer<T: std.Json + Schema>(text: str) -> T fails { std.json.Bad } {
+    if is_object_schema(schema_of<T>()) { return std.json.decode<T>(text)? }
+    std.json.decode<T>(std.text.from_utf8_lossy(std.json.Cursor.new(text).field("value")?.raw()?))?
+}
+
+priv fn put_scalar(kind: str, about: str, mut out: std.bytes.Bytes) {
+    out.push_str("{\"type\":\"")
+    out.push_str(kind)
+    out.push_str("\"")
+    put_about(about, mut out)
+    out.push_str("}")
+}
+
+priv fn put_about(about: str, mut out: std.bytes.Bytes) {
+    if about.len() > 0 {
+        out.push_str(",\"description\":")
+        std.json.push_str(mut out, about)
+    }
+}
+
+impl Schema for str {
+    fn write_schema(about: str, mut out: std.bytes.Bytes) { put_scalar("string", about, mut out) }
+    fn optional() -> bool { false }
+    fn options(mut _out: Vec<Named>) {}
+}
+
+impl Schema for bool {
+    fn write_schema(about: str, mut out: std.bytes.Bytes) { put_scalar("boolean", about, mut out) }
+    fn optional() -> bool { false }
+    fn options(mut _out: Vec<Named>) {}
+}
+
+impl Schema for f64 {
+    fn write_schema(about: str, mut out: std.bytes.Bytes) { put_scalar("number", about, mut out) }
+    fn optional() -> bool { false }
+    fn options(mut _out: Vec<Named>) {}
+}
+
+impl Schema for i64 {
+    fn write_schema(about: str, mut out: std.bytes.Bytes) { put_scalar("integer", about, mut out) }
+    fn optional() -> bool { false }
+    fn options(mut _out: Vec<Named>) {}
+}
+
+impl Schema for u64 {
+    fn write_schema(about: str, mut out: std.bytes.Bytes) { put_scalar("integer", about, mut out) }
+    fn optional() -> bool { false }
+    fn options(mut _out: Vec<Named>) {}
+}
+
+impl Schema for f32 {
+    fn write_schema(about: str, mut out: std.bytes.Bytes) { put_scalar("number", about, mut out) }
+    fn optional() -> bool { false }
+    fn options(mut _out: Vec<Named>) {}
+}
+
+impl Schema for i32 {
+    fn write_schema(about: str, mut out: std.bytes.Bytes) { put_scalar("integer", about, mut out) }
+    fn optional() -> bool { false }
+    fn options(mut _out: Vec<Named>) {}
+}
+
+impl Schema for u32 {
+    fn write_schema(about: str, mut out: std.bytes.Bytes) { put_scalar("integer", about, mut out) }
+    fn optional() -> bool { false }
+    fn options(mut _out: Vec<Named>) {}
+}
+
+impl Schema for i16 {
+    fn write_schema(about: str, mut out: std.bytes.Bytes) { put_scalar("integer", about, mut out) }
+    fn optional() -> bool { false }
+    fn options(mut _out: Vec<Named>) {}
+}
+
+impl Schema for u16 {
+    fn write_schema(about: str, mut out: std.bytes.Bytes) { put_scalar("integer", about, mut out) }
+    fn optional() -> bool { false }
+    fn options(mut _out: Vec<Named>) {}
+}
+
+impl Schema for i8 {
+    fn write_schema(about: str, mut out: std.bytes.Bytes) { put_scalar("integer", about, mut out) }
+    fn optional() -> bool { false }
+    fn options(mut _out: Vec<Named>) {}
+}
+
+impl Schema for u8 {
+    fn write_schema(about: str, mut out: std.bytes.Bytes) { put_scalar("integer", about, mut out) }
+    fn optional() -> bool { false }
+    fn options(mut _out: Vec<Named>) {}
+}
+
+impl<T: Schema> Schema for Option<T> {
+    fn write_schema(about: str, mut out: std.bytes.Bytes) { Schema.write_schema<T>(about, mut out) }
+    fn optional() -> bool { true }
+    fn options(mut out: Vec<Named>) { Schema.options<T>(mut out) }
+}
+
+impl<T: Schema> Schema for Vec<T> {
+    fn write_schema(about: str, mut out: std.bytes.Bytes) {
+        out.push_str("{\"type\":\"array\"")
+        put_about(about, mut out)
+        out.push_str(",\"items\":")
+        Schema.write_schema<T>("", mut out)
+        out.push_str("}")
+    }
+    fn optional() -> bool { false }
+    fn options(mut _out: Vec<Named>) {}
+}
+
+pub fn pulse.internal.schema_open(about: str, mut out: std.bytes.Bytes) {
+    out.push_str("{\"type\":\"object\"")
+    put_about(about, mut out)
+    out.push_str(",\"additionalProperties\":false,\"properties\":{")
+}
+
+pub fn pulse.internal.schema_field<T: Schema>(name: str, about: str, has_default: bool, mut required: str, mut out: std.bytes.Bytes) {
+    if out.view_of()[out.len() - 1] != '{' { out.push_str(",") }
+    std.json.push_str(mut out, name)
+    out.push_str(":")
+    Schema.write_schema<T>(about, mut out)
+    if !has_default && !Schema.optional<T>() {
+        if required.len() > 0 { required.push(",") }
+        required.push("\"")
+        required.push(name)
+        required.push("\"")
+    }
+}
+
+pub fn pulse.internal.schema_close(required: str, mut out: std.bytes.Bytes) {
+    out.push_str("},\"required\":[")
+    out.push_str(required)
+    out.push_str("]}")
+}
+
+pub fn pulse.internal.schema_enum(names: str, about: str, mut out: std.bytes.Bytes) {
+    out.push_str("{\"type\":\"string\",\"enum\":[")
+    out.push_str(names)
+    out.push_str("]")
+    put_about(about, mut out)
+    out.push_str("}")
+}
+
+pub fn pulse.internal.schema_option(name: str, about: str, mut out: Vec<Named>) { out.push(Named { name: name.clone(), about: about.clone() }) }
+
+priv fn object_stmts(mut b: std.meta.Builder, s: std.meta.Schema, fields: Vec<std.meta.Field>, about: std.meta.Expr, out: std.meta.Expr) -> std.meta.Expr fails { std.meta.Refused } {
+    let open = std.meta.declared_use(s, "pulse.internal.schema_open")?
+    let field = std.meta.declared_use(s, "pulse.internal.schema_field")?
+    let close = std.meta.declared_use(s, "pulse.internal.schema_close")?
+    let stmts: Vec<std.meta.Expr> = [quote { $open($about, mut $out) }]
+    let required = std.meta.local(mut b, "required")
+    for f in fields {
+        let name = f.name.clone()
+        let doc = f.doc.trim()
+        let has_default = !(f.default is .Required)
+        stmts.push(quote { $field::<$(f.ty)>($name, $doc, $has_default, mut $required, mut $out) })
+    }
+    stmts.push(quote { $close($required, mut $out) })
+    let body = std.meta.block_stmts(mut b, stmts)
+    let empty = std.meta.str_lit(mut b, "")
+    let str_ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+    std.meta.let_expr(mut b, "required", str_ty, empty, body)
+}
+
+priv fn schema_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let about = std.meta.param(mut b, 0)
+    let out = std.meta.param(mut b, 1)
+    let options: Vec<std.meta.Expr> = []
+    let list = std.meta.param(mut b, 0)
+    let option = std.meta.declared_use(s, "pulse.internal.schema_option")?
+    let body = match std.meta.def_info(s, s.target).shape {
+        .Struct { linear: false, fields } => object_stmts(mut b, s, fields, about, out)?
+        .Enum { linear: false, variants } => {
+            let names: str = ""
+            for v in variants {
+                if v.fields.len() != 0 {
+                    fail std.meta.Refused { field: v.name.clone(), reason: "pulse.Schema supports fieldless enums; use pulse.Tools for an enum of tool calls" }
+                }
+                if names.len() > 0 { names.push(",") }
+                names.push("\"")
+                names.push(v.name)
+                names.push("\"")
+                let name = v.name.clone()
+                let doc = v.doc.trim()
+                options.push(quote { $option($name, $doc, mut $list) })
+            }
+            let put = std.meta.declared_use(s, "pulse.internal.schema_enum")?
+            quote { $put($names, $about, mut $out) }
+        }
+        _ => fail std.meta.Refused { field: "", reason: "pulse.Schema derives on a struct or a fieldless enum" }
+    }
+    let never = std.meta.bool_lit(mut b, false)
+    let listed = std.meta.block_stmts(mut b, options)
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "write_schema", overflow: .Default, body },
+        std.meta.ImplFn { name: "optional", overflow: .Default, body: never },
+        std.meta.ImplFn { name: "options", overflow: .Default, body: listed },
+    ])
+}
+
+@budget(max_steps: 4000000)
+pub fn derive_schema(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { schema_plan(s)? } catch {
+        std.meta.Refused { field, reason } => .Refuse { field, reason }
+    }
+}

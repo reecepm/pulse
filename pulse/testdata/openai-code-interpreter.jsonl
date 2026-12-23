@@ -1,0 +1,18 @@
+{"type":"response.created","sequence_number":0,"response":{"id":"resp_08test","object":"response","status":"in_progress","model":"gpt-6.3-astra"}}
+{"type":"response.in_progress","sequence_number":1,"response":{"id":"resp_08test","object":"response","status":"in_progress","model":"gpt-6.3-astra"}}
+{"type":"response.output_item.added","sequence_number":2,"output_index":0,"item":{"id":"ci_08test","type":"code_interpreter_call","container_id":"cntr_08test","status":"in_progress","code":"","outputs":null}}
+{"type":"response.code_interpreter_call.in_progress","sequence_number":3,"item_id":"ci_08test","output_index":0}
+{"type":"response.code_interpreter_call_code.delta","sequence_number":4,"item_id":"ci_08test","output_index":0,"delta":"print(17"}
+{"type":"response.code_interpreter_call_code.delta","sequence_number":5,"item_id":"ci_08test","output_index":0,"delta":" * 23)"}
+{"type":"response.code_interpreter_call_code.done","sequence_number":6,"item_id":"ci_08test","output_index":0,"code":"print(17 * 23)"}
+{"type":"response.code_interpreter_call.interpreting","sequence_number":7,"item_id":"ci_08test","output_index":0}
+{"type":"response.code_interpreter_call.completed","sequence_number":8,"item_id":"ci_08test","output_index":0}
+{"type":"response.output_item.done","sequence_number":9,"output_index":0,"item":{"id":"ci_08test","type":"code_interpreter_call","container_id":"cntr_08test","status":"completed","code":"print(17 * 23)","outputs":null}}
+{"type":"response.output_item.added","sequence_number":10,"output_index":1,"item":{"id":"msg_08test","type":"message","role":"assistant","status":"in_progress","content":[]}}
+{"type":"response.content_part.added","sequence_number":11,"item_id":"msg_08test","output_index":1,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}
+{"type":"response.output_text.delta","sequence_number":12,"item_id":"msg_08test","output_index":1,"content_index":0,"delta":"17 times 23 "}
+{"type":"response.output_text.delta","sequence_number":13,"item_id":"msg_08test","output_index":1,"content_index":0,"delta":"is 391."}
+{"type":"response.output_text.done","sequence_number":14,"item_id":"msg_08test","output_index":1,"content_index":0,"text":"17 times 23 is 391."}
+{"type":"response.content_part.done","sequence_number":15,"item_id":"msg_08test","output_index":1,"content_index":0,"part":{"type":"output_text","text":"17 times 23 is 391.","annotations":[]}}
+{"type":"response.output_item.done","sequence_number":16,"output_index":1,"item":{"id":"msg_08test","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"17 times 23 is 391.","annotations":[]}]}}
+{"type":"response.completed","sequence_number":17,"response":{"id":"resp_08test","object":"response","status":"completed","model":"gpt-6.3-astra","usage":{"input_tokens":98,"input_tokens_details":{"cached_tokens":0},"output_tokens":31,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":129}}}

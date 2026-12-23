@@ -1,0 +1,78 @@
+///     API_KEY=... blood run check.main -- openai gpt-6.3-astra
+///
+/// It costs a few cents at most. With BASE_URL set it talks to that server instead.
+namespace check
+
+@derive(std.Json, pulse.Tools)
+enum Kit {
+    /// Looks up a secret number by the name of its owner.
+    SecretNumber { owner: str }
+}
+
+@derive(std.Json, pulse.Schema)
+struct City {
+    name: str
+    /// Whether it is the capital of its country.
+    capital: bool
+}
+
+fn say(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$text\n") }
+
+fn check<M: pulse.Provider + std.Clone>(model: M) needs { http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { pulse.Failure } {
+    say("text:   ${pulse.text(model, "Say only the word ready.")?}")
+    let city: City = pulse.object(model, "Paris, France.")?
+    say("object: ${std.json.encode(city)}")
+    let chat = pulse.Chat.new()
+    chat.user("Look up the secret numbers of Ada and of Grace, both at once. Then look up the number of the person whose name is the word for their sum in lower case. Tell me that last number.")
+    let agent = pulse.Agent { model: model.clone(), max_steps: 6 }
+    let reply = pulse.run_parallel(agent, mut chat, { e => if e is .CallInput { delta, .. } { std.sys.Stdio.eprintln(delta) } }, |call: Kit, _: pulse.ToolCall| -> Result<str, pulse.ToolError> { match call {
+        .SecretNumber { owner } => match owner {
+            "Ada" => .Ok("3")
+            "Grace" => .Ok("4")
+            "seven" => .Ok("90125")
+            _ => .Err(pulse.ToolError { message: "Nobody is called $owner." })
+        }
+    } })?
+    say("agent:  ${reply.text}")
+    say("        ${if reply.text.contains("90125") { "right" } else { "WRONG" }}, ${reply.steps} steps, ${std.json.encode(reply.usage)}")
+    chat.user("Which two numbers did you add?")
+    let again = pulse.run(agent, mut chat, { _ => () }, { (_: Kit, _: pulse.ToolCall) -> Result<str, pulse.ToolError> => .Err(pulse.ToolError { message: "Closed." }) })?
+    say("memory: ${again.text}")
+}
+
+fn choose(kind: str, model: str, key: str, url: str) needs { http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { pulse.Failure } {
+    match kind {
+        "anthropic" => { let m = pulse.anthropic(model, key); if url != "" { m.base_url = url.clone() }; check(m)? }
+        "openai" | "xai" => {
+            let m = if kind == "xai" { pulse.xai(model, key) } else { pulse.openai(model, key) }
+            if url != "" { m.base_url = url.clone() }
+            check(m)?
+        }
+        "gemini" => { let m = pulse.gemini(model, key); if url != "" { m.base_url = url.clone() }; check(m)? }
+        _ => {
+            let m = match kind {
+                "openrouter" => pulse.openrouter(model, key)
+                "deepseek" => pulse.deepseek(model, key)
+                "groq" => pulse.groq(model, key)
+                "mistral" => pulse.mistral(model, key)
+                "together" => pulse.together(model, key)
+                "fireworks" => pulse.fireworks(model, key)
+                "cerebras" => pulse.cerebras(model, key)
+                _ => { std.sys.Stdio.eprintln("There is no provider named $kind."); return }
+            }
+            if url != "" { m.base_url = url.clone() }
+            check(m)?
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() != 2 { std.sys.Stdio.eprintln("usage: API_KEY=... check PROVIDER MODEL"); return 2 }
+    let url = std.sys.Env.var("BASE_URL") ?? ""
+    provide { pulse.curl.Curl, pulse.curl.Client.Curl(pulse.curl.Config {}), std.tasks.PoolTasks } {
+        try { choose(args[0], args[1], std.sys.Env.var("API_KEY") ?? "", url)?; 0 } catch {
+            f => { std.sys.Stdio.eprintln("${f.kind} ${f.status} ${f.code}: ${f.message}"); 1 }
+        }
+    }
+}

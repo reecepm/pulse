@@ -1,0 +1,6 @@
+.blood/
+*.o
+*.bun-build
+node_modules/
+/bench/bin/
+__pycache__/

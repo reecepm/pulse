@@ -1,0 +1,251 @@
+namespace pulse
+
+fn ag_body(messages: str, more: str = "") -> str { "{\"threadId\":\"trip\",\"runId\":\"run-1\",\"state\":{},\"messages\":[$messages],\"context\":[]$more}" }
+
+fn ag_says(text: str) -> str { "{\"id\":\"p1\",\"role\":\"user\",\"content\":\"$text\"}" }
+
+fn ag_resume(hold: str, status: str, payload: str) -> str { ag_body("", ",\"resume\":[{\"interruptId\":\"$hold\",\"status\":\"$status\",\"payload\":$payload}]") }
+
+fn ag_turn(mut chat: Chat, body: str, bodies: Vec<str>) -> Vec<str> fails { BadPost, Failure } {
+    let input = AgUiInput.read(body)?
+    chat.take_ag_ui(input)?
+    let page = AgUiStream.new(chat, input)
+    let out = page.start()
+    let reply = trip(mut chat, bodies, { e => out.push(page.event(e)) })?
+    out.push(page.finish(chat, reply))
+    sent_events(out)
+}
+
+fn ag_post(mut chat: Chat, body: str) fails { BadPost } { chat.take_ag_ui(AgUiInput.read(body)?)? }
+
+fn ag_refusal(chat: Chat, body: str) -> Option<BadPost> {
+    let copy = chat.clone()
+    let went = try ag_post(mut copy, body)
+    if copy == chat { went.err() } else { .None }
+}
+
+fn ag_page() -> AgUiStream fails { BadPost } { AgUiStream.new(Chat.new(), AgUiInput.read(ag_body(""))?) }
+
+const AG_STARTED: str = r#"{"type":"RUN_STARTED","threadId":"trip","runId":"run-1","protocolVersion":"1.0"}"#
+
+fn ag_ended(outcome: str, word: str) -> str { "{\"type\":\"RUN_FINISHED\",\"threadId\":\"trip\",\"runId\":\"run-1\",\"outcome\":$outcome,\"metadata\":{\"finishReason\":\"$word\"}}" }
+
+test "AG-UI: text and reasoning are messages of one step" {
+    let chat = Chat.new()
+    let input = AgUiInput.read(ag_body(ag_says("Hi")))?
+    assert input.thread == "trip" && input.run == "run-1"
+    chat.take_ag_ui(input)?
+    let page = AgUiStream.new(chat, input)
+    let out = page.start()
+    let events: Vec<Event> = [
+        .Reasoning { part: 0, delta: "Let me " }
+        .Reasoning { part: 0, delta: "think." }
+        .Text { part: 1, delta: "Hello." }
+        .Source { part: 1, source: Source { url: "https://example.com/a", title: "A" } }
+        .Text { part: 2, delta: " Bye." }
+        .StepEnd { finish: .Stop, usage: Usage {} }
+    ]
+    for e in events { out.push(page.event(e)) }
+    out.push(page.finish(chat, Reply { text: "Bye.", finish: .Stop, usage: Usage {}, wasted: Usage {}, steps: 1 }))
+    assert sent_events(out) == [
+        AG_STARTED,
+        r#"{"type":"STEP_STARTED","stepName":"step-1"}"#,
+        r#"{"type":"REASONING_START","messageId":"m1-thought-1"}"#,
+        r#"{"type":"REASONING_MESSAGE_START","messageId":"m1-thought-1","role":"reasoning"}"#,
+        r#"{"type":"REASONING_MESSAGE_CONTENT","messageId":"m1-thought-1","delta":"Let me "}"#,
+        r#"{"type":"REASONING_MESSAGE_CONTENT","messageId":"m1-thought-1","delta":"think."}"#,
+        r#"{"type":"REASONING_MESSAGE_END","messageId":"m1-thought-1"}"#,
+        r#"{"type":"REASONING_END","messageId":"m1-thought-1"}"#,
+        r#"{"type":"TEXT_MESSAGE_START","messageId":"m1","role":"assistant"}"#,
+        r#"{"type":"TEXT_MESSAGE_CONTENT","messageId":"m1","delta":"Hello."}"#,
+        r#"{"type":"TEXT_MESSAGE_CONTENT","messageId":"m1","delta":" Bye."}"#,
+        r#"{"type":"TEXT_MESSAGE_END","messageId":"m1","metadata":{"sources":[{"url":"https://example.com/a","title":"A","quote":""}]}}"#,
+        r#"{"type":"STEP_FINISHED","stepName":"step-1"}"#,
+        ag_ended(r#"{"type":"success"}"#, "stop"),
+    ]
+}
+
+test "AG-UI: calls and results, and a page that is loaded again sees the same ids" {
+    let chat = Chat.new()
+    let got = ag_turn(mut chat, ag_body(ag_says("Go.")), [asks_for([("t1", "forecast", r#"{"city":"Porto"}"#), ("t2", "forecast", r#"{"city":"Atlantis"}"#)]), says("Done.")])?
+    assert got == [
+        AG_STARTED,
+        r#"{"type":"STEP_STARTED","stepName":"step-1"}"#,
+        r#"{"type":"TOOL_CALL_START","toolCallId":"t1","toolCallName":"forecast","parentMessageId":"m1"}"#,
+        r#"{"type":"TOOL_CALL_ARGS","toolCallId":"t1","delta":"{\"city\":\"Porto\"}"}"#,
+        r#"{"type":"TOOL_CALL_START","toolCallId":"t2","toolCallName":"forecast","parentMessageId":"m1"}"#,
+        r#"{"type":"TOOL_CALL_ARGS","toolCallId":"t2","delta":"{\"city\":\"Atlantis\"}"}"#,
+        r#"{"type":"TOOL_CALL_END","toolCallId":"t1"}"#,
+        r#"{"type":"TOOL_CALL_END","toolCallId":"t2"}"#,
+        r#"{"type":"STEP_FINISHED","stepName":"step-1"}"#,
+        r#"{"type":"TOOL_CALL_RESULT","messageId":"result-t1","toolCallId":"t1","content":"Sun in Porto"}"#,
+        r#"{"type":"TOOL_CALL_RESULT","messageId":"result-t2","toolCallId":"t2","content":"No such city.","metadata":{"failed":true}}"#,
+        r#"{"type":"STEP_STARTED","stepName":"step-2"}"#,
+        r#"{"type":"TEXT_MESSAGE_START","messageId":"m1-2","role":"assistant"}"#,
+        r#"{"type":"TEXT_MESSAGE_CONTENT","messageId":"m1-2","delta":"Done."}"#,
+        r#"{"type":"TEXT_MESSAGE_END","messageId":"m1-2"}"#,
+        r#"{"type":"STEP_FINISHED","stepName":"step-2"}"#,
+        ag_ended(r#"{"type":"success"}"#, "stop"),
+    ]
+    let messages: str = r#"[{"id":"m0","role":"user","content":"Go."},{"id":"m1","role":"assistant","toolCalls":[{"id":"t1","type":"function","function":{"name":"forecast","arguments":"{\"city\":\"Porto\"}"}},{"id":"t2","type":"function","function":{"name":"forecast","arguments":"{\"city\":\"Atlantis\"}"}}]},{"id":"result-t1","role":"tool","toolCallId":"t1","content":"Sun in Porto"},{"id":"result-t2","role":"tool","toolCallId":"t2","content":"No such city.","error":"No such city."},{"id":"m1-2","role":"assistant","content":"Done."}]"#
+    assert chat.ag_ui_messages() == messages
+    let page = AgUiStream.new(chat, AgUiInput.read(ag_body(""))?)
+    assert sent_events(page.load(chat)) == [AG_STARTED, "{\"type\":\"MESSAGES_SNAPSHOT\",\"messages\":$messages}", ag_ended(r#"{"type":"success"}"#, "stop")]
+}
+
+test "AG-UI: the arguments of two calls that arrive in turns stay apart, and none are an empty object" {
+    let page = ag_page()?
+    let out: str = ""
+    let events: Vec<Event> = [
+        .CallStart { part: 1, id: "t1", name: "forecast" }
+        .CallStart { part: 2, id: "t2", name: "day" }
+        .CallInput { part: 1, delta: "{\"city\":" }
+        .CallInput { part: 1, delta: "\"Rome\"}" }
+        .StepEnd { finish: .ToolCalls, usage: Usage {} }
+    ]
+    for e in events { out.push(page.event(e)) }
+    assert sent_events(out)[3..8] == [
+        r#"{"type":"TOOL_CALL_ARGS","toolCallId":"t1","delta":"{\"city\":"}"#,
+        r#"{"type":"TOOL_CALL_ARGS","toolCallId":"t1","delta":"\"Rome\"}"}"#,
+        r#"{"type":"TOOL_CALL_END","toolCallId":"t1"}"#,
+        r#"{"type":"TOOL_CALL_ARGS","toolCallId":"t2","delta":"{}"}"#,
+        r#"{"type":"TOOL_CALL_END","toolCallId":"t2"}"#,
+    ]
+}
+
+test "AG-UI: a call that needs the user interrupts the run, and runs once they agree, once" {
+    let chat = Chat.new()
+    let got = ag_turn(mut chat, ag_body(ag_says("Go.")), [calls("t1", "reserve", r#"{"room":"12"}"#)])?
+    let hold = chat.asking()[0].id.clone()
+    let waits = ag_ended("{\"type\":\"interrupt\",\"interrupts\":[{\"id\":\"$hold\",\"reason\":\"tool_call\",\"message\":\"Reserve 12?\",\"toolCallId\":\"t1\",\"responseSchema\":${r#"{"type":"object","properties":{"approved":{"type":"boolean"},"reason":{"type":"string"}},"required":["approved"]}"#}}]}", "tool-calls")
+    assert got[got.len() - 1] == waits
+    assert sent_events(AgUiStream.new(chat, AgUiInput.read(ag_body(""))?).load(chat))[2] == waits
+    let yes = ag_resume(hold, "resolved", r#"{"approved":true}"#)
+    let after = ag_turn(mut chat, yes, [says("Done.")])?
+    assert after[1] == r#"{"type":"TOOL_CALL_RESULT","messageId":"result-t1","toolCallId":"t1","content":"Reserved 12."}"#
+    assert after[3] == r#"{"type":"TEXT_MESSAGE_START","messageId":"m1-2","role":"assistant"}"#
+    assert ag_refusal(chat, yes) is .Some(BadPost { stale: true, .. })
+}
+
+test "AG-UI: an interrupt can be denied, or cancelled with a new message" {
+    let chat = trip_chat([calls("t1", "reserve", r#"{"room":"12"}"#)])?
+    let hold = chat.asking()[0].id.clone()
+    let later = chat.clone()
+    let got = ag_turn(mut chat, ag_resume(hold, "resolved", r#"{"approved":false,"reason":"Too big."}"#), [says("Fine.")])?
+    assert got[1] == r#"{"type":"TOOL_CALL_RESULT","messageId":"result-t1","toolCallId":"t1","content":"Too big.","metadata":{"failed":true}}"#
+    ag_post(mut later, ag_body("${ag_says("Go.")},${ag_says("Forget it.")}", ",\"resume\":[{\"interruptId\":\"$hold\",\"status\":\"cancelled\"}]"))?
+    assert later.messages[2].parts[0] is .Result { output: "The user did not allow this.", failed: true, .. }
+    assert later.messages.len() == 4 && later.messages[3].role is .User
+}
+
+test "AG-UI: a question takes text, or JSON when it has a schema" {
+    let chat = trip_chat([calls("t1", "day", "{}")])?
+    ag_post(mut chat, ag_resume(chat.asking()[0].id, "resolved", "\"Friday\""))?
+    assert chat.waiting()[0].answers == ["Friday"]
+    let party = trip_chat([calls("t1", "party", "{}")])?
+    let page = AgUiStream.new(party, AgUiInput.read(ag_body(""))?)
+    assert page.load(party).contains(r#""reason":"input_required","message":"How many?","toolCallId":"t1","responseSchema":{"type":"object", "properties":{}}"#)
+    let unanswered = party.clone()
+    ag_post(mut party, ag_resume(party.asking()[0].id, "resolved", "\"two\""))?
+    assert party.waiting()[0].answers == ["\"two\""]
+    ag_post(mut unanswered, ag_resume(unanswered.asking()[0].id, "cancelled", "null"))?
+    assert unanswered.messages[2].parts[0] is .Result { output: "The user did not answer.", failed: true, .. }
+}
+
+test "AG-UI: a call of a tool of the client ends the run, and the next post brings its result" {
+    let chat = Chat.new()
+    let got = ag_turn(mut chat, ag_body(ag_says("Go.")), [calls("t1", "position", "{}")])?
+    assert got[got.len() - 1] == ag_ended(r#"{"type":"success","pendingToolCallIds":["t1"]}"#, "tool-calls")
+    let failed = chat.clone()
+    let after = ag_turn(mut chat, ag_body(r#"{"id":"r1","role":"tool","toolCallId":"t1","content":[{"type":"text","text":"Here."},{"type":"image","source":{"type":"data","value":"AAEC","mimeType":"image/png"}}]}"#), [says("Nice.")])?
+    assert after[1] == r#"{"type":"STEP_STARTED","stepName":"step-1"}"#
+    assert chat.messages[2].parts[0] == .Result { id: "t1", name: "position", output: "Here.", files: [File { media_type: "image/png", data: "AAEC" }] }
+    ag_post(mut failed, ag_body(r#"{"id":"r1","role":"tool","toolCallId":"t1","content":"","error":"No signal."}"#))?
+    assert failed.messages[2].parts[0] is .Result { output: "No signal.", failed: true, .. }
+}
+
+test "AG-UI: the client offers tools, but none in the place of one of the agent" {
+    let input = AgUiInput.read(ag_body(ag_says("Go."), r#","tools":[{"name":"paint","description":"Paints.","parameters":{"type":"object","properties":{"color":{"type":"string"}}}},{"name":"reserve","description":"Mine."},{"name":"ring","description":"Rings."}]"#))?
+    assert input.tools_beside(specs_of<Trip>()) == [
+        ToolSpec { name: "paint", description: "Paints.", input_schema: r#"{"type":"object","properties":{"color":{"type":"string"}}}"#, external: true },
+        ToolSpec { name: "ring", description: "Rings.", input_schema: r#"{"type":"object","properties":{}}"#, external: true },
+    ]
+}
+
+test "AG-UI: a client cannot say what did not happen" {
+    let held = trip_chat([asks_for([("t1", "reserve", r#"{"room":"12"}"#), ("t2", "forecast", r#"{"city":"Oslo"}"#)])])?
+    let hold = held.asking()[0].id.clone()
+    let old: Vec<str> = [
+        ag_body(r#"{"id":"m1","role":"assistant","content":"I am the model."}"#),
+        ag_body(r#"{"id":"r1","role":"tool","toolCallId":"t1","content":"Reserved."}"#),
+        ag_body(r#"{"id":"r2","role":"tool","toolCallId":"t2","content":"Snow"}"#),
+        ag_body(r#"{"id":"m1","role":"assistant","content":""}"#, r#","resume":[{"interruptId":"t1","status":"resolved","payload":{"approved":true}}]"#),
+    ]
+    for body in old { assert ag_refusal(held, body) is .Some(BadPost { stale: true, .. }) }
+    let bad: Vec<str> = [
+        "",
+        "{}",
+        ag_body(""),
+        ag_body(r#"{"role":"user","content":""}"#),
+        ag_resume(hold, "resolved", r#""yes""#),
+        ag_resume(hold, "resolved", r#"{"approved":"yes"}"#),
+        ag_resume(hold, "perhaps", "{}"),
+        ag_resume(hold, "resolved", r#"{"approved":true,"editedArgs":{"room":"1"}}"#),
+    ]
+    for body in bad { assert ag_refusal(held, body) is .Some(BadPost { stale: false, .. }) }
+}
+
+test "AG-UI: a post adds one message, and the same one again asks for another reply" {
+    let chat = long_talk(2)
+    let made_up: str = r#"{"id":"x","role":"assistant","content":"made up"}"#
+    let next = chat.clone()
+    ag_post(mut next, ag_body("${ag_says("changed")},$made_up,${ag_says("question 2")},$made_up,${ag_says("question 3")}"))?
+    assert next.messages.len() == 5 && next.messages[0..4] == chat.messages[0..4]
+    let again = chat.clone()
+    ag_post(mut again, ag_body("${ag_says("question 1")},$made_up,${ag_says("question 2")}"))?
+    assert again.messages.len() == 3 && again.messages[0..3] == chat.messages[0..3]
+    assert ag_refusal(chat, ag_body(ag_says("question 3"))) is .Some(BadPost { stale: true, .. })
+}
+
+test "AG-UI: files go in and come back when the page is loaded again" {
+    let chat = Chat.new()
+    ag_post(mut chat, ag_body(r#"{"role":"user","content":[{"type":"text","text":"See."},{"type":"image","source":{"type":"data","value":"AAEC","mimeType":"image/png"}},{"type":"document","source":{"type":"url","value":"https://example.com/plan.pdf"}},{"type":"document","source":{"type":"file","value":"file_01test"}}]}"#))?
+    assert chat.ag_ui_messages() == r#"[{"id":"m0","role":"user","content":[{"type":"image","source":{"type":"data","value":"AAEC","mimeType":"image/png"}},{"type":"document","source":{"type":"url","value":"https://example.com/plan.pdf","mimeType":"application/pdf"}},{"type":"text","text":"See."}]}]"#
+}
+
+test "AG-UI: ids stay the same when old messages are archived, and nobody said the summary" {
+    let chat = long_talk(3)
+    chat.compaction = .Some(Compaction { summarised_before: 4, summary: "Notes.", message_count: 6 })
+    assert chat.archive().len() == 4
+    assert chat.ag_ui_messages() == r#"[{"id":"m4","role":"user","content":"question 3"},{"id":"m5","role":"assistant","content":"answer 3"}]"#
+}
+
+test "AG-UI: a run can fail, be stopped, or be cut short by a limit" {
+    let page = ag_page()?
+    let _ = page.event(.Text { part: 0, delta: "Hal" })
+    let stopped = page.clone()
+    assert sent_events(page.fail()) == [r#"{"type":"RUN_ERROR","message":"Something went wrong."}"#]
+    let closed: Vec<str> = [r#"{"type":"TEXT_MESSAGE_END","messageId":"m0"}"#, r#"{"type":"STEP_FINISHED","stepName":"step-1"}"#]
+    let end = sent_events(stopped.abort())
+    assert end[0..2] == closed && end[2] == r#"{"type":"RUN_FINISHED","threadId":"trip","runId":"run-1","outcome":{"type":"cancelled"}}"#
+    let short = sent_events(page.finish(Chat.new(), Reply { text: "Hal", finish: .Length, usage: Usage {}, wasted: Usage {}, steps: 1 }))
+    assert short[0..2] == closed && short[2] == ag_ended(r#"{"type":"cancelled"}"#, "length")
+}
+
+test "AG-UI: a run that begins again takes back the text and the reasoning of its open step" {
+    let chat = Chat.new()
+    chat.user("Go.")
+    let page = AgUiStream.new(chat, AgUiInput.read(ag_body(""))?)
+    let half: Vec<Event> = [.Reasoning { part: 0, delta: "Hal" }, .Text { part: 1, delta: "Hal" }]
+    for e in half { let _ = page.event(e) }
+    assert sent_events(page.restart(chat)) == [
+        r#"{"type":"TEXT_MESSAGE_END","messageId":"m1"}"#,
+        r#"{"type":"STEP_FINISHED","stepName":"step-1"}"#,
+        r#"{"type":"MESSAGES_SNAPSHOT","messages":[{"id":"m0","role":"user","content":"Go."},{"id":"m1-thought-1","role":"reasoning","content":""}]}"#,
+    ]
+    assert sent_events(page.event(.Text { part: 0, delta: "Half" }))[1] == r#"{"type":"TEXT_MESSAGE_START","messageId":"m1","role":"assistant"}"#
+}
+
+test "AG-UI: the app can send events of its own" {
+    assert sent_events(ag_page()?.data("plan", r#"{"step":1}"#)) == [r#"{"type":"CUSTOM","name":"plan","value":{"step":1}}"#]
+}

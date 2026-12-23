@@ -1,0 +1,10 @@
+{"id":"chat_04test","object":"chat.completion.chunk","model":"deepseek-test","choices":[{"index":0,"delta":{"role":"assistant","content":null,"reasoning_content":""},"finish_reason":null}]}
+{"id":"chat_04test","object":"chat.completion.chunk","model":"deepseek-test","choices":[{"index":0,"delta":{"content":null,"reasoning_content":"I need "},"finish_reason":null}]}
+{"id":"chat_04test","object":"chat.completion.chunk","model":"deepseek-test","choices":[{"index":0,"delta":{"content":null,"reasoning_content":"the weather."},"finish_reason":null}]}
+{"id":"chat_04test","object":"chat.completion.chunk","model":"deepseek-test","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"","name":"get_weather"},"id":"call_04a","type":"function"}]},"finish_reason":null}]}
+{"id":"chat_04test","object":"chat.completion.chunk","model":"deepseek-test","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"city\""}}]},"finish_reason":null}]}
+{"id":"chat_04test","object":"chat.completion.chunk","model":"deepseek-test","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":":\"Lisbon\"}"}}]},"finish_reason":null}]}
+{"id":"chat_04test","object":"chat.completion.chunk","model":"deepseek-test","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"","name":"roll_die"},"id":"call_04b","type":"function"}]},"finish_reason":null}]}
+{"id":"chat_04test","object":"chat.completion.chunk","model":"deepseek-test","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"{}"}}]},"finish_reason":null}]}
+{"id":"chat_04test","object":"chat.completion.chunk","model":"deepseek-test","choices":[{"index":0,"delta":{"content":""},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":30,"completion_tokens":25,"total_tokens":55,"prompt_cache_hit_tokens":16,"prompt_cache_miss_tokens":14,"completion_tokens_details":{"reasoning_tokens":9}}}
+[DONE]

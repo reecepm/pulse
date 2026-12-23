@@ -1,0 +1,146 @@
+namespace pulse
+
+priv const MOST_TYPE_DEPTH: u64 = 12
+
+priv const MOST_TYPE_BYTES: u64 = 8000
+
+priv const MORE_FIELDS: str = "[more: string]: unknown"
+
+priv struct TypeWriter {
+    root: std.json.Value
+    left: u64 = MOST_TYPE_BYTES
+    depth: u64 = 0
+    path: Vec<str> = []
+}
+
+priv fn declare_tools(tools: Vec<ToolSpec>) -> str {
+    let out: str = "declare const tools: {\n"
+    for t in tools {
+        let schema = try std.json.decode<std.json.Value>(t.input_schema)
+        let input: str = match schema {
+            .Ok(root) => {
+                let w = TypeWriter { root: root.clone() }
+                w.type_of(root)
+            }
+            .Err(_) => "unknown"
+        }
+        out.push(type_note("  ", t.description, "\n"))
+        out.push("  ${member_name(t.name)}(input: $input): Promise<unknown>;\n")
+    }
+    out.push("};")
+    out
+}
+
+priv fn type_note(indent: str, text: str, after: str) -> str {
+    let words = text.replace("*/", "* /").replace("\n", " ").trim()
+    if words.len() == 0 { "" } else { "$indent/** $words */$after" }
+}
+
+priv fn member_name(name: str) -> str {
+    let plain = name.len() > 0 && !std.text.is_ascii_digit(std.bytes.of_str(name)[0])
+    for b in std.bytes.of_str(name) { if !std.text.is_ascii_alnum(b) && b != '_' && b != '$' { plain = false } }
+    if plain { name.clone() } else { std.json.encode(name) }
+}
+
+priv fn member(v: std.json.Value, key: str) -> Option<std.json.Value> { (try v.get(key)).ok() }
+
+priv fn members_of(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v is .List { items } { for i in 0..items.len() { out.push(items[i].clone()) } }
+    out
+}
+
+priv fn TypeWriter.put(mut w: TypeWriter, text: str) -> str {
+    if text.len() > w.left {
+        w.left = 0
+        return "unknown"
+    }
+    w.left -= text.len()
+    text.clone()
+}
+
+priv fn TypeWriter.type_of(mut w: TypeWriter, v: std.json.Value) -> str {
+    if w.left == 0 { return "unknown" }
+    if w.depth == MOST_TYPE_DEPTH { return w.put("unknown") }
+    w.depth += 1
+    let text = w.any_type(v)
+    w.depth -= 1
+    text
+}
+
+priv fn TypeWriter.any_type(mut w: TypeWriter, v: std.json.Value) -> str {
+    if member(v, "$$ref") is .Some(.Str { value }) { return w.ref_type(value) }
+    if member(v, "const") is .Some(c) { return w.put(std.json.encode(c)) }
+    if member(v, "enum") is .Some(all) { return w.put(one_of(members_of(all).map({ i => std.json.encode(i) }))) }
+    for word in ["anyOf", "oneOf"] {
+        if member(v, word) is .Some(all) {
+            let names: Vec<str> = []
+            for i in members_of(all) { names.push(w.type_of(i)) }
+            return one_of(names)
+        }
+    }
+    let kinds: Vec<str> = []
+    match member(v, "type") {
+        .Some(.Str { value }) => kinds.push(value.clone())
+        .Some(all) => for i in members_of(all) { if i is .Str { value } { kinds.push(value.clone()) } }
+        .None => return w.put("unknown")
+    }
+    let names: Vec<str> = []
+    for k in kinds {
+        names.push(match k {
+            "string" | "boolean" | "null" => w.put(k)
+            "integer" | "number" => w.put("number")
+            "array" => w.list_type(v)
+            "object" => w.object_type(v)
+            _ => w.put("unknown")
+        })
+    }
+    one_of(names)
+}
+
+priv fn TypeWriter.ref_type(mut w: TypeWriter, at: str) -> str {
+    if !at.starts_with("#/") || w.path.contains(at) { return w.put("unknown") }
+    let found = w.root.clone()
+    let steps: str = at[2..at.len()].clone()
+    for step in steps.split("/") {
+        let .Some(next) = member(found, step.replace("~1", "/").replace("~0", "~")) else { return w.put("unknown") }
+        found = next
+    }
+    w.path.push(at.clone())
+    let text = w.type_of(found)
+    let _ = try w.path.pop()
+    text
+}
+
+priv fn TypeWriter.list_type(mut w: TypeWriter, v: std.json.Value) -> str {
+    let item: str = if member(v, "items") is .Some(i) { w.type_of(i) } else { "unknown" }
+    if item.contains(" | ") { "($item)[]" } else { "$item[]" }
+}
+
+priv fn TypeWriter.object_type(mut w: TypeWriter, v: std.json.Value) -> str {
+    let required: Vec<str> = []
+    if member(v, "required") is .Some(all) { for r in members_of(all) { if r is .Str { value } { required.push(value.clone()) } } }
+    let fields: Vec<str> = []
+    if member(v, "properties") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            if w.left == 0 { fields.push(MORE_FIELDS.clone()); break }
+            let about: str = if member(values[i], "description") is .Some(.Str { value }) { type_note("", value, " ") } else { "" }
+            let mark: str = if required.contains(keys[i]) { "" } else { "?" }
+            let head = w.put("$about${member_name(keys[i])}$mark: ")
+            if w.left == 0 { fields.push(MORE_FIELDS.clone()); break }
+            fields.push("$head${w.type_of(values[i])}")
+        }
+    }
+    if fields.len() > 0 { return "{ ${std.text.join(fields, "; ")} }" }
+    match member(v, "additionalProperties") {
+        .Some(.Bool { value: false }) => "{}"
+        .Some(inner) => "Record<string, ${w.type_of(inner)}>"
+        .None => "Record<string, unknown>"
+    }
+}
+
+priv fn one_of(names: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for n in names { if !out.contains(n) { out.push(n.clone()) } }
+    std.text.join(out, " | ")
+}

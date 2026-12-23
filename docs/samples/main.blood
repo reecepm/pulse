@@ -1,0 +1,124 @@
+/// The samples of the docs, so that the compiler checks them. `docs/check.py` compares the two.
+namespace samples
+
+fn hello(key: str) -> str needs { http.Client, std.sys.Clock } fails { pulse.Failure } {
+    pulse.text(pulse.anthropic("claude-opus-5-6", key), "Say hello in Welsh.")?
+}
+
+@derive(std.Json, pulse.Schema)
+struct Recipe {
+    name: str
+    /// Minutes, start to finish.
+    minutes: u64
+    steps: Vec<str>
+}
+
+fn soup(key: str) -> Recipe needs { http.Client, std.sys.Clock } fails { pulse.Failure } {
+    let r: Recipe = pulse.object(pulse.anthropic("claude-opus-5-6", key), "A quick soup.")?
+    r
+}
+
+@derive(std.Json, pulse.Tools)
+enum Kit {
+    /// The weather in a city right now.
+    Weather {
+        /// The city's English name.
+        city: str
+    }
+    /// Rolls one die.
+    RollDie
+}
+
+fn weather(city: str) -> str fails { pulse.ToolError } {
+    if city == "Berlin" { "4 °C, rain" } else { fail pulse.ToolError { message: "No station in $city." } }
+}
+
+fn agent(key: str, question: str) -> pulse.Reply needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { pulse.Failure } {
+    let chat = pulse.Chat.new()
+    chat.user(question)
+    let agent = pulse.Agent { model: pulse.anthropic("claude-opus-5-6", key), system: "Be brief.", max_steps: 8 }
+    pulse.run(agent, mut chat, { e =>
+        if e is .Text { delta, .. } { std.sys.Stdio.eprintln(delta) }
+    }, { call: Kit, _ => match call {
+        .Weather { city } => try weather(city)
+        .RollDie => .Ok("4")
+    } })?
+}
+
+fn careful(key: str) -> pulse.Anthropic {
+    pulse.Anthropic { effort: .Some(.High), show_reasoning: true, max_tokens: 8000, ..pulse.anthropic("claude-opus-5-6", key) }
+}
+
+fn elsewhere(key: str) needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { pulse.Failure } {
+    let prompt = "Say hello in Welsh."
+    std.sys.Stdio.eprintln(pulse.text(pulse.openai("gpt-6.3-astra", key), prompt)?)
+    std.sys.Stdio.eprintln(pulse.text(pulse.gemini("gemini-4-argon", key), prompt)?)
+    std.sys.Stdio.eprintln(pulse.text(pulse.openrouter("deepseek/deepseek-v4-pro", key), prompt)?)
+    std.sys.Stdio.eprintln(pulse.text(pulse.compatible("qwen4", "", "http://localhost:11434/v1"), prompt)?)
+}
+
+fn routed(key: str) -> pulse.Compatible {
+    pulse.Compatible { extra: r#"{"models":["openai/gpt-6.2-sol"]}"#, ..pulse.openrouter("openai/gpt-6.3-astra", key) }
+}
+
+fn guarded(key: str) -> pulse.Anthropic {
+    pulse.Anthropic { fallback: .Auto, ..pulse.anthropic("claude-opus-5-6", key) }
+}
+
+fn at_once(key: str, mut chat: pulse.Chat) -> pulse.Reply needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { pulse.Failure } {
+    let agent = pulse.Agent { model: pulse.anthropic("claude-opus-5-6", key) }
+    pulse.run_parallel(agent, mut chat, { _ => () }, |call: Kit, _: pulse.ToolCall| -> Result<str, pulse.ToolError> { match call {
+        .Weather { city } => try weather(city)
+        .RollDie => .Ok("4")
+    } })?
+}
+
+fn explain(f: pulse.Failure) -> str {
+    match f.kind {
+        .Auth => "Check the API key."
+        .RateLimited => "Busy. Try again in ${(f.retry_after_ms ?? 60000) / 1000} s."
+        _ => f.message.clone()
+    }
+}
+
+fn dollars(reply: pulse.Reply) -> f64 {
+    reply.usage.plus(reply.wasted).cost(pulse.Price { input: 4.0, cache_read: 0.2, cache_write: 5.0, output: 20.0 })
+}
+
+fn at_most_30s(key: str) -> Option<str> needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    try { with_timeout(std.time.seconds(30)) { hello(key)? } }
+}
+
+fn many(key: str, questions: Vec<str>) -> Vec<Result<pulse.Reply, pulse.Failure>> needs { pulse.Wire, std.sys.Clock } fails { pulse.Failure } {
+    let chats: Vec<pulse.Chat> = []
+    for q in questions {
+        let c = pulse.Chat.new()
+        c.user(q)
+        chats.push(c)
+    }
+    pulse.run_all(pulse.Agent { model: pulse.anthropic("claude-opus-5-6", key) }, mut chats, 256, { _, _ => () }, { _: u64, call: Kit, _ => match call {
+        .Weather { city } => try weather(city)
+        .RollDie => .Ok("4")
+    } })?
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let key = std.sys.Env.var("ANTHROPIC_API_KEY") ?? ""
+    provide { pulse.curl.Curl, pulse.curl.Client.Curl(pulse.curl.Config {}), pulse.curl.Wire.Curl(pulse.curl.Config {}), std.tasks.PoolTasks } {
+        try {
+            std.sys.Stdio.eprintln(hello(key)?)
+            std.sys.Stdio.eprintln(soup(key)?.name)
+            let reply = agent(key, "Weather in Berlin?")?
+            std.sys.Stdio.eprintln("${dollars(reply)}")
+            std.sys.Stdio.eprintln(at_most_30s(key) ?? "too slow")
+            let chat = pulse.Chat.new()
+            chat.user("Weather in Berlin and in Paris?")
+            std.sys.Stdio.eprintln(at_once(key, mut chat)?.text)
+            elsewhere(key)?
+            everything_else(key)?
+            std.sys.Stdio.eprintln("${routed(key).model} ${guarded(key).model}")
+            std.sys.Stdio.eprintln("${many(key, ["One?", "Two?"])?.len()} ${careful(key).max_tokens}")
+            0
+        } catch { f => { std.sys.Stdio.eprintln(explain(f)); 1 } }
+    }
+}

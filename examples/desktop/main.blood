@@ -1,0 +1,61 @@
+namespace desktop
+
+@derive(Copy, Eq) enum Win { Chat }
+
+fn serve(line: pulse.ui.Line, agent: pulse.Agent<pulse.Anthropic>) needs { http.Client, std.sys.Clock, std.sys.Net, std.tasks.Tasks } {
+    let chat = pulse.Chat.named("garden")
+    while line.next(mut chat) {
+        line.answer(mut chat) { mut c => try garden.answer(agent, mut c, { e => line.tell(e) }) }
+    }
+}
+
+fn show(line: pulse.ui.Line, note: str) needs { std.sys.Net, ui.WindowHost } {
+    let model = garden.Model.new(note)
+    let r = ui.app.Runner.open<Win, garden.Msg>()
+    defer r.close()
+    while turn(mut r, mut model, line) {}
+}
+
+fn turn(mut r: ui.app.Runner<Win, garden.Msg>, mut model: garden.Model, line: pulse.ui.Line) -> bool needs { std.sys.Net, ui.WindowHost } {
+    let open = r.next(
+        mut model,
+        { _, mut sh =>
+            sh.window(.Chat, "Garden", 760.0, 640.0)
+            sh.fd(line.fd(), .News)
+        },
+        { _, m, mut v => garden.draw(m, mut v) },
+        { mut m, move msg, _ =>
+            garden.on(mut m, move msg)
+            line.sync(mut m.chat)
+        },
+    )
+    if r.find_slot(.Chat) is .Some(i) && r.take_slot(i) is .Some(slot) {
+        if garden.follow(mut model, mut slot.session.scene) { r.wake_now() }
+        r.restore_slot(i, move slot)
+    }
+    open
+}
+
+fn open(agent: pulse.Agent<pulse.Anthropic>, note: str) needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Unix, std.tasks.Tasks, ui.WindowHost } fails { std.sys.IoError } {
+    let line = pulse.ui.Line.open()?
+    defer line.release()
+    scope {
+        let other = fork { serve(line, agent) }
+        show(line, note)
+        line.close()
+        other.join_ok()
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let key = std.sys.Env.var("ANTHROPIC_API_KEY") ?? ""
+    let went = provide { ui.WindowHost, std.tasks.PoolTasks } {
+        if key.len() > 0 {
+            provide { pulse.curl.Curl, pulse.curl.Client.Curl(pulse.curl.Config {}) } { try open(garden.agent(key), "") }
+        } else {
+            provide { http.Client.Stub(garden.script()), garden.Scripted } { try open(garden.agent("none"), garden.SCRIPTED) }
+        }
+    }
+    if went is .Err(e) { std.sys.Stdio.eprintln("$e"); return 1 }
+    0
+}

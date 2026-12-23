@@ -1,0 +1,146 @@
+namespace pulse.ui
+
+/// All that the agent does between two messages of the user is one message, however many requests
+/// it took.
+@derive(std.Json, Eq, Show)
+pub struct Message {
+    /// `.User` or `.Assistant`.
+    pub role: pulse.Role
+    pub parts: Vec<Part> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub enum Part {
+    Text { text: str, sources: Vec<pulse.Source> = [] }
+    Reasoning { text: str }
+    Call(Call)
+    File { file: pulse.File }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Call {
+    pub id: str
+    pub name: str
+    /// JSON text. It is cut off while `state` is `.Writing`.
+    pub input: str = ""
+    pub state: CallState = .Writing
+}
+
+@derive(std.Json, Eq, Show)
+pub enum CallState {
+    Writing
+    Pending
+    Asking(Ask)
+    Done { output: str }
+    Failed { why: str }
+    /// It never got a result, because the run ended first.
+    Dropped
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Ask {
+    pub id: str
+    pub kind: AskKind
+    /// What to tell the person. It can be `""`.
+    pub why: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub enum AskKind {
+    /// Settle it with `ChatState.approve` or `ChatState.deny`.
+    Approval
+    /// Settle it with `ChatState.respond`. `schema` is the JSON Schema of the answer, or `""` for
+    /// any text.
+    Question { schema: str }
+    /// The app runs this call itself and gives the result with `ChatState.respond`.
+    External
+}
+
+pub fn shown(chat: pulse.Chat) -> Vec<Message> {
+    let out: Vec<Message> = []
+    let summary = if chat.compaction is .Some(c) { c.archived_before > 0 } else { false }
+    for i in 0..chat.messages.len() {
+        let m = chat.messages[i]
+        if summary && i == 0 { continue }
+        match m.role {
+            .System => ()
+            .User => out.push(Message { role: .User, parts: drawn(m.parts) })
+            .Assistant => {
+                if !model_spoke_last(out) { out.push(Message { role: .Assistant }) }
+                let at = out.len() - 1
+                for p in drawn(m.parts) { out[at].parts.push(p.clone()) }
+            }
+            .Tool => for p in m.parts {
+                if p is .Result { id, output, failed, .. } { settle(mut out, id, output, failed) }
+            }
+        }
+    }
+    hold(mut out, asks_of(chat))
+    out
+}
+
+priv fn model_spoke_last(messages: [Message]) -> bool { messages.len() > 0 && messages[messages.len() - 1].role is .Assistant }
+
+priv fn drawn(parts: [pulse.Part]) -> Vec<Part> {
+    let out: Vec<Part> = []
+    for p in parts {
+        match p {
+            .Text { text, sources, .. } => if text.len() > 0 { out.push(.Text { text: text.clone(), sources: sources.clone() }) }
+            .Reasoning { text, .. } => if text.len() > 0 { out.push(.Reasoning { text: text.clone() }) }
+            .Call { id, name, input, .. } => out.push(.Call(Call { id: id.clone(), name: name.clone(), input: input.clone(), state: .Pending }))
+            .File { file } => out.push(.File { file: file.clone() })
+            .Result { .. } | .Raw { .. } => ()
+        }
+    }
+    out
+}
+
+priv fn asks_of(chat: pulse.Chat) -> Vec<(str, Ask)> {
+    let out: Vec<(str, Ask)> = []
+    for h in chat.asking() {
+        let kind: AskKind = if h.external { .External } else if h.question is .Some(q) { .Question { schema: q.schema.clone() } } else { .Approval }
+        out.push((h.call.id.clone(), Ask { id: h.id.clone(), kind, why: h.why.clone() }))
+    }
+    out
+}
+
+priv fn call_at(messages: [Message], id: str) -> Option<(u64, u64)> {
+    let m = messages.len()
+    while m > 0 {
+        m -= 1
+        let p = messages[m].parts.len()
+        while p > 0 {
+            p -= 1
+            if messages[m].parts[p] is .Call(c) && c.id == id { return .Some((m, p)) }
+        }
+    }
+    .None
+}
+
+priv fn set_call(mut messages: Vec<Message>, id: str, state: CallState) {
+    let .Some((m, p)) = call_at(messages, id) else { return }
+    if messages[m].parts[p] is .Call(c) { messages[m].parts[p] = .Call(Call { state: state.clone(), ..c.clone() }) }
+}
+
+priv fn settle(mut messages: Vec<Message>, id: str, output: str, failed: bool) {
+    set_call(mut messages, id, if failed { .Failed { why: output.clone() } } else { .Done { output: output.clone() } })
+}
+
+priv fn hold(mut messages: Vec<Message>, asks: [(str, Ask)]) {
+    for (call, ask) in asks { set_call(mut messages, call, .Asking(ask.clone())) }
+    if asks.len() == 0 { drop_open(mut messages) }
+}
+
+priv fn drop_open(mut messages: Vec<Message>) {
+    for id in open_calls(messages) { set_call(mut messages, id, .Dropped) }
+}
+
+priv fn open_calls(messages: [Message]) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in messages {
+        for p in m.parts {
+            if p is .Call(c) && c.state is .Writing | .Pending | .Asking(_) { out.push(c.id.clone()) }
+        }
+    }
+    out
+}

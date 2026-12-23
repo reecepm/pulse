@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Garden</title>
+<style>
+  html, body { height: 100%; margin: 0; background: #101411; color: #edf2ee; font: 14px system-ui, sans-serif }
+  main { position: relative; height: 100%; max-width: 860px; margin: 0 auto }
+  #surface { position: relative; height: 100%; overflow: hidden; user-select: none; touch-action: pan-y; outline: none }
+  #note { position: absolute; z-index: 1; top: 13px; right: 28px; margin: 0; padding: 4px 11px; border: 1px solid #2b342e; border-radius: 99px; background: #191f1b; color: #e0a06f; font-size: 11.5px }
+  #note:empty { display: none }
+  #access input::placeholder { color: #93a097; opacity: 1 }
+  #error { position: absolute; bottom: 90px; left: 28px; color: #e0a06f }
+</style>
+<main>
+  <p id="note">NOTE</p>
+  <div id="surface" data-height="auto" data-capture-scroll="true" role="group" aria-label="Chat with the garden">
+    <canvas id="back"></canvas>
+    <canvas id="labels"></canvas>
+    <div id="access"></div>
+  </div>
+  <p id="error" role="alert" hidden></p>
+</main>
+<script>
+  // `host.js` shows no placeholder in a field and does not pass Enter on.
+  const access = document.getElementById('access')
+  new MutationObserver(() => { for (const i of access.querySelectorAll('input')) i.placeholder ||= i.ariaLabel ?? '' })
+    .observe(access, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-label'] })
+  access.addEventListener('keydown', e => {
+    if (e.key !== 'Enter' || e.isComposing || e.target.tagName !== 'INPUT') return
+    [...access.querySelectorAll('button')].find(b => b.ariaLabel === 'Send')?.click()
+  })
+</script>
+<script type="module" src="/chat.js"></script>
+<script type="module" src="/host.js"></script>
+</html>

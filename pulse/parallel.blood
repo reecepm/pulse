@@ -1,0 +1,124 @@
+namespace pulse
+
+/// `on_call` runs on other threads.
+pub fn run_parallel<T: Tools + std.Shareable + std.Portable, R: ToolOutput + std.Portable, M: Provider>(agent: Agent<M>, mut chat: Chat, on_event: Event -> (), on_call: |T, ToolCall| -> Result<R, ToolError> from {}) -> Reply
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { Failure }
+{
+    let r = Run.new<T>()
+    r.seed = std.sys.Clock.now()
+    let early: Vec<Started<R>> = []
+    loop {
+        match run_on(mut r, agent, mut chat, on_event)? {
+            .Send(request) => if !(agent.choice is .None) && r.offer.any({ t => t.early }) {
+                early = send_early(mut r, agent, request, on_event, on_call)
+            } else {
+                early = []
+                r.send(agent, request, on_event)
+            }
+            .Sleep(ms) => std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+            .Calls(calls) => {
+                answer_groups(mut r, mut chat, calls, early, on_event, on_call)
+                early = []
+            }
+            .Over(reply) => break reply
+        }
+    }
+}
+
+pub fn Run.answer_together<T: Tools + std.Shareable + std.Portable, R: ToolOutput + std.Portable>(mut r: Run<T>, mut chat: Chat, calls: [ToolCall], on_event: Event -> (), on_call: |T, ToolCall| -> Result<R, ToolError> from {}) needs { std.tasks.Tasks } {
+    answer_groups(mut r, mut chat, calls, [], on_event, on_call)
+}
+
+priv struct Started<R> { priv id: str, priv result: Result<R, ToolError> }
+
+priv fn answer_groups<T: Tools + std.Shareable + std.Portable, R: ToolOutput + std.Portable>(mut r: Run<T>, mut chat: Chat, calls: [ToolCall], early: Vec<Started<R>>, on_event: Event -> (), on_call: |T, ToolCall| -> Result<R, ToolError> from {}) needs { std.tasks.Tasks } {
+    let at: u64 = 0
+    while at < calls.len() && may_answer(r, chat) {
+        let end = at + 1
+        if !runs_alone(r.offer, calls[at].name) {
+            while end < calls.len() && !runs_alone(r.offer, calls[end].name) { end += 1 }
+        }
+        answer_group(mut chat, calls[at..end], early, on_call)
+        while run_news(mut r, chat) is .Some(e) { on_event(e) }
+        at = end
+    }
+}
+
+priv fn answer_group<T: Tools + std.Shareable + std.Portable, R: ToolOutput + std.Portable>(mut chat: Chat, calls: [ToolCall], early: Vec<Started<R>>, on_call: |T, ToolCall| -> Result<R, ToolError> from {}) needs { std.tasks.Tasks } {
+    let wanted: Vec<(T, ToolCall)> = []
+    let unfit: Vec<(str, str)> = []
+    for call in calls {
+        if early.any({ s => s.id == call.id }) { continue }
+        let w = try call.decode<T>()
+        match move w {
+            .Ok(w) => wanted.push((w, call.clone()))
+            .Err(e) => unfit.push((call.id.clone(), e.reason.clone()))
+        }
+    }
+    let done: Vec<Result<R, ToolError>> = []
+    call_all_reversed(wanted, on_call, mut done)
+    for call in calls {
+        for (id, why) in unfit { if id == call.id { chat.refuse(id, why) } }
+        for s in early { if s.id == call.id { record(mut chat, call, s.result) } }
+        for i in 0..wanted.len() { if wanted[i].1.id == call.id { record(mut chat, call, done[wanted.len() - 1 - i]) } }
+    }
+}
+
+priv fn call_all_reversed<T: Tools + std.Shareable + std.Portable, R: ToolOutput + std.Portable>(wanted: [(T, ToolCall)], on_call: |T, ToolCall| -> Result<R, ToolError> from {}, mut done: Vec<Result<R, ToolError>>) needs { std.tasks.Tasks } {
+    if wanted.len() == 0 { return }
+    if wanted.len() == 1 {
+        done.push(on_call(wanted[0].0, wanted[0].1))
+        return
+    }
+    scope {
+        let first = fork { on_call(wanted[0].0, wanted[0].1) }
+        call_all_reversed(wanted[1..wanted.len()], on_call, mut done)
+        done.push(first.join_ok())
+    }
+}
+
+priv fn runs_alone(offer: Vec<ToolSpec>, name: str) -> bool { offer.any({ t => t.name == name && (t.alone || t.ends_run) }) }
+
+priv fn send_early<T: Tools + std.Shareable + std.Portable, R: ToolOutput + std.Portable, M: Provider>(mut r: Run<T>, agent: Agent<M>, request: http.ClientRequest, on_event: Event -> (), on_call: |T, ToolCall| -> Result<R, ToolError> from {}) -> Vec<Started<R>>
+    needs { http.Client, std.tasks.Tasks }
+{
+    let done: Vec<Started<R>> = []
+    let opened = try open_reply(mut r, request)
+    let .Ok(body) = move opened else { return done }
+    defer http.Client.close_body_quiet(move body)
+    let at = Reading {}
+    read_on(mut r, agent, mut body, on_event, on_call, mut at, mut done)
+    done
+}
+
+priv struct Reading { priv over: bool = false, priv seen: u64 = 0, priv started: bool = false }
+
+priv fn read_on<T: Tools + std.Shareable + std.Portable, R: ToolOutput + std.Portable, M: Provider>(mut r: Run<T>, agent: Agent<M>, mut body: http.BodyHandle, on_event: Event -> (), on_call: |T, ToolCall| -> Result<R, ToolError> from {}, mut at: Reading, mut done: Vec<Started<R>>)
+    needs { http.Client, std.tasks.Tasks }
+{
+    loop {
+        let whole = r.draft.finish is .Some(.ToolCalls) && !(r.trouble is .Some(_))
+        let calls = draft_calls(r.draft)
+        if at.seen < calls.len() && startable(r.offer, calls[at.seen].name, whole && at.started) {
+            let call = calls[at.seen].clone()
+            at.seen += 1
+            let wanted = try call.decode<T>()
+            let .Ok(w) = wanted else { continue }
+            at.started = true
+            scope {
+                let id = call.id.clone()
+                let task = fork { on_call(w, call) }
+                read_on(mut r, agent, mut body, on_event, on_call, mut at, mut done)
+                done.push(Started { id, result: task.join_ok() })
+            }
+            return
+        }
+        while r.pop() is .Some(e) { on_event(e) }
+        if at.over { return }
+        at.over = !read_some(mut r, agent, mut body)
+    }
+}
+
+priv fn startable(offer: Vec<ToolSpec>, name: str, whole: bool) -> bool {
+    offer.any({ t => t.name == name && !t.external && !t.alone && !t.ends_run && (t.early || whole) })
+}

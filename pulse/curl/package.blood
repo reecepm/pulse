@@ -1,0 +1,14 @@
+Package {
+    name: "pulse.curl"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "pulse", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    ffi: Ffi {
+        symbols: ["pulse_curl_*"]
+        macos: Link { c_sources: ["wire.c"], c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"], libs: ["curl"] }
+        linux: Link { c_sources: ["wire.c"], c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"], libs: ["curl"] }
+    }
+}

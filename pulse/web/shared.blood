@@ -1,0 +1,116 @@
+namespace pulse
+
+/// With `stale` the page shows an old state, so tell the user to load it again.
+@derive(Eq, Show)
+pub struct BadPost { pub reason: str, pub stale: bool = false }
+
+priv fn stale_post() -> BadPost { BadPost { reason: "The page shows an old state of this chat.", stale: true } }
+
+/// Forgets everything from message `at` on.
+pub fn Chat.back_to(mut c: Chat, at: u64) {
+    if at >= c.messages.len() { return }
+    c.messages.truncate(at)
+    c.holds = []
+    let .Some(s) = c.compaction else { return }
+    c.compaction = if s.summarised_before <= at {
+        .Some(Compaction { results_cleared_before: std.num.min<u64>(s.results_cleared_before, at), message_count: std.num.min<u64>(s.message_count, at), ..s.clone() })
+    } else if s.archived_before == 0 || at == 0 {
+        .None
+    } else {
+        let first = std.num.min<u64>(s.archived_before, at)
+        .Some(Compaction { summarised_before: first, summary: message_text(c.messages[0]), kept_question: if first == 2 { .Some(1) } else { .None }, message_count: at, archived_before: first })
+    }
+}
+
+priv fn stands_in(c: Chat, at: u64) -> bool { at == 0 && c.compaction is .Some(s) && s.archived_before > 0 }
+
+priv fn message_text(m: Message) -> str {
+    let out: str = ""
+    for p in m.parts { if p is .Text { text, .. } { out.push(text) } }
+    out
+}
+
+priv fn user_places(c: Chat) -> Vec<u64> { [i for i in 0..c.messages.len() if c.messages[i].role is .User && !stands_in(c, i)] }
+
+priv struct Said {
+    text: str = ""
+    files: Vec<File> = []
+    users_shown: u64 = 0
+    edited: bool = false
+    again: bool = false
+}
+
+priv fn take_said(mut c: Chat, s: Said) fails { BadPost } {
+    if s.text.len() == 0 && s.files.len() == 0 { fail BadPost { reason: "The message is empty." } }
+    let users = user_places(c)
+    if c.archived == 0 && s.users_shown > 0 && s.users_shown <= users.len() {
+        let at = users[s.users_shown - 1]
+        let repeated = s.users_shown == users.len() && said_same(c.messages[at], s) && (s.again || at + 1 == c.messages.len())
+        if !repeated && !s.edited { fail stale_post() }
+        c.back_to(at)
+    }
+    c.user_with(s.text, s.files)
+}
+
+priv fn said_same(m: Message, s: Said) -> bool {
+    let files: Vec<File> = []
+    for p in m.parts { if p is .File { file } { files.push(file.clone()) } }
+    message_text(m) == s.text && files == s.files
+}
+
+priv fn answer_from(value: std.json.Cursor, h: Hold) -> str fails { std.json.Bad } {
+    let wants_json = h.question is .Some(q) && q.schema.len() > 0
+    if value.kind()? is .Str && !wants_json { value.as_str()? } else { std.text.from_utf8_lossy(value.raw()?) }
+}
+
+priv fn turn_start(c: Chat) -> u64 {
+    let at = c.messages.len()
+    let i = c.messages.len()
+    while i > 0 {
+        i -= 1
+        if c.messages[i].role is .User { break }
+        if c.messages[i].role is .Assistant { at = i }
+    }
+    at
+}
+
+priv fn page_id(c: Chat, at: u64) -> str { "m${c.archived + at}" }
+
+priv struct OpenCall { part: u64, id: str, name: str, input: str = "" }
+
+/// JSON can hold line breaks between its values, and one of those would end the line of the event.
+priv fn sse_event(kind: str, fill: (mut std.json.Writer) -> ()) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", kind)
+    fill(mut w)
+    w.end_object()
+    "data: ${w.finish().replace("\r", " ").replace("\n", " ")}\n\n"
+}
+
+priv fn put_json(mut w: std.json.Writer, name: str, json: str) {
+    let went = try w.field_raw(name, json)
+    if went is .Err(_) { w.field_str(name, json) }
+}
+
+priv fn whole_input(input: str) -> str { if input.trim().len() == 0 { "{}" } else { input.clone() } }
+
+priv fn finish_word(f: Finish) -> str {
+    match f {
+        .Stop | .Paused => "stop"
+        .ToolCalls | .Waiting => "tool-calls"
+        .Length => "length"
+        .Refusal => "content-filter"
+        .Other => "other"
+    }
+}
+
+priv fn call_result(c: Chat, at: u64, id: str) -> Option<Part> {
+    for i in at + 1..c.messages.len() {
+        if c.messages[i].role is .Assistant | .User { break }
+        for p in c.messages[i].parts { if p is .Result { id: of, .. } && of == id { return .Some(p.clone()) } }
+    }
+    .None
+}
+
+priv const NOT_ALLOWED: str = "The user did not allow this."

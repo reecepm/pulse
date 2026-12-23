@@ -1,0 +1,147 @@
+namespace pulse.ui
+
+/// The bytes can be cut anywhere. Events that it does not know are left out.
+pub struct AgUiReader {
+    priv sse: http.SseParser = http.SseParser.new()
+    priv next: u64 = 0
+    priv text: u64 = 0
+    priv thought: u64 = 0
+    priv calls: Vec<(str, u64)> = []
+    priv over: bool = false
+}
+
+pub fn AgUiReader.new() -> AgUiReader { AgUiReader {} }
+
+pub fn AgUiReader.feed(mut r: AgUiReader, bytes: [u8]) -> Vec<News> {
+    let out: Vec<News> = []
+    let at: u64 = 0
+    while !r.over {
+        let event = try r.sse.step(bytes, mut at)
+        if event is .Ok(.None) { break }
+        if !(event is .Ok(.Some(e)) && (try r.read(e.data, mut out)) is .Ok(_)) { r.over = true; out.push(.Failed { why: "The server sent something that this app cannot read." }) }
+    }
+    out
+}
+
+pub fn AgUiReader.ended(mut r: AgUiReader) -> Vec<News> {
+    if std.mem.replace(mut r.over, true) { [] } else { [.Failed { why: "The connection ended before the reply was whole." }] }
+}
+
+priv fn AgUiReader.read(mut r: AgUiReader, data: str, mut out: Vec<News>) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(data)
+    match c.field("type")?.as_str()? {
+        "TEXT_MESSAGE_START" => r.text = r.fresh()
+        "TEXT_MESSAGE_CONTENT" => out.push(.Event(.Text { part: r.text, delta: c.field("delta")?.as_str()? }))
+        "TEXT_MESSAGE_END" => for source in sources_of(c)? { out.push(.Event(.Source { part: r.text, source: source.clone() })) }
+        "REASONING_MESSAGE_START" => r.thought = r.fresh()
+        "REASONING_MESSAGE_CONTENT" => out.push(.Event(.Reasoning { part: r.thought, delta: c.field("delta")?.as_str()? }))
+        "TOOL_CALL_START" => {
+            let id = c.field("toolCallId")?.as_str()?
+            let part = r.fresh()
+            r.calls.push((id.clone(), part))
+            out.push(.Event(.CallStart { part, id, name: c.field("toolCallName")?.as_str()? }))
+        }
+        "TOOL_CALL_ARGS" => {
+            let id = c.field("toolCallId")?.as_str()?
+            let .Some((_, part)) = r.calls.find({ k => k.0 == id }) else { return }
+            out.push(.Event(.CallInput { part, delta: c.field("delta")?.as_str()? }))
+        }
+        "TOOL_CALL_RESULT" => {
+            let id = c.field("toolCallId")?.as_str()?
+            out.push(.Event(.CallResult { id, name: "", output: c.field("content")?.as_str()?, failed: if c.opt_field("metadata")? is .Some(m) { m.bool_or("failed", false)? } else { false } }))
+        }
+        "STEP_FINISHED" => out.push(.Event(.StepEnd { finish: .Other, usage: pulse.Usage {} }))
+        "MESSAGES_SNAPSHOT" => {
+            let list = c.field("messages")?
+            r.calls = []
+            out.push(.Chat { messages: read_messages(mut list)? })
+        }
+        "RUN_ERROR" => { r.over = true; out.push(.Failed { why: word(c, "message")? }) }
+        "RUN_FINISHED" => { r.over = true; out.push(read_end(c)?) }
+        _ => ()
+    }
+}
+
+priv fn AgUiReader.fresh(mut r: AgUiReader) -> u64 { r.next += 1; r.next }
+
+/// A call of a tool that this app runs itself is in no interrupt: it is a call without a result at
+/// the end of a run that worked.
+priv fn read_end(c: std.json.Cursor) -> News fails { std.json.Bad } {
+    let finish: str = if c.opt_field("metadata")? is .Some(m) { word(m, "finishReason")? } else { "" }
+    let .Some(outcome) = c.opt_field("outcome")? else { return .Over { asks: [] } }
+    let asks: Vec<(str, Ask)> = []
+    if word(outcome, "type")? == "cancelled" { return .Failed { why: cut_short(finish) } }
+    if outcome.opt_field("interrupts")? is .Some(list) {
+        while list.next_elem()? is .Some(i) {
+            let schema: str = if i.opt_field("responseSchema")? is .Some(s) { std.text.from_utf8_lossy(s.raw()?) } else { "" }
+            let kind: AskKind = if word(i, "reason")? == "input_required" { .Question { schema } } else { .Approval }
+            asks.push((word(i, "toolCallId")?, Ask { id: i.field("id")?.as_str()?, kind, why: word(i, "message")? }))
+        }
+    }
+    .Over { asks, external: asks.len() == 0 && (finish == "tool-calls" || outcome.opt_field("pendingToolCallIds")? is .Some(_)) }
+}
+
+priv fn cut_short(finish: str) -> str {
+    match finish {
+        "length" => "The reply was cut off because it got too long."
+        "content-filter" => "The model refused to answer."
+        "tool-calls" => "The agent stopped after too many steps."
+        _ => "The reply ended early."
+    }
+}
+
+priv fn word(c: std.json.Cursor, name: str) -> str fails { std.json.Bad } {
+    let .Some(v) = c.opt_field(name)? else { return "" }
+    if v.kind()? is .Str { v.as_str()? } else { "" }
+}
+
+priv fn sources_of(c: std.json.Cursor) -> Vec<pulse.Source> fails { std.json.Bad } {
+    let out: Vec<pulse.Source> = []
+    let .Some(m) = c.opt_field("metadata")? else { return out }
+    let .Some(list) = m.opt_field("sources")? else { return out }
+    while list.next_elem()? is .Some(s) { out.push(pulse.Source { url: word(s, "url")?, title: word(s, "title")?, quote: word(s, "quote")? }) }
+    out
+}
+
+priv fn read_messages(mut list: std.json.Cursor) -> Vec<Message> fails { std.json.Bad } {
+    let out: Vec<Message> = []
+    while list.next_elem()? is .Some(m) {
+        match word(m, "role")? {
+            "user" => out.push(Message { role: .User, parts: read_said(m)? })
+            "reasoning" => reply_part(mut out, .Reasoning { text: word(m, "content")? })
+            "assistant" => {
+                reply_part(mut out, .Text { text: word(m, "content")?, sources: sources_of(m)? })
+                let .Some(calls) = m.opt_field("toolCalls")? else { continue }
+                while calls.next_elem()? is .Some(c) {
+                    let f = c.field("function")?
+                    reply_part(mut out, .Call(Call { id: c.field("id")?.as_str()?, name: word(f, "name")?, input: word(f, "arguments")?, state: .Pending }))
+                }
+            }
+            "tool" => settle(mut out, m.field("toolCallId")?.as_str()?, word(m, "content")?, word(m, "error")?.len() > 0)
+            _ => ()
+        }
+    }
+    out
+}
+
+priv fn reply_part(mut messages: Vec<Message>, part: Part) {
+    if part is .Text { text, .. } { if text.len() == 0 { return } }
+    if part is .Reasoning { text } { if text.len() == 0 { return } }
+    if !model_spoke_last(messages) { messages.push(Message { role: .Assistant }) }
+    let at = messages.len() - 1
+    messages[at].parts.push(part.clone())
+}
+
+priv fn read_said(m: std.json.Cursor) -> Vec<Part> fails { std.json.Bad } {
+    let content = m.field("content")?
+    if content.kind()? is .Str { return [.Text { text: content.as_str()? }] }
+    let out: Vec<Part> = []
+    while content.next_elem()? is .Some(p) {
+        if word(p, "type")? == "text" { out.push(.Text { text: word(p, "text")? }) }
+        let .Some(s) = p.opt_field("source")? else { continue }
+        let file = pulse.File { media_type: word(s, "mimeType")? }
+        if word(s, "type")? == "url" { file.url = word(s, "value")? } else { file.data = word(s, "value")? }
+        out.push(.File { file })
+    }
+    out
+}

@@ -1,0 +1,101 @@
+namespace pulse
+
+pub struct Voice {
+    pub system: str = ""
+    pub tools: Vec<ToolSpec> = []
+    /// A voice of the provider, such as `marin` or `Puck`.
+    pub name: str = ""
+    pub input: AudioFormat = .Pcm24k
+    pub output: AudioFormat = .Pcm24k
+    /// A JSON object. Its members replace those that Pulse sends.
+    pub extra: str = ""
+}
+
+/// One channel.
+@derive(std.Json, Copy, Eq, Show)
+pub enum AudioFormat {
+    /// 16 bits, little endian, 24,000 times a second.
+    Pcm24k
+    /// The same 16,000 times a second. Only Gemini takes it, and only as `Voice.input`.
+    Pcm16k
+    /// G.711 μ-law, as on telephone lines in America. Only OpenAI has it.
+    Pcmu
+    /// G.711 A-law, as on other telephone lines. Only OpenAI has it.
+    Pcma
+}
+
+pub enum VoiceEvent {
+    /// Nothing came within the time given.
+    Quiet
+    /// It comes faster than it plays, so queue it.
+    Audio(Vec<u8>)
+    /// Those of the user can come after the reply to them began.
+    Words { role: Role, text: str }
+    /// The user began to speak. Throw away the audio that has not played.
+    Interrupted
+    /// Answer each of these with `pulse.answer_call`. `Talk.next` then tells the model. It refuses a
+    /// call that was left without an answer, or that waits for a person.
+    Calls(Vec<ToolCall>)
+    /// The model has said all it has to say. Audio may still play.
+    Said { finish: Finish, usage: Usage }
+    /// The conversation goes on.
+    Trouble(Failure)
+    Over
+}
+
+pub struct Endpoint { pub url: str, pub headers: Vec<(str, str)> = [] }
+
+/// `item` names the message of the conversation that it belongs to. A provider without such names
+/// leaves it empty.
+pub enum VoiceMessage {
+    /// The settings were accepted.
+    Ready
+    /// The user spoke, and the words are still to come.
+    WordsPending { item: str }
+    Began
+    Audio { item: str, bytes: Vec<u8> }
+    Words { item: str, role: Role, text: str }
+    /// The user began to speak.
+    UserStarted
+    Calls(Vec<ToolCall>)
+    Ended { finish: Finish, usage: Usage }
+    /// A result that was sent is now part of the conversation.
+    ResultReceived
+    Trouble(Failure)
+    /// A reply that was asked for did not begin. When `again`, it has to be asked for once more.
+    Late { again: bool, why: Failure }
+    Fatal(Failure)
+}
+
+pub enum VoiceCommand {
+    /// `data` is base64.
+    Audio { data: str, format: AudioFormat }
+    Picture { file: File }
+    Text { text: str }
+    /// All results of the calls of one reply.
+    Results { parts: Vec<Part> }
+    /// A provider that replies by itself needs no message for this.
+    Reply
+    Stop
+    /// The user heard only the first `ms` of a message.
+    Cut { item: str, ms: u64 }
+}
+
+pub trait VoiceProvider {
+    fn endpoint(p: Self) -> Endpoint fails { Failure }
+    /// `past` says that the messages before follow it.
+    fn start(p: Self, v: Voice, past: bool) -> str fails { Failure }
+    fn history(p: Self, messages: [Message]) -> Vec<str> fails { Failure }
+    fn read(p: Self, message: str) -> Vec<VoiceMessage> fails { Failure }
+    /// None when the provider does it by itself.
+    fn write(p: Self, command: VoiceCommand) -> Vec<str> fails { Failure }
+    /// The request for a key that a web page can use, and the member of the answer that holds it.
+    fn secret(p: Self, v: Voice) -> (http.ClientRequest, str) fails { Failure }
+}
+
+priv fn with_pairs(ours: (str, str), theirs: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if !theirs.any({ h => std.text.ascii_lower_str(h.0) == std.text.ascii_lower_str(ours.0) }) { out.push(ours.clone()) }
+    for h in theirs { out.push(h.clone()) }
+    out
+}

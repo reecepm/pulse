@@ -1,0 +1,180 @@
+namespace pulse
+
+pub linear struct Talk<M> {
+    pub model: M
+    priv line: http.WsConn
+    priv state: TalkState
+    priv input: AudioFormat
+}
+
+/// Returns when the provider accepted `voice`. What `chat` holds was said before, and all that is
+/// said is added to it.
+pub fn talk<M: VoiceProvider + std.Clone>(model: M, voice: Voice, mut chat: Chat) -> Talk<M>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Failure }
+{
+    for call in chat.waiting() { chat.refuse(call.id, "The conversation went on before this ran.") }
+    let before: Vec<Message> = if chat.compaction is .Some(s) { compacted(s, chat.messages) } else { chat.messages.clone() }
+    let first = VoiceProvider.start(model, voice, before.len() > 0)?
+    let past = VoiceProvider.history(model, before)?
+    let endpoint = VoiceProvider.endpoint(model)?
+    let plain = endpoint.url.starts_with("http://")
+    let url: str = if plain { "ws://${endpoint.url[7..endpoint.url.len()]}" } else { endpoint.url.replace("https://", "wss://") }
+    let config = http.WsDialConfig { allow_insecure: plain, allow_private_ips: plain, client: http.WsClientConfig { max_frame_bytes: 16777216, max_message_bytes: 16777216 } }
+    let dialed = try http.WsConn.connect(url, endpoint.headers, .None, config)
+    let line = match move dialed {
+        .Ok(l) => move l
+        .Err(e) => fail line_failure(e)
+    }
+    let t = Talk { model: model.clone(), line: move line, state: TalkState { format: voice.output }, input: voice.input }
+    let went = try t.greet(first, past)
+    if went is .Err(f) {
+        let why = f.clone()
+        t.drop_line()
+        fail why
+    }
+    t
+}
+
+priv const LINE_NS: u64 = 10000000000
+
+priv fn Talk.greet<M: VoiceProvider>(mut t: Talk<M>, first: str, past: Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Failure } {
+    t.write(first)?
+    let deadline = std.sys.Clock.now() + LINE_NS
+    loop {
+        let .Some(message) = t.read(deadline)? else { fail Failure { kind: .Network, message: "The provider did not answer.", retryable: true } }
+        for m in VoiceProvider.read(t.model, message)? {
+            match m {
+                .Fatal(f) | .Trouble(f) => fail f.clone()
+                .Ready => {
+                    for p in past { t.write(p)? }
+                    return
+                }
+                _ => ()
+            }
+        }
+    }
+}
+
+priv fn Talk.write<M>(mut t: Talk<M>, message: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Failure } {
+    try { t.line.send_text(message, std.sys.Clock.now() + LINE_NS)? } catch { e => fail line_failure(e) }
+}
+
+priv fn Talk.send<M: VoiceProvider>(mut t: Talk<M>, commands: Vec<VoiceCommand>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Failure } {
+    for command in commands { for m in VoiceProvider.write(t.model, command)? { t.write(m)? } }
+}
+
+priv fn Talk.read<M>(mut t: Talk<M>, deadline: u64) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Failure } {
+    loop {
+        let got = try t.line.next_event(deadline)
+        match got {
+            .Err(e) => if e is .Transport(.Timeout {}) { return .None } else { fail line_failure(e) }
+            .Ok(.None) => fail hung_up()
+            .Ok(.Some(event)) => match event {
+                .Message(.Text(text)) => return .Some(text.clone())
+                .Message(.Binary(bytes)) => return .Some(std.text.from_utf8_lossy(bytes))
+                .Closed(how) => match how {
+                    .Clean(.Status { code, reason }) if code != 1000 => fail closed_failure(code, reason)
+                    .Clean(_) => fail hung_up()
+                    .Abnormal => fail Failure { kind: .Network, message: "The connection to the provider broke.", retryable: true }
+                }
+                _ => ()
+            }
+        }
+    }
+}
+
+priv fn hung_up() -> Failure { Failure { kind: .Cancelled, message: "The provider hung up." } }
+
+priv fn closed_failure(code: u16, reason: str) -> Failure {
+    Failure { kind: if code == 1008 || code == 1007 { .Rejected } else { .Server }, message: "The provider hung up: ${if reason.len() > 0 { reason.clone() } else { "it gave no reason." }}", retryable: code != 1008 && code != 1007, code: "$code" }
+}
+
+priv fn line_failure(e: http.WsConnError) -> Failure {
+    if e is .Protocol(.BadUpgrade { status, .. }) { return failure_of(status, "", "The provider refused the connection with status $status.") }
+    Failure { kind: .Network, message: "The connection to the provider failed: $e.", retryable: e is .Transport(.Timeout {}) || e is .Transport(.Network { .. }) || e is .Transport(.Short {}) }
+}
+
+/// `sound` is in the form `Voice.input`. Send silence too: the provider finds the end of a sentence
+/// by it.
+pub fn Talk.hear<M: VoiceProvider>(mut t: Talk<M>, sound: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Failure } {
+    if sound.len() == 0 { return }
+    t.state.user_sent = true
+    t.send([.Audio { data: std.enc.base64_str(sound, .Standard), format: t.input }])?
+}
+
+/// The model stops talking and answers it.
+pub fn Talk.say<M: VoiceProvider>(mut t: Talk<M>, mut chat: Chat, text: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Failure } {
+    let out: Vec<VoiceCommand> = []
+    talk_settle(mut t.state, mut chat, mut out)
+    talk_stop(mut t.state, mut chat, std.sys.Clock.now(), mut out)
+    chat.user(text)
+    t.state.user_sent = false
+    t.state.speaking_at = .None
+    out.push(.Text { text: text.clone() })
+    t.state.wanted = true
+    talk_ask(mut t.state, mut out)
+    t.send(out)?
+}
+
+/// The model does not answer it by itself.
+pub fn Talk.show<M: VoiceProvider>(mut t: Talk<M>, mut chat: Chat, picture: File) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Failure } {
+    let out: Vec<VoiceCommand> = []
+    talk_settle(mut t.state, mut chat, mut out)
+    out.push(.Picture { file: picture.clone() })
+    t.send(out)?
+    chat.messages.push(Message { role: .User, parts: [.File { file: picture.clone() }] })
+    t.state.speaking_at = .None
+}
+
+/// Throw away the audio that has not played.
+pub fn Talk.interrupt<M: VoiceProvider>(mut t: Talk<M>, mut chat: Chat) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Failure } {
+    let out: Vec<VoiceCommand> = []
+    talk_stop(mut t.state, mut chat, std.sys.Clock.now(), mut out)
+    t.send(out)?
+}
+
+pub fn Talk.next<M: VoiceProvider>(mut t: Talk<M>, mut chat: Chat, wait_ms: u64) -> VoiceEvent needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Failure } {
+    let deadline = std.sys.Clock.now() + wait_ms * 1000000
+    let results: Vec<VoiceCommand> = []
+    if talk_next_event(mut t.state) is .Some(event) { return event }
+    talk_settle(mut t.state, mut chat, mut results)
+    t.send(results)?
+    loop {
+        let got = try t.read(deadline)
+        let message = match got {
+            .Ok(.Some(text)) => text.clone()
+            .Ok(.None) => return .Quiet
+            .Err(f) => if f.kind is .Cancelled { return .Over } else { fail f.clone() }
+        }
+        for m in VoiceProvider.read(t.model, message)? {
+            if m is .Fatal(f) { fail f.clone() }
+            let out = talk_apply(mut t.state, mut chat, m, std.sys.Clock.now())
+            t.send(out)?
+        }
+        if talk_next_event(mut t.state) is .Some(event) { return event }
+    }
+}
+
+pub fn Talk.hang_up<M>(move t: Talk<M>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let Talk { line, .. } = move t
+    http.WsConn.close(move line, http.WsClose.normal(), 1000)
+}
+
+priv fn Talk.drop_line<M>(move t: Talk<M>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Talk { line, .. } = move t
+    http.WsConn.abort(move line)
+}
+
+/// A key with which a web page starts a conversation with the provider by itself, within a minute.
+/// The audio and the tools are then the page's own.
+///
+/// Whoever has the key can run up your bill, so check who asks for it. With one from OpenAI, the
+/// page can change every setting of `voice`. One from Gemini is good for one conversation with
+/// these.
+pub fn talk_secret<M: Provider + VoiceProvider>(model: M, voice: Voice) -> str needs { http.Client, std.sys.Clock } fails { Failure } {
+    let (request, name) = VoiceProvider.secret(model, voice)?
+    ask_once<str>(request, 2, { (status: u16, headers: http.ClientHeaders, body: [u8]) -> Failure => Provider.refused(model, status, headers, body) }, { (b: [u8]) -> Result<str, Failure> =>
+        let found = try { std.json.Cursor.new(b).str_or(name, "")? } catch { std.json.Bad { .. } => "" }
+        if found.len() > 0 { .Ok(found) } else { .Err(broken("the answer has no key")) }
+    })?
+}

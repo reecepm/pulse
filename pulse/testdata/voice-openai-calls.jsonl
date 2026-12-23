@@ -1,0 +1,10 @@
+{"type":"response.created","response":{"id":"resp_test1","status":"in_progress"}}
+{"type":"response.done","response":{"id":"resp_test1","status":"completed","status_details":null,"output":[{"type":"function_call","id":"item_call_test1","call_id":"call_test1","name":"roll_die","arguments":"{}"},{"type":"function_call","id":"item_call_test2","call_id":"call_test2","name":"get_weather","arguments":"{\"city\":\"Oslo\"}"}],"usage":{"total_tokens":38,"input_tokens":30,"output_tokens":8,"input_token_details":{"cached_tokens":0}}}}
+{"type":"error","event_id":"event_test1","error":{"type":"invalid_request_error","code":"conversation_already_has_active_response","message":"A reply is under way.","event_id":"reply"}}
+{"type":"response.created","response":{"id":"resp_test2","status":"in_progress"}}
+{"type":"response.done","response":{"id":"resp_test2","status":"completed","status_details":null,"output":[],"usage":{"total_tokens":2,"input_tokens":1,"output_tokens":1,"input_token_details":{"cached_tokens":0}}}}
+{"type":"conversation.item.added","item":{"id":"item_out1","type":"function_call_output","call_id":"call_test1"}}
+{"type":"conversation.item.added","item":{"id":"item_out2","type":"function_call_output","call_id":"call_test2"}}
+{"type":"response.created","response":{"id":"resp_test3","status":"in_progress"}}
+{"type":"response.output_audio_transcript.delta","response_id":"resp_test3","item_id":"item_model3","delta":"You rolled a four."}
+{"type":"response.done","response":{"id":"resp_test3","status":"completed","status_details":null,"output":[],"usage":{"total_tokens":45,"input_tokens":40,"output_tokens":5,"input_token_details":{"cached_tokens":0}}}}

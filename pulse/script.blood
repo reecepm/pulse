@@ -1,0 +1,219 @@
+namespace pulse
+
+pub struct Scripts {
+    /// The tools that a script may call. An `external` one is left out, because its result comes
+    /// from elsewhere.
+    pub kit: Vec<ToolSpec>
+    pub engine: std.sys.Command = node_engine()
+    pub most_calls: u64 = 200
+    /// In characters, of the result that the model reads.
+    pub most_text: u64 = 32000
+    /// How long a script may think between two calls of tools.
+    pub wait_ms: u64 = 30000
+}
+
+priv const SCRIPT_MANUAL: str = "Lets you call the tools below from JavaScript. You see the value that the script returns, and not what each tool gave. Choose it when a task takes many calls, a loop, or a large result of which you need a small part.\n\nWrite the statements of an async function, in JavaScript and not in TypeScript. Keep the returned value small, and make it something that JSON can hold. Use console.log if you want to look at a step.\nPut await before each call. Start calls together with Promise.all if none of them needs the result of another.\nA JSON object or list from a tool is already parsed. Any other result is a string.\nIf a tool fails, its call throws a ToolError. If the script fails, you are told which calls succeeded, so leave them out of the next script.\nThe script cannot reach the network or files, import modules, use eval or set timers. An integer above 2^53 arrives as a bigint.\n\n"
+
+@derive(std.Json, Schema)
+priv struct ScriptInput {
+    /// The body of an async function.
+    pub script: str
+}
+
+pub fn Scripts.tools(s: Scripts) -> Vec<ToolSpec> {
+    let kit = offered(s.kit)
+    if kit.len() == 0 { return [] }
+    [ToolSpec { name: "run_script", description: "${SCRIPT_MANUAL}${declare_tools(kit)}", input_schema: schema_of<ScriptInput>(), alone: true }]
+}
+
+priv fn offered(kit: Vec<ToolSpec>) -> Vec<ToolSpec> { kit.filter({ t => !t.external }) }
+
+pub fn Scripts.has(s: Scripts, call: AnyCall) -> bool { offered(s.kit).len() > 0 && call.name == "run_script" }
+
+@derive(std.Json)
+priv struct Settled { pub key: str, pub output: Output, pub error: Option<str> = .None }
+
+@derive(std.Json)
+priv struct Pause { pub key: str, pub terms: Option<str> = .None, pub memo: str = "" }
+
+@derive(std.Json)
+priv struct Journal {
+    pub now: u64 = 0
+    pub done: Vec<Settled> = []
+    pub pauses: Vec<Pause> = []
+}
+
+priv struct Session {
+    priv call: ToolCall
+    priv journal: Journal
+    priv seen: Vec<str> = []
+    priv worked: Vec<str> = []
+    priv files: Vec<File> = []
+}
+
+/// Each call of a tool that the script makes goes to `on_check`. The check of `pulse.run_checked`
+/// sees only the script, so this one has to guard the tools.
+///
+/// When the check says `.Ask`, the script stops, and `Chat.asking` has a question. `Chat.respond`
+/// settles it with `true`, and any other answer denies the call. `Chat.deny` ends the whole script.
+///
+/// After an answer the script starts again, and the calls that were made give what they gave before
+/// without running again.
+pub fn Scripts.answer<T: Tools, R: ToolOutput>(s: Scripts, call: ToolCall, on_check: T -> Verdict, on_call: (T, ToolCall) -> Result<R, ToolError>) -> Output needs { std.sys.Process, std.sys.Clock } fails { ToolError } {
+    let input = try { std.json.decode<ScriptInput>(call.input)? } catch { e => fail ToolError { message: explain_bad(e) } }
+    let run = session_of(call)
+    let kit = offered(s.kit)
+    let first = ScriptStart { names: kit.map({ t => t.name.clone() }), script: input.script, now: run.journal.now, seed: seed_of(call.key), most_text: s.most_text }
+    let child = start_script(s.engine, first)?
+    let inbox = std.bytes.Bytes.new()
+    let heard = false
+    loop {
+        let got = try script_line(mut child, mut inbox, s.wait_ms)
+        let said = match got {
+            .Ok(said) => said.clone()
+            .Err(e) => {
+                std.sys.IoChild.abort(move child)
+                if !heard && old_node(s.engine) is .Some(version) { fail ToolError { message: "Scripts need Node 22.13 or later, but not 23.0 to 23.4. `${s.engine.program}` is $version." } }
+                return s.report(run, ScriptSaid { error: .Some(e.message.clone()) })
+            }
+        }
+        heard = true
+        if said.calls.len() == 0 {
+            std.sys.IoChild.abort(move child)
+            return s.report(run, said)
+        }
+        let replies: Vec<ScriptAnswer> = []
+        for wanted in said.calls {
+            let one = run.nested(wanted)
+            if run.seen.len() > s.most_calls {
+                std.sys.IoChild.abort(move child)
+                return s.report(run, ScriptSaid { error: .Some("The script was stopped, because it can make only ${s.most_calls} calls.") })
+            }
+            let settled = try run.settle(kit, one, on_check, on_call)
+            match settled {
+                .Ok(x) => replies.push(run.replay(one, x))
+                .Err(e) => {
+                    std.sys.IoChild.abort(move child)
+                    fail ToolError { memo: std.json.encode(run.journal), ..e.clone() }
+                }
+            }
+        }
+        let _ = try child.write_all(std.bytes.of_str("${std.json.encode(replies)}\n"))
+    }
+}
+
+priv fn session_of(call: ToolCall) -> Session needs { std.sys.Clock } {
+    let old = try std.json.decode<Journal>(call.memo)
+    let journal = match old { .Ok(j) => j.clone(), .Err(_) => Journal { now: std.sys.Clock.now() / 1000000 } }
+    Session { call: call.clone(), journal }
+}
+
+priv fn seed_of(key: str) -> u64 {
+    let seed: u64 = 0
+    for b in std.bytes.of_str(key) { seed = (seed * 31 + b.to_u64()) % 4294967296 }
+    seed
+}
+
+/// The key follows from what a call asks and not from its place, because the script can take
+/// another turn the second time.
+priv fn Session.nested(mut run: Session, wanted: Scripted) -> ToolCall {
+    let first = fingerprint([run.call.key.clone(), wanted.name.clone(), wanted.input.clone()])
+    let times = run.seen.filter({ k => k == first }).len()
+    run.seen.push(first.clone())
+    let key = fingerprint([first, "$times"])
+    let answers: Vec<str> = []
+    let memo: str = ""
+    for a in run.answers_to(key) {
+        if a.pause.terms is .None {
+            answers.push(a.answer.clone())
+            memo = a.pause.memo.clone()
+        }
+    }
+    ToolCall { id: "${run.call.id}.${run.seen.len()}", name: wanted.name.clone(), input: wanted.input.clone(), key, answers, memo }
+}
+
+priv struct Answered { pause: Pause, answer: str }
+
+priv fn Session.answers_to(run: Session, key: str) -> Vec<Answered> {
+    let out: Vec<Answered> = []
+    for i in 0..std.num.min<u64>(run.call.answers.len(), run.journal.pauses.len()) {
+        let pause = run.journal.pauses[i].clone()
+        if pause.key == key { out.push(Answered { pause, answer: run.call.answers[i].clone() }) }
+    }
+    out
+}
+
+priv fn Session.settle<T: Tools, R: ToolOutput>(mut run: Session, kit: Vec<ToolSpec>, one: ToolCall, on_check: T -> Verdict, on_call: (T, ToolCall) -> Result<R, ToolError>) -> Settled fails { ToolError } {
+    for d in run.journal.done { if d.key == one.key { return d.clone() } }
+    let result = try run.attempt(kit, one, on_check, on_call)
+    let settled = match result {
+        .Ok(o) => Settled { key: one.key.clone(), output: o.clone() }
+        .Err(e) => {
+            if e.question is .Some(_) || e.sign_in is .Some(_) { fail e.clone() }
+            Settled { key: one.key.clone(), output: Output {}, error: .Some(e.message.clone()) }
+        }
+    }
+    run.journal.done.push(settled.clone())
+    settled
+}
+
+priv fn Session.attempt<T: Tools, R: ToolOutput>(mut run: Session, kit: Vec<ToolSpec>, one: ToolCall, on_check: T -> Verdict, on_call: (T, ToolCall) -> Result<R, ToolError>) -> Output fails { ToolError } {
+    if !kit.any({ t => t.name == one.name }) { fail ToolError { message: "There is no tool named `${one.name}`." } }
+    let wanted = try { one.decode<T>()? } catch { e => fail ToolError { message: e.reason } }
+    match on_check(wanted) {
+        .Go => ()
+        .Deny { why } => fail ToolError { message: why }
+        .Ask { why, terms } => run.need_yes(one, why, terms)?
+    }
+    let result = on_call(wanted, one)
+    match result {
+        .Ok(r) => ToolOutput.output(r)
+        .Err(e) => {
+            if e.question is .Some(_) { run.journal.pauses.push(Pause { key: one.key.clone(), memo: e.memo.clone() }) }
+            fail e.clone()
+        }
+    }
+}
+
+priv fn Session.need_yes(mut run: Session, one: ToolCall, why: str, terms: str) fails { ToolError } {
+    let answer: Option<str> = .None
+    for a in run.answers_to(one.key) { if a.pause.terms is .Some(t) && t == terms { answer = .Some(a.answer.clone()) } }
+    let .Some(answer) = answer else {
+        run.journal.pauses.push(Pause { key: one.key.clone(), terms: .Some(terms.clone()) })
+        let text: str = "$why\nTool: ${one.name}\nInput: ${one.input}"
+        if terms.len() > 0 { text.push("\nTerms: $terms") }
+        fail ask_for<bool>(text)
+    }
+    let yes = (try std.json.decode<bool>(answer)).ok() ?? false
+    if !yes { fail ToolError { message: "The user did not allow this call." } }
+}
+
+priv fn Session.replay(mut run: Session, one: ToolCall, s: Settled) -> ScriptAnswer {
+    if s.error is .Some(e) { return ScriptAnswer { output: e.clone(), failed: true } }
+    run.worked.push("${one.name} ${one.input}")
+    for f in s.output.files { run.files.push(f.clone()) }
+    ScriptAnswer { output: s.output.text.clone(), failed: false }
+}
+
+priv fn Scripts.report(s: Scripts, run: Session, said: ScriptSaid) -> Output {
+    let parts: Vec<str> = []
+    match said.error {
+        .Some(e) => {
+            parts.push("\"error\":${std.json.encode(e)}")
+            let shown: Vec<str> = []
+            let left = s.most_text
+            for w in run.worked { if w.len() < left { left -= w.len(); shown.push(w.clone()) } }
+            parts.push("\"calls_that_worked\":${std.json.encode(shown)}")
+            if shown.len() < run.worked.len() { parts.push("\"calls_not_listed\":${run.worked.len() - shown.len()}") }
+        }
+        .None => {
+            let value = said.value ?? "null"
+            if said.size > s.most_text {
+                parts.push("\"beginning_of_result\":${std.json.encode(value)}")
+                parts.push("\"note\":\"The result has ${said.size} characters. Return less.\"")
+            } else { parts.push("\"result\":$value") }
+        }
+    }
+    if said.logs.len() > 0 { parts.push("\"logs\":${std.json.encode(said.logs)}") }
+    Output { text: "{${std.text.join(parts, ",")}}", files: run.files.clone() }
+}

@@ -1,0 +1,183 @@
+namespace pulse
+
+@derive(Eq, Show)
+priv struct Challenge { about: str = "", error: str = "", scopes: Vec<str> = [] }
+
+/// One header can hold challenges of several schemes.
+priv fn read_challenge(headers: Vec<str>) -> Challenge {
+    let out = Challenge {}
+    for header in headers {
+        let h = std.bytes.of_str(header)
+        let bearer = false
+        let i: u64 = 0
+        while i < h.len() {
+            if h[i] == ' ' || h[i] == ',' || h[i] == '\t' { i += 1; continue }
+            let from = i
+            while i < h.len() && !(h[i] == ' ' || h[i] == ',' || h[i] == '\t' || h[i] == '=') { i += 1 }
+            let word = std.text.ascii_lower_str(std.text.from_utf8_lossy(h[from..i]))
+            while i < h.len() && h[i] == ' ' { i += 1 }
+            if i >= h.len() || h[i] != '=' { bearer = word == "bearer"; continue }
+            i += 1
+            while i < h.len() && h[i] == ' ' { i += 1 }
+            let value: Vec<u8> = []
+            if i < h.len() && h[i] == '"' {
+                i += 1
+                while i < h.len() && h[i] != '"' {
+                    if h[i] == '\\' && i + 1 < h.len() { i += 1 }
+                    value.push(h[i])
+                    i += 1
+                }
+                i += 1
+            } else {
+                while i < h.len() && h[i] != ',' && h[i] != ' ' { value.push(h[i]); i += 1 }
+            }
+            if !bearer { continue }
+            let text = std.text.from_utf8_lossy(value)
+            match word {
+                "resource_metadata" => out.about = text
+                "error" => out.error = text
+                "scope" => for s in text.split(" ") { add_new(mut out.scopes, s) }
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+priv fn challenge_of(request: http.ClientRequest) -> Challenge needs { http.Client, std.sys.Clock } fails { Failure } {
+    let bare = request.clone()
+    bare.headers.remove("authorization")
+    let (status, headers, _) = post_call(bare, Link {}, RpcCall { method: "tools/list" })?
+    if status == 401 || status == 403 { read_challenge(headers.get_all("www-authenticate")) } else { Challenge {} }
+}
+
+@derive(Eq, Show)
+priv struct Guard { resource: str, issuers: Vec<str>, scopes: Vec<str> }
+
+priv fn guard_of(server: str, asked: Challenge, local: bool) -> Guard needs { http.Client } fails { Failure } {
+    let u = safe_url(server, local)?
+    let root = origin_of(u)
+    let places: Vec<str> = []
+    if asked.about.len() > 0 { places.push(asked.about.clone()) }
+    if u.path.len() > 1 { places.push("$root/.well-known/oauth-protected-resource${u.path}") }
+    places.push("$root/.well-known/oauth-protected-resource")
+    for place in places {
+        let .Some(page) = read_page(place, local)? else { continue }
+        let guard = try {
+            let c = std.json.Cursor.new(page)
+            Guard { resource: label(c, "resource")?, issuers: texts_of(c, "authorization_servers")?, scopes: texts_of(c, "scopes_supported")? }
+        } catch { std.json.Bad { .. } => continue }
+        if !covers(guard.resource, server) { fail Failure { kind: .Auth, message: "The MCP server says that its sign-in is for `${guard.resource}`, which is another server." } }
+        if guard.issuers.len() == 0 { fail Failure { kind: .Auth, message: "The MCP server does not name a sign-in service." } }
+        return guard
+    }
+    fail Failure { kind: .Auth, message: "The MCP server does not say where to sign in." }
+}
+
+priv fn covers(resource: str, server: str) -> bool {
+    let (r, s) = try { (std.url.parse(resource)?, std.url.parse(server)?) } catch { std.Malformed { .. } => return false }
+    if origin_of(r) != origin_of(s) || r.query is .Some(_) && r.query != s.query { return false }
+    let above: str = if r.path.ends_with("/") { r.path.clone() } else { "${r.path}/" }
+    "${s.path}/".starts_with(above)
+}
+
+priv fn choose_issuer(guard: Guard, app: McpApp, before: Option<McpLogin>) -> str fails { Failure } {
+    if app.issuer.len() > 0 {
+        for i in guard.issuers { if same_issuer(i, app.issuer) { return i.clone() } }
+        fail Failure { kind: .Auth, message: "The MCP server does not use the sign-in service `${app.issuer}`, which `McpApp.issuer` names." }
+    }
+    if before is .Some(b) { for i in guard.issuers { if same_issuer(i, b.issuer) { return i.clone() } } }
+    guard.issuers[0].clone()
+}
+
+@derive(Eq, Show)
+priv struct Service {
+    issuer: str
+    page: str
+    token_url: str
+    register_url: str
+    scopes: Vec<str>
+    proofs: Vec<str>
+    takes_pages: bool
+    names_issuer: bool
+}
+
+priv fn service_of(issuer: str, local: bool) -> Service needs { http.Client } fails { Failure } {
+    let u = safe_url(issuer, local)?
+    let root = origin_of(u)
+    let path: str = if u.path.ends_with("/") { u.path[0..u.path.len() - 1].clone() } else { u.path.clone() }
+    let places: Vec<str> = ["$root/.well-known/oauth-authorization-server$path", "$root/.well-known/openid-configuration$path"]
+    if path.len() > 0 { places.push("$root$path/.well-known/openid-configuration") }
+    for place in places {
+        let .Some(page) = read_page(place, local)? else { continue }
+        let (service, codes) = try {
+            let c = std.json.Cursor.new(page)
+            (Service {
+                issuer: label(c, "issuer")?, page: label(c, "authorization_endpoint")?, token_url: label(c, "token_endpoint")?
+                register_url: label(c, "registration_endpoint")?, scopes: texts_of(c, "scopes_supported")?
+                proofs: texts_of(c, "token_endpoint_auth_methods_supported")?, takes_pages: says_yes(c, "client_id_metadata_document_supported")?
+                names_issuer: says_yes(c, "authorization_response_iss_parameter_supported")?
+            }, texts_of(c, "code_challenge_methods_supported")?)
+        } catch { std.json.Bad { .. } => continue }
+        if !same_issuer(service.issuer, issuer) { fail Failure { kind: .Auth, message: "The sign-in service `$issuer` calls itself `${service.issuer}`." } }
+        if !codes.contains("S256") { fail Failure { kind: .Auth, message: "The sign-in service `$issuer` does not protect the sign-in with PKCE and S256." } }
+        let _ = safe_url(service.page, local)?
+        let _ = safe_url(service.token_url, local)?
+        if service.register_url.len() > 0 { let _ = safe_url(service.register_url, local)? }
+        return service
+    }
+    fail Failure { kind: .Auth, message: "The sign-in service `$issuer` does not describe itself." }
+}
+
+priv fn safe_url(text: str, local: bool) -> std.url.Url fails { Failure } {
+    if !std.bytes.of_str(text).all({ b => b > ' ' && b < 127 && !"\"<>\\^`{|}".contains(std.text.from_utf8_lossy([b])) }) { fail not_ready("`$text` is not an address.") }
+    let u = try { std.url.parse(text)? } catch { _ => fail not_ready("`$text` is not an address.") }
+    if u.userinfo.len() > 0 || u.fragment is .Some(_) || !(u.scheme == "https" || (local && is_local(text))) {
+        fail Failure { kind: .Auth, message: "Signing in through `$text` is not safe, because it is not a plain HTTPS address." }
+    }
+    u
+}
+
+priv fn is_local(text: str) -> bool {
+    let u = try { std.url.parse(text)? } catch { std.Malformed { .. } => return false }
+    u.scheme == "http" && (u.host == "127.0.0.1" || u.host == "localhost" || u.host == "[::1]")
+}
+
+priv fn origin_of(u: std.url.Url) -> str { "${u.scheme}://${u.host}${if u.port is .Some(p) { ":$p" } else { "" }}" }
+
+/// Services differ in whether they write a last `/`.
+priv fn same_issuer(a: str, b: str) -> bool { a == b || "$a/" == b || a == "$b/" }
+
+priv fn add_new(mut list: Vec<str>, s: str) { if s.len() > 0 && !list.contains(s) { list.push(s.clone()) } }
+
+priv fn texts_of(c: std.json.Cursor, name: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let .Some(list) = c.opt_field(name)? else { return out }
+    if !(list.kind()? is .Array) { return out }
+    while list.next_elem()? is .Some(v) { if v.kind()? is .Str { out.push(v.as_str()?) } }
+    out
+}
+
+priv fn says_yes(c: std.json.Cursor, name: str) -> bool fails { std.json.Bad } {
+    let .Some(v) = c.opt_field(name)? else { return false }
+    std.text.from_utf8_lossy(v.raw()?) == "true"
+}
+
+priv fn with_valid_header(r: http.ClientRequest, name: str, value: str) -> http.ClientRequest {
+    let same = r.clone()
+    r.clone().with_header(name, value) ?? same
+}
+
+priv fn read_page(url: str, local: bool) -> Option<str> needs { http.Client } fails { Failure } {
+    let _ = safe_url(url, local)?
+    let (status, body) = send_small(with_valid_header(http.ClientRequest.get(url), "accept", "application/json"))?
+    if status == 200 { .Some(body) } else { .None }
+}
+
+priv fn send_small(request: http.ClientRequest) -> (u16, str) needs { http.Client } fails { Failure } {
+    let sent = try http.Client.execute(request.clone().with_max_response_bytes(1048576))
+    match sent {
+        .Ok(r) => (r.status, std.text.from_utf8_lossy(r.body))
+        .Err(e) => fail Failure { message: "The connection to the sign-in service failed: ${what_broke(e)}.", ..network_failure(e) }
+    }
+}

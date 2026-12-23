@@ -1,0 +1,190 @@
+namespace pulse.ui
+
+/// `Line.follow` drives it in a desktop app, and `Remote.post` and `Remote.took` in a web page.
+pub struct Remote {
+    pub url: str
+    /// Where to post for the stored chat. The server answers with `pulse.AgUiStream.load`.
+    pub load_url: str = ""
+    pub thread: str
+    pub headers: Vec<(str, str)> = []
+    /// This app runs them itself. A call of one waits for `ChatState.respond`.
+    pub tools: Vec<pulse.ToolSpec> = []
+    priv said: pulse.Chat = pulse.Chat.new()
+    priv runs: u64 = 0
+    priv status: u16 = 0
+    priv reader: AgUiReader = AgUiReader.new()
+    priv outbox: str = ""
+}
+
+/// Set the other fields before the first use.
+pub fn Remote.new(url: str, thread: str) -> Remote { Remote { url: url.clone(), thread: thread.clone() } }
+
+@derive(Eq, Show)
+pub struct Post { pub url: str, pub headers: Vec<(str, str)>, pub body: str }
+
+/// `.None` for `.Stop`.
+pub fn Remote.start(mut r: Remote, order: Order) -> Option<Post> {
+    r.runs += 1
+    r.status = 0
+    r.reader = AgUiReader.new()
+    let url = r.url.clone()
+    let messages: str = "[]"
+    let resume: str = "[]"
+    match order {
+        .Stop => return .None
+        .Load => url = r.load_url.clone()
+        .Say { text, files } => { r.said.user_with(text, files); messages = r.said.ag_ui_messages() }
+        .Again => messages = r.said.ag_ui_messages()
+        .Resume { answers } => { messages = put_results(answers); resume = put_resume(answers) }
+    }
+    let headers = r.headers.clone()
+    headers.push(("content-type", "application/json"))
+    headers.push(("accept", "text/event-stream"))
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("threadId", r.thread)
+    w.field_str("runId", "run-${r.runs}")
+    put_raw(mut w, "messages", messages)
+    put_raw(mut w, "tools", put_tools(r.tools))
+    put_raw(mut w, "resume", resume)
+    put_raw(mut w, "context", "[]")
+    put_raw(mut w, "state", "{}")
+    put_raw(mut w, "forwardedProps", "{}")
+    w.end_object()
+    .Some(Post { url, headers, body: w.finish() })
+}
+
+pub fn Remote.began(mut r: Remote, status: u16) { r.status = status }
+
+pub fn Remote.feed(mut r: Remote, bytes: [u8]) -> Vec<News> {
+    if r.status < 200 || r.status > 299 { return [] }
+    let news = r.reader.feed(bytes)
+    for n in news {
+        let .Chat { messages } = n else { continue }
+        r.said = pulse.Chat.new()
+        for m in messages { if m.role is .User { r.said.messages.push(pulse.Message { role: .User, parts: said_parts(m) }) } }
+    }
+    news
+}
+
+pub fn Remote.ended(mut r: Remote) -> Vec<News> {
+    if r.status == 409 { return [.Failed { why: "This chat has changed. Try again to load it.", stale: true }] }
+    if r.status < 200 || r.status > 299 { return [.Failed { why: "The server answered with status ${r.status}." }] }
+    r.reader.ended()
+}
+
+pub fn Remote.lost(mut r: Remote) -> Vec<News> {
+    if r.status == 0 { [.Failed { why: "The server could not be reached." }] } else { r.ended() }
+}
+
+/// Runs until the window closes. Call it on the thread beside the window.
+pub fn Line.follow(line: Line, move remote: Remote) needs { http.Client, std.sys.Net, std.tasks.Tasks } {
+    let r = move remote
+    while line.take_order() is .Some(order) {
+        let .Some(post) = r.start(order) else { continue }
+        line.stoppable({ => line.fetch(mut r, post) })
+    }
+}
+
+fn Line.fetch(line: Line, mut r: Remote, post: Post) needs { http.Client, std.sys.Net } {
+    let request = http.ClientRequest.post(post.url).with_json_body(post.body).with_timeout(pulse.PATIENT)
+    for (name, value) in post.headers {
+        request = try { request.with_header(name, value)? } catch {
+            _ => { line.push(.Failed { why: "The header $name holds characters that cannot be sent." }); return }
+        }
+    }
+    let opened = try http.Client.open(request)
+    let .Ok(o) = move opened else { line.push_all(r.lost()); return }
+    let (status, _, body) = http.OpenedResponse.into_parts(move o)
+    defer http.Client.close_body_quiet(move body)
+    r.began(status)
+    loop {
+        let got = try http.Client.read_body(mut body, http.CLIENT_READ_CHUNK_BYTES)
+        let .Ok(chunk) = got else { line.push_all(r.lost()); break }
+        line.push_all(r.feed(chunk.data))
+        if chunk.done { line.push_all(r.ended()); break }
+    }
+}
+
+fn Line.push_all(line: Line, news: Vec<News>) needs { std.sys.Net } { for n in news { line.push(n.clone()) } }
+
+priv fn said_parts(m: Message) -> Vec<pulse.Part> {
+    let out: Vec<pulse.Part> = []
+    for p in m.parts {
+        match p {
+            .Text { text, .. } => out.push(.Text { text: text.clone() })
+            .File { file } => out.push(.File { file: file.clone() })
+            .Reasoning { .. } | .Call(_) => ()
+        }
+    }
+    out
+}
+
+priv fn put_results(answers: [Answer]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for a in answers {
+        if !(a.ask.kind is .External) { continue }
+        w.begin_object()
+        w.field_str("id", "result-${a.call}")
+        w.field_str("role", "tool")
+        w.field_str("toolCallId", a.call)
+        match a.choice {
+            .Respond { answer } => w.field_str("content", answer)
+            .Deny { why } => { w.field_str("content", why); w.field_str("error", if why.len() > 0 { why } else { NOT_ALLOWED }) }
+            .Approve => w.field_str("content", "")
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+priv fn put_resume(answers: [Answer]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for a in answers {
+        if a.ask.kind is .External { continue }
+        let dropped = a.choice is .Deny { .. } && a.ask.kind is .Question { .. }
+        w.begin_object()
+        w.field_str("interruptId", a.ask.id)
+        w.field_str("status", if dropped { "cancelled" } else { "resolved" })
+        if !dropped { put_payload(mut w, a) }
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+priv fn put_payload(mut w: std.json.Writer, a: Answer) {
+    match a.choice {
+        .Respond { answer } => if a.ask.kind is .Question { schema } && schema.len() > 0 { put_raw(mut w, "payload", answer) } else { w.field_str("payload", answer) }
+        .Approve => put_raw(mut w, "payload", r#"{"approved":true}"#)
+        .Deny { why } => {
+            w.key("payload")
+            w.begin_object()
+            w.field("approved", false)
+            w.field_str("reason", why)
+            w.end_object()
+        }
+    }
+}
+
+priv fn put_tools(tools: [pulse.ToolSpec]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for t in tools {
+        w.begin_object()
+        w.field_str("name", t.name)
+        w.field_str("description", t.description)
+        put_raw(mut w, "parameters", t.input_schema)
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+priv fn put_raw(mut w: std.json.Writer, name: str, json: str) {
+    let went = try w.field_raw(name, json)
+    if went is .Err(_) { w.field_str(name, json) }
+}

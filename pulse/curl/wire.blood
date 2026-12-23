@@ -1,0 +1,152 @@
+namespace pulse.curl
+
+pub shareable extern service Curl {
+    fn open(allow_http: i32, ca_file: [u8]) -> u64 = "pulse_curl_open"
+    fn close(wire: u64) = "pulse_curl_close"
+    fn send(wire: u64, tag: u64, method: [u8], url: [u8], headers: [u8], body: [u8], connect_ms: u64, headers_ms: u64, idle_ms: u64, total_ms: u64) -> i32 = "pulse_curl_send"
+    fn drop(wire: u64, tag: u64) = "pulse_curl_drop"
+    fn hear(wire: u64, within_ms: u64) -> i64 = "pulse_curl_hear"
+    fn take(wire: u64, mut out: [u8]) = "pulse_curl_take"
+}
+
+priv const CANCEL_CHECK_MS: u64 = 50
+
+/// Follows no redirect. `hear` returns within 50 ms, so that its caller can look for cancellation.
+///
+/// The libcurl that comes with macOS cannot open more than about 1,000 connections.
+pub layer Wire.Curl(config: Config): pulse.Wire needs { Curl } {
+    let wire: u64 = open_wire(config)
+    let news: std.sync.Mutex<Vec<(u64, pulse.WireEvent)>> = no_news()
+    defer close_wire(wire)
+    fn send(tag: u64, move request: http.ClientRequest) {
+        if try_send(wire, tag, request) is .Some(e) { news.with { mut n => n.push((tag, .Lost(e.clone()))) } }
+    }
+    fn hear(within_ms: u64) -> Vec<(u64, pulse.WireEvent)> fails { pulse.Failure } {
+        let early = news.with { mut n => std.mem.replace(mut n, []) }
+        let late = heard(wire, if early.len() > 0 { 0 } else { std.num.min<u64>(within_ms, CANCEL_CHECK_MS) })?
+        for n in move late { early.push(n) }
+        early
+    }
+    fn drop(tag: u64) {
+        Curl.drop(wire, tag)
+        news.with { mut n => n.retain({ e => e.0 != tag }) }
+    }
+}
+
+priv fn open_wire(config: Config) -> u64 needs { Curl } { Curl.open(if config.allow_http { 1 } else { 0 }, "${config.ca_file}\0") }
+
+priv fn close_wire(wire: u64) needs { Curl } { Curl.close(wire) }
+
+priv fn no_news() -> std.sync.Mutex<Vec<(u64, pulse.WireEvent)>> { std.sync.Mutex.new([]) }
+
+/// Without `ca_file`, a server's certificate must be one that the system trusts. On Linux that is
+/// the bundle that libcurl was built with, which `curl-config --ca` prints. A small container image
+/// may lack it.
+pub struct Config {
+    /// Without it, plain HTTP reaches only `localhost`, 127.0.0.0/8 and `::1`.
+    pub allow_http: bool = false
+    /// A PEM file of certificates to trust in place of the system's. The libcurl of macOS goes on
+    /// trusting the system's too.
+    pub ca_file: str = ""
+}
+
+priv fn try_send(wire: u64, tag: u64, r: http.ClientRequest) -> Option<http.ClientError> needs { Curl } {
+    let headers = std.bytes.Bytes.new()
+    for h in r.headers.entries() {
+        headers.push_str(h.name)
+        headers.push_str(": ")
+        headers.push_bytes(h.value)
+        headers.push_byte(0)
+    }
+    if !r.headers.contains("content-type") { headers.push_str("content-type: ${r.body.default_content_type() ?? ""}\0") }
+    headers.push_str("Expect:\0")
+    let code = match r.body {
+        .Empty => send_body(wire, tag, r, headers, b"")
+        .Bytes(data) => send_body(wire, tag, r, headers, data)
+        .Text(data) | .Json(data) => send_body(wire, tag, r, headers, data)
+    }
+    if code == 0 { return .None }
+    let detail = "libcurl did not accept the request, error $code"
+    .Some(failed(r, if code == 3 { .InvalidUrl { detail } } else { .Transport { detail } }))
+}
+
+priv fn send_body(wire: u64, tag: u64, r: http.ClientRequest, headers: [u8], body: [u8]) -> i32 needs { Curl } {
+    let http.ClientTimeout { connect_ms, headers_ms, idle_ms, total_ms } = r.timeout
+    Curl.send(wire, tag, "${http.method_name(r.method)}\0", "${r.url}\0", headers, body, connect_ms, headers_ms, idle_ms, total_ms)
+}
+
+priv fn failed(r: http.ClientRequest, kind: http.RequestError) -> http.ClientError {
+    http.ClientError.Request { method: r.method, url: url_without_secrets(r.url), kind: kind.clone() }
+}
+
+priv fn url_without_secrets(url: str) -> str {
+    let u = try { std.url.parse_view(url)? } catch { std.Malformed { .. } => return "" }
+    let port = if u.port is .Some(p) { ":$p" } else { "" }
+    "${u.scheme}://${u.host}$port${u.path}"
+}
+
+priv fn heard(wire: u64, within_ms: u64) -> Vec<(u64, pulse.WireEvent)> needs { Curl } fails { pulse.Failure } {
+    let size = Curl.hear(wire, within_ms)
+    if size < 0 { fail pulse.Failure { kind: .Network, message: "libcurl stopped working (${-size})." } }
+    let out: Vec<(u64, pulse.WireEvent)> = []
+    if size == 0 { return out }
+    let log: Vec<u8> = []
+    log.resize_u8(size.to_u64(), 0)
+    Curl.take(wire, mut log)
+    let entries = std.bytes.Reader.new(log)
+    loop {
+        let .Some(kind) = entries.u32_le() else { break }
+        let .Some(number) = entries.u32_le() else { break }
+        let .Some(tag) = entries.u64_le() else { break }
+        let .Some(len) = entries.u64_le() else { break }
+        let .Some(data) = entries.take(len) else { break }
+        out.push((tag, match kind {
+            1 => .Began { status: number.to_u16(), headers: headers_of(data) }
+            2 => .Bytes(data.to_vec())
+            3 => .Ended
+            _ => .Lost(lost(kind, number, std.text.from_utf8_lossy(data)))
+        }))
+    }
+    out
+}
+
+priv fn headers_of(lines: [u8]) -> http.ClientHeaders {
+    let out = http.ClientHeaders.new()
+    for line in std.text.from_utf8_lossy(lines).split("\r\n") {
+        let at = std.text.find(line, ":") ?? continue
+        let _ = try out.append(line[0..at].clone(), line[at + 1..].trim())
+    }
+    out
+}
+
+priv fn lost(kind: u32, number: u32, said: str) -> http.ClientError {
+    let end = std.text.find(said, "\n") ?? said.len()
+    let after: u64 = 0
+    let method = http.parse_method(said, end, mut after) ?? .Get
+    let url = said[after..end].clone()
+    let detail = said[std.num.min<u64>(end + 1, said.len())..].clone()
+    let why: http.RequestError = match kind {
+        4 => refusal(number, url, detail)
+        5 => .BodyRead { detail }
+        _ => .Timeout { phase: match number { 0 => .Connect, 1 => .Header, 2 => .Idle, _ => .Total } }
+    }
+    http.ClientError.Request { method, url: url_without_secrets(url), kind: why }
+}
+
+/// The numbers are libcurl's own, from `curl/curl.h`.
+priv fn refusal(code: u32, url: str, detail: str) -> http.RequestError {
+    let d = detail.clone()
+    match code {
+        1 => if std.text.lower(url).starts_with("http:") { .Insecure } else { .InvalidUrl { detail: d } }
+        3 => .InvalidUrl { detail: d }
+        5 | 7 => .Connect { detail: d }
+        6 => {
+            let host: str = try { std.url.parse_view(url)?.host.to_owned() } catch { std.Malformed { .. } => "" }
+            .Dns { host, detail: d }
+        }
+        35 => .Tls { kind: .Handshake, detail: d }
+        60 => .Tls { kind: .BadCert, detail: d }
+        77 => .Tls { kind: .UnknownCa, detail: d }
+        _ => .Transport { detail: d }
+    }
+}

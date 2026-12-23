@@ -1,0 +1,135 @@
+namespace pulse
+
+struct Parrot { url: str, key: str }
+
+fn parrot() -> Parrot { Parrot { url: "http://parrot.example", key: "k" } }
+
+fn parrot_body(r: Request) -> str fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("rules", r.system)
+    w.key("tools")
+    w.begin_array()
+    for t in r.tools {
+        w.begin_object()
+        w.field_str("name", t.name)
+        w.field_raw("takes", t.input_schema)?
+        w.end_object()
+    }
+    w.end_array()
+    w.key("turns")
+    w.begin_array()
+    for m in r.messages {
+        for p in m.parts {
+            w.begin_object()
+            match p {
+                .Text { text, .. } => w.field_str(if m.role is .Assistant { "parrot" } else { "person" }, text)
+                .Reasoning { state, .. } => if m.provider == "parrot" { w.field_str("seal", state) }
+                .Call { id, input, .. } => {
+                    w.field_str("asked", id)
+                    w.field_str("with", input)
+                }
+                .Result { id, output, failed, .. } => {
+                    w.field_str("answered", id)
+                    w.field_str(if failed { "problem" } else { "output" }, output)
+                }
+                .File { .. } | .Raw(_) => ()
+            }
+            w.end_object()
+        }
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+fn parrot_line(c: std.json.Cursor, mut reply: Draft) fails { std.json.Bad, Failure } {
+    match c.field("kind")?.as_str()? {
+        "thought" => {
+            reply.open_reasoning(0)
+            reply.add(0, c.str_or("say", "")?)?
+            reply.set_state(0, c.str_or("seal", "")?)?
+            reply.close(0)?
+        }
+        "say" => {
+            if !reply.has(1) { reply.open_text(1) }
+            reply.add(1, c.field("say")?.as_str()?)?
+        }
+        "ask" => {
+            reply.open_call(2, c.field("id")?.as_str()?, c.field("tool")?.as_str()?)
+            reply.add(2, c.field("with")?.as_str()?)?
+            reply.close(2)?
+        }
+        "bye" => {
+            reply.usage = Usage { input: c.u64_or("heard", 0)?, output: c.u64_or("said", 0)? }
+            reply.why = c.str_or("because", "")?
+            reply.end(if reply.why != "" { .Refusal } else if reply.has_calls() { .ToolCalls } else { .Stop })
+        }
+        "squawk" => fail failure_of(c.field("status")?.as_u64()?.to_u16(), "squawk", c.str_or("say", "")?)
+        _ => ()
+    }
+}
+
+impl Provider for Parrot {
+    fn name(_p: Self) -> str { "parrot" }
+
+    fn request(p: Self, r: Request) -> http.ClientRequest fails { Failure } {
+        let body = try { parrot_body(r)? } catch { std.json.Bad { .. } => fail Failure { kind: .Rejected, message: "A tool has a broken schema." } }
+        try { http.ClientRequest.post("${p.url}/talk").with_header("x-parrot", p.key)?.with_json_body(body) } catch {
+            _ => fail Failure { kind: .Auth, message: "The key cannot be sent." }
+        }
+    }
+
+    fn read(_p: Self, data: [u8], mut reply: Draft) fails { Failure } {
+        try { parrot_line(std.json.Cursor.new(data), mut reply)? } catch {
+            std.json.Bad { expected, .. } => fail broken("expected $expected")
+            _ => ?
+        }
+    }
+
+    fn refused(_p: Self, status: u16, headers: http.ClientHeaders, body: [u8]) -> Failure {
+        let said = try { std.json.Cursor.new(body).str_or("say", "")? } catch { std.json.Bad { .. } => "" }
+        failure_of(status, "", said).with_retry_headers(headers)
+    }
+}
+
+test "a provider from outside the package runs tools and gets its own state back" {
+    let first = events_of([
+        r#"{"kind":"thought","say":"A city.","seal":"wax"}"#,
+        r#"{"kind":"say","say":"Let me "}"#,
+        r#"{"kind":"say","say":"look."}"#,
+        r#"{"kind":"ask","id":"q1","tool":"get_weather","with":"{\"city\":\"Lisbon\"}"}"#,
+        r#"{"kind":"bye","heard":10,"said":5}"#,
+    ])
+    let second = events_of([r#"{"kind":"say","say":"18C."}"#, r#"{"kind":"bye","heard":20,"said":2}"#])
+    provide { http.Client.Stub(replies([first, second])), Steps.Counted, std.sys.Clock.Fixed } {
+        let chat = Chat.new()
+        chat.user("Weather?")
+        let reply = run(Agent { model: parrot(), system: "Squawk." }, mut chat, { _ => () }, { call: Kit, _ => match call {
+            .GetWeather { city, .. } => try weather(city)
+            .RollDie => .Ok("4")
+        } })?
+        assert reply.text == "18C." && reply.finish == .Stop
+        assert reply.usage == Usage { input: 30, output: 7 }
+        assert chat.messages[1].provider == "parrot"
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[1].headers.get("x-parrot") == .Some("k")
+        assert sent[1].body is .Json(body) && body.ends_with(r#""turns":[{"person":"Weather?"},{"seal":"wax"},{"parrot":"Let me look."},{"asked":"q1","with":"{\"city\":\"Lisbon\"}"},{"answered":"q1","output":"18C in Lisbon"}]}"#)
+    }
+}
+
+test "a provider from outside the package reads the same in pieces, and refuses in its own words" {
+    let body = events_of([r#"{"kind":"say","say":"No"}"#, r#"{"kind":"bye","because":"Too rude."}"#])
+    let (whole, _) = replay_as(parrot(), body, body.len())?
+    let (pieces, _) = replay_as(parrot(), body, 1)?
+    assert whole == pieces
+    assert whole[1] == .StepEnd { finish: .Refusal, usage: Usage {} }
+}
+
+test "the failures of a provider from outside the package are tried again when they can pass" {
+    let squawk = events_of([r#"{"kind":"squawk","status":503,"say":"Asleep."}"#])
+    provide { http.Client.Stub(replies([squawk, events_of([r#"{"kind":"say","say":"Hi"}"#, r#"{"kind":"bye"}"#])])), Steps.Counted, std.sys.Clock.Fixed } {
+        assert text(parrot(), "Hi")? == "Hi"
+    }
+    assert Provider.refused(parrot(), 404, http.ClientHeaders.new(), b"{\"say\":\"Who?\"}") == Failure { kind: .Rejected, message: "Who?", status: 404 }
+}

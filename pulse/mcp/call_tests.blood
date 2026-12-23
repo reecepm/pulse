@@ -1,0 +1,87 @@
+namespace pulse
+
+const ASKS_DAY: str = r#"{"resultType":"input_required","inputRequests":{"day":{"method":"elicitation/create","params":{"message":"Until which day?","requestedSchema":{"type":"object","properties":{"day":{"type":"string"}}}}}},"requestState":"s\"1"}"#
+
+test "a question of a server names the server, and its answer goes back with the state" {
+    provide { http.Client.Stub(mcp_stub([
+        mcp_turn("/mcp/1", 200, mcp_result(SHELF_TOOLS))?, mcp_turn("/mcp/2", 200, mcp_result(ASKS_DAY))?, mcp_turn("/mcp/3", 200, mcp_result(ASKS_DAY))?
+        mcp_turn("/mcp/4", 200, mcp_said("Lent until Friday."))?
+    ])), McpTurns, std.sys.Clock.Fixed } {
+        let s = mcp_connect(shelf())?
+        defer s.close()
+        let lend = AnyCall { name: "lend", input: "{}" }
+        let asked = try s.answer(lend, "k")
+        assert asked is .Err(e) && e.question is .Some(q) && q.text == "https://shelf.test asks: Until which day?" && q.schema.contains("\"day\"")
+        assert s.answer(lend, "k", [r#"{"day":"Friday"}"#])?.text == "Lent until Friday."
+        let last = mcp_body(mcp_sent("/mcp/4")[0])
+        assert last.contains(r#""arguments":{},"inputResponses":{"day":{"action":"accept","content":{"day":"Friday"}}},"requestState":"s\"1"}"#)
+        assert last.contains(r#""pulse/call-key":"k""#)
+    }
+}
+
+test "a server that asks for more without end is given up" {
+    let again: http.StubReply = .Ok { status: 200, body: std.bytes.of_str(mcp_result(r#"{"resultType":"input_required","requestState":"same"}"#)) }
+    provide { http.Client.Stub(mcp_stub([mcp_turn("/mcp/1", 200, mcp_result(SHELF_TOOLS))?]).with_default_reply(again)), McpTurns, std.sys.Clock.Fixed } {
+        let s = mcp_connect(shelf())?
+        defer s.close()
+        assert (try s.answer(find_book())) is .Err(e) && e.message == "The tool keeps asking for more."
+        assert mcp_sent("/mcp").len() == 33
+    }
+}
+
+test "what a server may not ask fails the call" {
+    let cases: Vec<(str, str)> = [
+        (r#"{"x":{"method":"sampling/createMessage","params":{}}}"#, "cannot give")
+        (r#"{"x":{"method":"elicitation/create","params":{"mode":"url","url":"https://shelf.test/pay"}}}"#, "https://shelf.test/pay")
+        (r#"{"x":{"method":"elicitation/create"}}"#, "does not say which")
+        ("{}", "does not say what")
+    ]
+    for (wants, expected) in cases {
+        let used: u64 = 0
+        let went = try read_call("{\"resultType\":\"input_required\",\"inputRequests\":$wants}", "shelf", [], mut used)
+        assert went is .Err(e) && e.message.contains(expected) && e.question is .None
+    }
+}
+
+fn mcp_read(result: str) -> Result<Output, str> {
+    let used: u64 = 0
+    let went = try read_call(result, "shelf", [], mut used)
+    match went {
+        .Ok(.Came(o)) => .Ok(o.clone())
+        .Ok(.Again(_)) => .Err("again")
+        .Err(e) => .Err(e.message.clone())
+    }
+}
+
+test "the model gets text, pictures, files and links of a result" {
+    let all = r#"{"content":[{"type":"text","text":"Two books."},{"type":"image","mimeType":"image/png","data":"aW1n"},{"type":"resource_link","uri":"shelf://moss","name":"Moss"},{"type":"resource","resource":{"uri":"shelf://a/moss.pdf","mimeType":"application/pdf","blob":"cGRm"}},{"type":"resource","resource":{"uri":"shelf://note","text":"Damp."}},{"type":"resource","resource":{"uri":"shelf://z","mimeType":"application/zip","blob":"eg=="}},{"type":"smell"}]}"#
+    assert mcp_read(all) is .Ok(o)
+        && o.text == "Two books.\nLink to the resource shelf://moss\nMoss\nResource shelf://note:\nDamp.\nResource shelf://z is a file of the type application/zip, which is not shown.\nThe server also sent a smell, which is left out."
+        && o.files == [File { media_type: "image/png", data: "aW1n" }, File { media_type: "application/pdf", data: "cGRm", name: "moss.pdf" }]
+    assert mcp_read(r#"{"content":[],"structuredContent":{"n":2}}"#) is .Ok(o) && o.text == r#"{"n":2}"#
+}
+
+test "a tool that failed says why, or that it does not" {
+    assert mcp_read(r#"{"content":[{"type":"text","text":"No such book."}],"isError":true}"#) == .Err("No such book.")
+    assert mcp_read(r#"{"content":[],"isError":true}"#) == .Err("The server reported a failed call and gave no reason.")
+    assert mcp_read(r#"{"content":3}"#) == .Err("The server's answer cannot be read.")
+}
+
+test "input that is not an object cannot change the message around it" {
+    let sent: Vec<str> = []
+    let remote: Option<Remote> = .Some(Remote { shown: "find", name: "find", marks: [] })
+    let _ = try settle(remote, AnyCall { name: "find", input: "{}},\"method\":\"other\"" }, "", "shelf", [], { call => { sent.push(rpc_request("1", call, true)); .Err(broken("x")) } })
+    assert std.json.Cursor.new(sent[0]).field("params")?.field("arguments")?.str_or("INVALID_JSON", "")? == "{}},\"method\":\"other\""
+}
+
+test "a header value that HTTP cannot hold is sent as base64 and read back" {
+    let cases: Vec<(str, str)> = [("lend", "lend"), ("two words", "two words"), ("Straße", "=?base64?U3RyYcOfZQ==?="), (" x", "=?base64?IHg=?="), ("a\nb", "=?base64?YQpi?="), ("=?base64?eA==?=", "=?base64?PT9iYXNlNjQ/ZUE9PT89?=")]
+    for (text, sent) in cases { assert header_text(text) == sent && plain_header(sent) == text }
+    assert plain_header("=?base64?!!?=") == "=?base64?!!?="
+}
+
+test "only an answer to the request counts as one" {
+    assert rpc_reply(r#"{"jsonrpc":"2.0","id":"7","result":{}}"#, "7") == .Some(.Done("{}"))
+    assert rpc_reply(r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}"#, "7") == .Some(.Wrong { code: -32700, message: "Parse error" })
+    for other in [r#"{"id":"8","result":{}}"#, r#"{"id":"8","error":{"code":1,"message":"x"}}"#, r#"{"id":"7","method":"ping"}"#, r#"{"method":"notifications/progress"}"#, "[]", "<html>", ""] { assert rpc_reply(other, "7") is .None }
+}

@@ -1,0 +1,18 @@
+namespace pulse
+
+pub enum WireEvent {
+    Began { status: u16, headers: http.ClientHeaders }
+    Bytes(Vec<u8>)
+    Ended
+    Lost(http.ClientError)
+}
+
+/// Does not wait. `tag` is one that the caller picks and that is not in use.
+pub service Wire {
+    fn send(tag: u64, move request: http.ClientRequest)
+    /// Waits for at most `within_ms`. Fails only when nothing can be sent or heard any more.
+    fn hear(within_ms: u64) -> Vec<(u64, WireEvent)> fails { Failure }
+    /// `hear` says nothing more about the request, and its `tag` is free again. A `tag` that is not
+    /// in use is ignored.
+    fn drop(tag: u64)
+}

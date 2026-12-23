@@ -1,0 +1,198 @@
+namespace pulse
+
+/// JSON, for a page that is loaded again. Each reply is one message, with everything up to the next
+/// one of the user.
+pub fn Chat.ui_messages(c: Chat) -> str {
+    let asks = c.asking()
+    let w = std.json.Writer.new()
+    w.begin_array()
+    let in_reply = false
+    for i in 0..c.messages.len() {
+        let m = c.messages[i]
+        if m.role is .System | .Tool || stands_in(c, i) { continue }
+        let mine = m.role is .User
+        if in_reply && mine { end_ui_message(mut w) }
+        if mine || !in_reply {
+            w.begin_object()
+            w.field_str("id", page_id(c, i))
+            w.field_str("role", if mine { "user" } else { "assistant" })
+            w.key("parts")
+            w.begin_array()
+        }
+        if !mine { put_ui_part(mut w, "step-start", { mut _w => () }) }
+        for p in m.parts { put_ui_message_part(mut w, c, asks, i, p) }
+        if mine { end_ui_message(mut w) }
+        in_reply = !mine
+    }
+    if in_reply {
+        for h in asks {
+            let .Some(q) = h.question else { continue }
+            put_ui_part(mut w, "step-start", { mut _w => () })
+            put_ui_part(mut w, "tool-question", { mut w => {
+                w.field_str("toolCallId", h.id)
+                w.field_str("state", "input-available")
+                put_ui_question(mut w, h, q)
+            } })
+        }
+        if c.messages[c.messages.len() - 1].role is .Tool && asks.len() == 0 { put_ui_part(mut w, "step-start", { mut _w => () }) }
+        end_ui_message(mut w)
+    }
+    w.end_array()
+    w.finish()
+}
+
+priv fn end_ui_message(mut w: std.json.Writer) {
+    w.end_array()
+    w.end_object()
+}
+
+priv fn put_ui_part(mut w: std.json.Writer, kind: str, fill: (mut std.json.Writer) -> ()) {
+    w.begin_object()
+    w.field_str("type", kind)
+    fill(mut w)
+    w.end_object()
+}
+
+priv fn put_ui_message_part(mut w: std.json.Writer, c: Chat, asks: Vec<Hold>, at: u64, p: Part) {
+    match p {
+        .Text { text, sources, .. } => {
+            put_ui_part(mut w, "text", { mut w => {
+                w.field_str("text", text)
+                w.field_str("state", "done")
+            } })
+            for s in sources { if s.url.len() > 0 { put_ui_part(mut w, "source-url", { mut w => put_ui_source(mut w, s.url, s) }) } }
+        }
+        .Reasoning { text, .. } => if text.len() > 0 {
+            put_ui_part(mut w, "reasoning", { mut w => {
+                w.field_str("text", text)
+                w.field_str("state", "done")
+            } })
+        }
+        .File { file } => put_ui_part(mut w, "file", { mut w => {
+            w.field_str("mediaType", file.media_type)
+            w.field_str("url", if file.url.len() > 0 { file.url.clone() } else { data_url(file) })
+            if file.name.len() > 0 { w.field_str("filename", file.name) }
+        } })
+        .Call { id, name, input, .. } => put_ui_part(mut w, "tool-$name", { mut w => {
+            w.field_str("toolCallId", id)
+            put_json(mut w, "input", call_input(input))
+            put_ui_state(mut w, c, at, id)
+        } })
+        .Result { .. } | .Raw { .. } => ()
+    }
+}
+
+priv fn put_ui_state(mut w: std.json.Writer, c: Chat, at: u64, id: str) {
+    if call_result(c, at, id) is .Some(.Result { output, failed, .. }) {
+        w.field_str("state", if failed { "output-error" } else { "output-available" })
+        put_ui_output(mut w, output, failed)
+        return
+    }
+    for h in c.holds {
+        let asked = h.open && !h.external && h.question is .None
+        if h.call.id != id || !(asked || h.agreed) { continue }
+        w.field_str("state", if asked { "approval-requested" } else { "approval-responded" })
+        w.key("approval")
+        w.begin_object()
+        w.field_str("id", h.id)
+        if !asked { w.field_bool("approved", true) }
+        if h.why.len() > 0 { w.field_str("requestReason", h.why) }
+        w.end_object()
+        return
+    }
+    w.field_str("state", "input-available")
+}
+
+/// Check first that the chat belongs to this user. When it fails, the chat is as it was.
+///
+/// Of all that the page sends, only the user's last message or the answers to `Chat.asking` are
+/// used, so a page cannot make up what the model or a tool said.
+///
+/// A page that is set up to send only its last message works too, but cannot edit an earlier one.
+pub fn Chat.take_ui(mut c: Chat, body: str) fails { BadPost } {
+    let post = try { read_ui_post(body)? } catch { std.json.Bad { .. } => fail not_ui() }
+    if post.count == 0 { fail BadPost { reason: "There are no messages." } }
+    if post.again {
+        let users = user_places(c)
+        if users.len() == 0 { fail stale_post() }
+        let shown = if c.archived == 0 && post.users > 0 && post.users <= users.len() { post.users } else { users.len() }
+        c.back_to(users[shown - 1] + 1)
+    } else if post.role == "user" {
+        let shown = if post.count > 1 || post.edited { post.users } else { 0 }
+        take_said(mut c, Said { users_shown: shown, edited: post.edited, ..post.said })?
+    } else {
+        let next = c.clone()
+        let settled = try { settle_ui(mut next, post.last)? } catch { std.json.Bad { .. } => fail not_ui() }
+        if settled == 0 { fail stale_post() }
+        c = next
+    }
+}
+
+priv fn not_ui() -> BadPost { BadPost { reason: "The body is not a post of a UI message chat." } }
+
+priv struct UiPost {
+    again: bool = false
+    edited: bool = false
+    count: u64 = 0
+    users: u64 = 0
+    role: str = ""
+    said: Said = Said {}
+    last: str = ""
+}
+
+priv fn read_ui_post(body: str) -> UiPost fails { std.json.Bad } {
+    let c = std.json.Cursor.new(body)
+    let out = UiPost { again: label(c, "trigger")? == "regenerate-message", edited: label(c, "messageId")?.len() > 0 }
+    let list = c.field("messages")?
+    while list.next_elem()? is .Some(m) {
+        out.count += 1
+        out.role = label(m, "role")?
+        if out.role == "user" { out.users += 1 }
+        out.last = std.text.from_utf8_lossy(m.raw()?)
+    }
+    if out.role != "user" || out.again { return out }
+    let parts = std.json.Cursor.new(out.last).field("parts")?
+    while parts.next_elem()? is .Some(p) {
+        match label(p, "type")? {
+            "text" => out.said.text.push(label(p, "text")?)
+            "file" => out.said.files.push(ui_file(label(p, "mediaType")?, label(p, "url")?, label(p, "filename")?))
+            _ => ()
+        }
+    }
+    out
+}
+
+priv fn ui_file(media: str, url: str, name: str) -> File {
+    if url.starts_with("data:") && url.contains(";base64,") {
+        let at = url.find(";base64,") ?? 0
+        return File { media_type: media.clone(), data: url[at + 8..url.len()].clone(), name: name.clone() }
+    }
+    File { media_type: media.clone(), url: url.clone(), name: name.clone() }
+}
+
+priv fn settle_ui(mut c: Chat, message: str) -> u64 fails { std.json.Bad } {
+    let settled: u64 = 0
+    let holds = c.asking()
+    let parts = std.json.Cursor.new(message).field("parts")?
+    while parts.next_elem()? is .Some(p) {
+        for h in holds { if settle_ui_hold(mut c, h, p)? { settled += 1 } }
+    }
+    settled
+}
+
+priv fn settle_ui_hold(mut c: Chat, h: Hold, p: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if h.external || h.question is .Some(_) {
+        if label(p, "toolCallId")? != (if h.external { h.call.id.clone() } else { h.id.clone() }) { return false }
+        return match label(p, "state")? {
+            "output-error" => (try c.deny(h.id, label(p, "errorText")?)) is .Ok(_)
+            "output-available" => p.opt_field("output")? is .Some(o) && (try c.respond(h.id, answer_from(o, h)?)) is .Ok(_)
+            _ => false
+        }
+    }
+    let .Some(a) = p.opt_field("approval")? else { return false }
+    if label(a, "id")? != h.id { return false }
+    let .Some(approved) = a.opt_field("approved")? else { return false }
+    if approved.as_bool()? { return (try c.approve(h.id)) is .Ok(_) }
+    let why = label(a, "reason")?
+    (try c.deny(h.id, if why.len() > 0 { why } else { NOT_ALLOWED.clone() })) is .Ok(_)
+}

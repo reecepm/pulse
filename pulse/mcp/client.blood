@@ -1,0 +1,191 @@
+namespace pulse
+
+pub linear struct McpClient {
+    /// Put these in `Agent.tools`. A tool that you take out cannot be called.
+    pub tools: Vec<ToolSpec>
+    /// The tools that no model can be offered, and why.
+    pub unusable_tools: Vec<str>
+    priv request: http.ClientRequest
+    priv remotes: Vec<Remote>
+    priv link: std.sync.Mutex<Link>
+}
+
+priv struct Link { version: str = MCP_NOW, session: str = "", login: Option<McpLogin> = .None }
+
+/// The headers of `request` go with every message, and its timeout holds for each call of a tool.
+/// `prefix` and `_` go before each tool's name.
+///
+/// Fails with `.Auth` when a user has to sign in first, which `pulse.mcp_sign_in` does.
+pub fn mcp_connect(request: http.ClientRequest, login: Option<McpLogin> = .None, prefix: str = "") -> McpClient needs { http.Client, std.sys.Clock } fails { Failure } {
+    if login is .Some(l) { same_server(l, request)? }
+    let s = McpClient { tools: [], unusable_tools: [], request: request.clone(), remotes: [], link: std.sync.Mutex.new(Link { login: login.clone() }) }
+    let went = try s.listed(prefix)
+    if went is .Err(f) {
+        let why = f.clone()
+        s.close()
+        fail why
+    }
+    s
+}
+
+priv fn McpClient.listed(mut s: McpClient, prefix: str) needs { http.Client, std.sys.Clock } fails { Failure } {
+    let page = s.exchange(RpcCall { method: "tools/list" })?
+    if page is .Wrong { code, message, versions } {
+        if !may_be_old(code, versions) { fail mcp_refused(message) }
+        let trouble: Option<Failure> = try { s.link.with_try({ mut l => greet(s.request, mut l)? }); .None } catch { f => .Some(f) }
+        if trouble is .Some(f) { fail if code == 0 || f.kind is .Auth { f.clone() } else { mcp_refused(message) } }
+        page = s.exchange(RpcCall { method: "tools/list" })?
+    }
+    let offer = Offer {}
+    loop {
+        let next = match page {
+            .Done(tools) => read_offer(tools, prefix, true, mut offer)?
+            .Wrong { message, .. } => fail mcp_refused(message)
+            .SignIn(_) => fail failure_of(401, "", "The MCP server wants the user to sign in.")
+        }
+        if next.len() == 0 { break }
+        page = s.exchange(RpcCall { method: "tools/list", members: "\"cursor\":${std.json.encode(next)}" })?
+    }
+    s.tools = offer.tools
+    s.remotes = offer.remotes
+    s.unusable_tools = offer.left_out
+}
+
+priv fn greet(request: http.ClientRequest, mut link: Link) needs { http.Client, std.sys.Clock } fails { Failure } {
+    let fresh = Link { version: MCP_BEFORE, login: link.login.clone() }
+    let came = post_call(request, fresh, initialize())?
+    if came.0 == 401 && renew_link(mut fresh)? {
+        link.login = fresh.login.clone()
+        came = post_call(request, fresh, initialize())?
+    }
+    let (status, headers, reply) = move came
+    let .Some(rpc) = reply else { fail failure_of(status, "", "The MCP server refused with status $status.") }
+    fresh.version = version_agreed(rpc)?
+    fresh.session = headers.get("mcp-session-id") ?? ""
+    let _ = post_message(request, fresh, "notifications/initialized", MCP_READY, "")?
+    link = fresh
+}
+
+priv fn renew_link(mut link: Link) -> bool needs { http.Client, std.sys.Clock } fails { Failure } {
+    let .Some(login) = link.login.clone() else { return false }
+    let went = try login.renew(true)
+    if went is .Err(f) { if f.kind is .Auth { return false } else { fail f.clone() } }
+    link.login = .Some(login)
+    true
+}
+
+priv fn McpClient.exchange(s: McpClient, call: RpcCall) -> Rpc needs { http.Client, std.sys.Clock } fails { Failure } {
+    let renewed = false
+    let greeted = false
+    loop {
+        let link = s.link.with({ mut l => l.clone() })
+        let (status, headers, reply) = post_call(s.request, link, call)?
+        if status == 401 && !renewed {
+            renewed = true
+            if s.link.with_try({ mut l => l.login != link.login || renew_link(mut l)? }) { continue }
+        }
+        if status == 404 && link.session.len() > 0 && !greeted {
+            greeted = true
+            s.link.with_try({ mut l => if l.session == link.session { greet(s.request, mut l)? } })
+            continue
+        }
+        if status == 401 || status == 403 {
+            let asked = read_challenge(headers.get_all("www-authenticate"))
+            if status == 401 || asked.error == "insufficient_scope" { return .SignIn(asked.scopes) }
+        }
+        if reply is .Some(rpc) { return rpc.clone() }
+        if status == 403 || status >= 500 { fail failure_of(status, "", "The MCP server refused with status $status.") }
+        return .Wrong { code: 0, message: "status $status" }
+    }
+}
+
+priv fn post_call(request: http.ClientRequest, link: Link, call: RpcCall) -> (u16, http.ClientHeaders, Option<Rpc>) needs { http.Client, std.sys.Clock } fails { Failure } {
+    let id = "${std.sys.Clock.now()}"
+    let modern = link.version == MCP_NOW
+    let dressed = if modern {
+        try {
+            let r = request.clone().with_header("mcp-method", call.method)?
+            if call.tool.len() > 0 { r = r.with_header("mcp-name", header_text(call.tool))? }
+            for (k, v) in call.marked { r = r.with_header("mcp-param-$k", header_text(v))? }
+            r
+        } catch { _ => fail unfit_header() }
+    } else { request.clone() }
+    post_message(dressed, link, call.method, rpc_request(id, call, modern), id)?
+}
+
+priv fn linked(request: http.ClientRequest, link: Link, method: str) -> http.ClientRequest fails { Failure } {
+    try {
+        let r = request.clone()
+        if link.login is .Some(l) { r = r.with_bearer(l.token)? }
+        if method != "initialize" { r = r.with_header("mcp-protocol-version", link.version)? }
+        if link.session.len() > 0 { r = r.with_header("mcp-session-id", link.session)? }
+        r
+    } catch { _ => fail unfit_header() }
+}
+
+priv fn unfit_header() -> Failure { Failure { kind: .Rejected, message: "A header for the MCP server holds characters that cannot be sent." } }
+
+priv fn post_message(request: http.ClientRequest, link: Link, method: str, body: str, id: str) -> (u16, http.ClientHeaders, Option<Rpc>) needs { http.Client } fails { Failure } {
+    let ready = linked(request, link, method)?.with_json_body(body).with_header("accept", "application/json, text/event-stream") ?? fail unfit_header()
+    let sent = try http.Client.open(ready.with_max_response_bytes(MOST_BYTES))
+    let opened = match move sent {
+        .Ok(o) => move o
+        .Err(e) => fail unreachable(e)
+    }
+    let (status, headers, handle) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move handle)
+    let streams = (headers.get("content-type") ?? "").contains("text/event-stream")
+    let sse = http.SseParser.new()
+    let whole = std.bytes.Bytes.new()
+    loop {
+        let got = try http.Client.read_body(mut handle, http.CLIENT_READ_CHUNK_BYTES)
+        let chunk = match got { .Ok(c) => c, .Err(e) => fail unreachable(e) }
+        if streams {
+            let at: u64 = 0
+            loop {
+                let event = try { sse.step(chunk.data, mut at)? } catch { _ => fail broken("it is not a valid event stream") }
+                let .Some(e) = event else { break }
+                if rpc_reply(e.data, id) is .Some(r) { return (status, headers.clone(), .Some(r)) }
+            }
+        } else { whole.push_bytes(chunk.data) }
+        if chunk.done { break }
+    }
+    if streams { fail broken("the MCP server closed the connection before it answered") }
+    (status, headers.clone(), rpc_reply(whole.to_str() ?? "", id))
+}
+
+priv fn unreachable(e: http.ClientError) -> Failure { Failure { message: "The connection to the MCP server failed: ${what_broke(e)}.", ..network_failure(e) } }
+
+pub fn McpClient.has(s: McpClient, call: AnyCall) -> bool { remote_of(s.tools, s.remotes, call.name) is .Some(_) }
+
+/// Give it `ToolCall.key`, so that a server which knows `pulse/call-key` can tell a repeated call
+/// from a new one, and `ToolCall.answers` if the server may ask the user something.
+///
+/// Fails with `ToolError.sign_in` when only the user signing in helps. Give `McpClient.login` and
+/// those scopes to `pulse.mcp_sign_in`, and what comes of it to `McpClient.use_login`.
+pub fn McpClient.answer(s: McpClient, call: AnyCall, key: str = "", answers: Vec<str> = []) -> Output needs { http.Client, std.sys.Clock } fails { ToolError } {
+    settle(remote_of(s.tools, s.remotes, call.name), call, key, address_of(s.request.url), answers, { ask => try s.exchange(ask) })?
+}
+
+/// What the server calls itself could be anything, so a user is shown its address.
+priv fn address_of(url: str) -> str { try { origin_of(std.url.parse(url)?) } catch { std.Malformed { .. } => url.clone() } }
+
+/// A call can have renewed it, and most services then take the old one back, so store it after each
+/// run.
+pub fn McpClient.login(s: McpClient) -> Option<McpLogin> { s.link.with({ mut l => l.login.clone() }) }
+
+pub fn McpClient.use_login(mut s: McpClient, login: McpLogin) fails { Failure } {
+    same_server(login, s.request)?
+    s.link.with({ mut l => { l.login = .Some(login.clone()) } })
+}
+
+priv fn same_server(login: McpLogin, request: http.ClientRequest) fails { Failure } {
+    if login.server != request.url { fail not_ready("This login is for another MCP server.") }
+}
+
+pub fn McpClient.close(move s: McpClient) needs { http.Client } {
+    let McpClient { request, link, .. } = move s
+    let link = std.sync.Mutex.into_inner(move link)
+    if link.session.len() == 0 { return }
+    try { let _ = http.Client.execute(http.ClientRequest { method: .Delete, ..linked(request, link, "")? })? } catch { _ => () }
+}

@@ -1,0 +1,69 @@
+namespace pulse
+
+priv fn cannot_send(f: File, host: str, takes: str) -> Failure {
+    let what: str = if f.name.len() > 0 { "${f.name} (${f.media_type})" } else { f.media_type.clone() }
+    Failure { kind: .Rejected, message: "$host cannot read the file $what${if f.url.len() > 0 { " from a URL" } else { "" }}. It takes $takes." }
+}
+
+/// An error inside a stream has no status, so its code decides.
+priv fn copied_error(c: std.json.Cursor, status: u16) -> Failure fails { std.json.Bad } {
+    let e = c
+    if c.opt_field("error")? is .Some(inner) {
+        if inner.kind()? is .Str { return failure_of(status, "", inner.as_str()?) }
+        e = inner
+    }
+    let code = label(e, "code")?
+    if code == "" && e.opt_field("details")? is .Some(d) && d.kind()? is .Object { code = label(d, "error_code")? }
+    coded_failure(status, code, label(e, "type")?, label(e, "message")?)
+}
+
+priv fn coded_failure(status: u16, code: str, kind: str, message: str) -> Failure {
+    let known = if status > 0 { status } else if status_of(code) > 0 { status_of(code) } else { status_of(kind) }
+    let f = failure_of(known, if code == "" || (is_spent(kind) && !is_spent(code)) { kind } else { code }, message)
+    if is_spent(code) || is_spent(kind) { Failure { kind: .Rejected, retryable: false, ..f } } else { f }
+}
+
+priv fn is_spent(code: str) -> bool {
+    match code {
+        "insufficient_quota" | "quota_exceeded" | "credit_balance_exhausted" | "organization_spend_limit_exceeded" | "organization_usage_limit_exceeded"
+            | "project_spend_limit_exceeded" | "api_key_spend_limit_exceeded" | "enforced_spend_limit_reached" => true
+        _ => false
+    }
+}
+
+priv fn status_of(code: str) -> u16 {
+    if is_spent(code) { return 402 }
+    let number: Option<u64> = try std.text.parse_u64(code)
+    if number is .Some(n) { return if n >= 400 && n < 600 { n.to_u16() } else { 0 } }
+    if code.starts_with("malformed_") { return 500 }
+    match code {
+        "invalid_request_error" | "invalid_request" | "invalid_prompt" | "failed_precondition" | "context_length_exceeded" => 400
+        "invalid_api_key" | "authentication" | "authentication_error" => 401
+        "payment_required" | "billing_error" => 402
+        "permission_denied" | "permission_error" => 403
+        "model_not_found" | "not_found" | "not_found_error" => 404
+        "conflict_error" => 409
+        "request_too_large" => 413
+        "rate_limit_exceeded" | "rate_limit_error" | "too_many_requests" => 429
+        "server_error" | "api_error" | "vector_store_timeout" => 500
+        "service_unavailable" => 503
+        "deadline_exceeded" | "gateway_timeout" | "timeout_error" => 504
+        "overloaded_error" => 529
+        _ => 0
+    }
+}
+
+priv fn copied_refusal(host: str, status: u16, headers: http.ClientHeaders, body: [u8]) -> Failure {
+    let found = try { copied_error(std.json.Cursor.new(body), status)? } catch {
+        std.json.Bad { .. } => failure_of(status, "", "$host answered with status $status.")
+    }
+    let shown = std.text.from_utf8_lossy(body).trim().clone()
+    if shown.len() > 0 && shown.len() <= 500 && found.message.contains("answered with status") {
+        found.message = "$host answered with status $status: $shown"
+    }
+    found.with_retry_headers(headers)
+}
+
+priv fn unwritable(expected: str) -> Failure {
+    Failure { kind: .Rejected, message: "A stored part of the conversation, or `extra`, is not valid JSON: expected $expected." }
+}

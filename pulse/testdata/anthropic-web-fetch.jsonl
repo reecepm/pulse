@@ -1,0 +1,12 @@
+{"type":"message_start","message":{"id":"msg_01test","type":"message","role":"assistant","model":"claude-opus-5-6","content":[],"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":900,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":3}}}
+{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srvtoolu_01read","name":"web_fetch","input":{}}}
+{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"url\":\"https://harbour.example/rules\"}"}}
+{"type":"content_block_stop","index":0}
+{"type":"content_block_start","index":1,"content_block":{"type":"web_fetch_tool_result","tool_use_id":"srvtoolu_01read","content":{"type":"web_fetch_result","url":"https://harbour.example/rules","retrieved_at":"2026-12-01T08:00:00Z","content":{"type":"document","source":{"type":"text","media_type":"text/plain","data":"Dogs travel free. Bikes cost 2 euros."},"title":"Harbour rules","citations":{"enabled":true}}}}}
+{"type":"content_block_stop","index":1}
+{"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}
+{"type":"content_block_delta","index":2,"delta":{"type":"citations_delta","citation":{"type":"char_location","document_index":0,"document_title":"Harbour rules","file_id":null,"start_char_index":0,"end_char_index":17,"cited_text":"Dogs travel free."}}}
+{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"Dogs travel free."}}
+{"type":"content_block_stop","index":2}
+{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":44,"input_tokens":1500}}
+{"type":"message_stop"}

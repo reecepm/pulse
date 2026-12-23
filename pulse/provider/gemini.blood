@@ -1,0 +1,319 @@
+namespace pulse
+
+pub struct Gemini {
+    pub model: str
+    pub key: str
+    pub base_url: str = "https://generativelanguage.googleapis.com/v1beta"
+    pub max_tokens: Option<u64> = .None
+    /// Gemini's highest level is `.XHigh`, which `.Max` also means.
+    pub effort: Option<Effort> = .None
+    /// Without it reasoning arrives with no text.
+    pub show_reasoning: bool = false
+    /// Each as its JSON definition, such as `pulse.gemini.web_search()`.
+    pub hosted: Vec<str> = []
+    /// Signs in to Vertex AI in place of `key`.
+    pub token: str = ""
+    /// A JSON object. Its members replace those that Pulse sends.
+    pub extra: str = ""
+    /// Each replaces the header of the same name that Pulse sends.
+    pub headers: Vec<(str, str)> = []
+}
+
+pub fn gemini(model: str, key: str) -> Gemini { Gemini { model: model.clone(), key: key.clone() } }
+
+/// `token` is an OAuth access token, such as `gcloud auth print-access-token` prints. It lasts
+/// about an hour. The location is `global`, `us` or `eu`.
+pub fn vertex(model: str, token: str, project: str, location: str = "global") -> Gemini {
+    let host: str = if location == "global" { "aiplatform.googleapis.com" } else { "aiplatform.$location.rep.googleapis.com" }
+    Gemini { base_url: "https://$host/v1beta1/projects/$project/locations/$location", token: token.clone(), ..gemini(model, "") }
+}
+
+pub fn pulse.gemini.web_search() -> str { r#"{"type":"google_search"}"# }
+
+/// Only pages whose address is in the conversation.
+pub fn pulse.gemini.web_fetch() -> str { r#"{"type":"url_context"}"# }
+
+pub fn pulse.gemini.code_execution() -> str { r#"{"type":"code_execution"}"# }
+
+/// Each store is named `fileSearchStores/NAME`.
+pub fn pulse.gemini.file_search(stores: Vec<str>) -> str { "{\"type\":\"file_search\",\"file_search_store_names\":${std.json.encode(stores)}}" }
+
+priv fn gemini_post(p: Gemini, body: str) -> http.ClientRequest fails { Failure } {
+    let vertex = p.token.len() > 0
+    with_headers(signed_post("${p.base_url}/interactions", if vertex { "authorization" } else { "x-goog-api-key" }, if vertex { "Bearer ${p.token}" } else { p.key.clone() }, body)?, p.headers)?
+}
+
+impl Provider for Gemini {
+    fn name(_p: Self) -> str { "gemini" }
+
+    fn request(p: Self, r: Request) -> http.ClientRequest fails { Failure } {
+        let body = try { gemini_body(p, r)? } catch { std.json.Bad { expected, .. } => fail unwritable(expected), _ => ? }
+        gemini_post(p, body)?
+    }
+
+    fn read(_p: Self, data: [u8], mut reply: Draft) fails { Failure } {
+        try { gemini_event(data, mut reply)? } catch { std.json.Bad { expected, .. } => fail broken("expected $expected"), _ => ? }
+    }
+
+    fn refused(_p: Self, status: u16, headers: http.ClientHeaders, body: [u8]) -> Failure { copied_refusal("Gemini", status, headers, body) }
+}
+
+priv fn gemini_body(p: Gemini, r: Request) -> str fails { std.json.Bad, Failure } {
+    let w = std.json.Writer.with_capacity(4096)
+    w.begin_object()
+    w.field_str("model", p.model)
+    w.field_bool("stream", true)
+    w.field_bool("store", false)
+    if r.system.len() > 0 { w.field_str("system_instruction", r.system) }
+    let asked: str = if r.tools.len() == 0 { "" } else {
+        match r.choice {
+            .Auto => ""
+            .None => "\"none\""
+            .Any => "\"any\""
+            .Only { name } => "{\"allowed_tools\":{\"mode\":\"any\",\"tools\":[${std.json.encode(name)}]}}"
+        }
+    }
+    if p.max_tokens is .Some(_) || p.effort is .Some(_) || p.show_reasoning || asked.len() > 0 {
+        w.key("generation_config")
+        w.begin_object()
+        if p.max_tokens is .Some(n) { w.field_u64("max_output_tokens", n) }
+        if p.effort is .Some(e) { w.field_str("thinking_level", if e is .Max { "xhigh" } else { effort_name(e) }) }
+        if p.show_reasoning { w.field_str("thinking_summaries", "auto") }
+        if asked.len() > 0 { w.field_raw("tool_choice", asked)? }
+        w.end_object()
+    }
+    if r.output.len() > 0 {
+        w.key("response_format")
+        w.begin_object()
+        w.field_str("type", "text")
+        w.field_str("mime_type", "application/json")
+        w.field_raw("schema", r.output)?
+        w.end_object()
+    }
+    if r.tools.len() + p.hosted.len() > 0 {
+        w.key("tools")
+        w.begin_array()
+        for t in r.tools {
+            w.begin_object()
+            w.field_str("type", "function")
+            w.field_str("name", t.name)
+            w.field_str("description", t.description)
+            w.field_raw("parameters", t.input_schema)?
+            if t.deferred { w.field_bool("defer_loading", true) }
+            w.end_object()
+        }
+        if r.tools.any({ t => t.deferred }) { w.raw("{\"type\":\"tool_search\"}")? }
+        if !(r.choice is .None) { put_hosted(mut w, p.hosted)? }
+        w.end_array()
+    }
+    w.key("input")
+    w.begin_array()
+    for m in r.messages {
+        if m.role is .User {
+            w.begin_object()
+            w.field_str("type", "user_input")
+            w.key("content")
+            gemini_content(mut w, m.parts)?
+            w.end_object()
+            continue
+        }
+        for part in m.parts { gemini_part(mut w, part, m.role, m.provider == "gemini")? }
+    }
+    w.end_array()
+    w.end_object()
+    overlaid(w.finish(), p.extra)?
+}
+
+priv fn gemini_content(mut w: std.json.Writer, parts: [Part]) fails { Failure } {
+    w.begin_array()
+    for part in parts {
+        match part {
+            .Text { text, .. } => if text.len() > 0 { gemini_text(mut w, text) }
+            .File { file } => gemini_file(mut w, file)?
+            _ => ()
+        }
+    }
+    w.end_array()
+}
+
+priv fn gemini_text(mut w: std.json.Writer, text: str) {
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", text)
+    w.end_object()
+}
+
+priv fn gemini_file(mut w: std.json.Writer, f: File) fails { Failure } {
+    if f.media_type.starts_with("text/") && f.media_type != "text/csv" {
+        if f.url.len() > 0 { fail cannot_send(f, "Gemini", "text only as data") }
+        gemini_text(mut w, file_text(f))
+        return
+    }
+    if f.media_type.len() == 0 { fail cannot_send(f, "Gemini", "files that name their media type") }
+    w.begin_object()
+    w.field_str("type", if f.media_type.starts_with("image/") { "image" } else if f.media_type.starts_with("audio/") { "audio" } else if f.media_type.starts_with("video/") { "video" } else { "document" })
+    w.field_str("mime_type", f.media_type)
+    if f.url.len() > 0 { w.field_str("uri", f.url) } else { w.field_str("data", f.data) }
+    w.end_object()
+}
+
+priv fn gemini_texts(mut w: std.json.Writer, name: str, text: str) {
+    w.key(name)
+    w.begin_array()
+    if text.len() > 0 {
+        gemini_text(mut w, text)
+    }
+    w.end_array()
+}
+
+priv fn gemini_part(mut w: std.json.Writer, part: Part, role: Role, ours: bool) fails { std.json.Bad, Failure } {
+    match part {
+        .Text { text, .. } => if text.len() > 0 || !(role is .Assistant) {
+            w.begin_object()
+            w.field_str("type", if role is .Assistant { "model_output" } else { "user_input" })
+            gemini_texts(mut w, "content", if role is .System { reminder(text) } else { text.clone() })
+            w.end_object()
+        }
+        .Reasoning { text, state } => if ours && state.len() > 0 {
+            w.begin_object()
+            w.field_str("type", "thought")
+            w.field_str("signature", state)
+            gemini_texts(mut w, "summary", text)
+            w.end_object()
+        }
+        .Call { id, name, input, state } => {
+            w.begin_object()
+            w.field_str("type", "function_call")
+            w.field_str("id", id)
+            w.field_str("name", name)
+            w.field_raw("arguments", call_input(input))?
+            if ours && state.len() > 0 { w.field_str("signature", state) }
+            w.end_object()
+        }
+        .File { .. } => ()
+        .Result { id, name, output, failed, files } => {
+            w.begin_object()
+            w.field_str("type", "function_result")
+            w.field_str("call_id", id)
+            w.field_str("name", name)
+            if failed { w.field_bool("is_error", true) }
+            if files.len() == 0 { gemini_texts(mut w, "result", output) } else {
+                let parts: Vec<Part> = [.Text { text: output.clone() }]
+                for f in files { parts.push(.File { file: f.clone() }) }
+                w.key("result")
+                gemini_content(mut w, parts)?
+            }
+            w.end_object()
+        }
+        .Raw(json) => if ours { w.raw(json)? }
+    }
+}
+
+priv fn gemini_event(data: [u8], mut reply: Draft) fails { std.json.Bad, Failure } {
+    let c = std.json.Cursor.new(data)
+    match c.field("event_type")?.as_str()? {
+        "step.start" => gemini_open(c.field("step")?, c.field("index")?.as_u64()?, mut reply)?
+        "step.delta" => gemini_delta(c.field("delta")?, c.field("index")?.as_u64()?, mut reply)?
+        "step.stop" => {
+            let index = c.field("index")?.as_u64()?
+            if reply.has(index) { reply.close(index)? }
+        }
+        "interaction.completed" => {
+            let i = c.field("interaction")?
+            if i.opt_field("usage")? is .Some(u) { gemini_usage(u, mut reply.usage)? }
+            match i.str_or("status", "")? {
+                "completed" | "requires_action" => reply.end(if reply.has_calls() { .ToolCalls } else { .Stop })
+                "incomplete" => reply.end(.Length)
+                "failed" => gemini_failed(i, mut reply)?
+                "" | "in_progress" | "queued" => fail broken("it ended while still in progress")
+                _ => reply.end(.Other)
+            }
+        }
+        "error" => gemini_failed(c, mut reply)?
+        _ => ()
+    }
+}
+
+priv fn gemini_failed(c: std.json.Cursor, mut reply: Draft) fails { std.json.Bad, Failure } {
+    let f = gemini_error(c)?
+    if !gemini_blocked(f.code) { fail f }
+    reply.why = f.message
+    reply.end(.Refusal)
+}
+
+priv fn gemini_blocked(code: str) -> bool {
+    match code {
+        "safety" | "prohibited_content" | "recitation" | "blocklist" | "spii" | "jailbreak" | "language" | "content_blocked" => true
+        "image_safety" | "image_prohibited_content" | "image_recitation" | "image_other" => true
+        _ => false
+    }
+}
+
+priv fn gemini_error(c: std.json.Cursor) -> Failure fails { std.json.Bad } {
+    if c.opt_field("error")? is .None { return failure_of(500, "", "Gemini could not finish the reply.") }
+    copied_error(c, 0)?
+}
+
+priv fn gemini_open(step: std.json.Cursor, index: u64, mut reply: Draft) fails { std.json.Bad, Failure } {
+    match step.field("type")?.as_str()? {
+        "model_output" => {
+            reply.open_text(index)
+            reply.add(index, joined(step, "content")?)?
+        }
+        "thought" => {
+            reply.open_reasoning(index)
+            reply.add(index, joined(step, "summary")?)?
+            reply.add_state(index, step.str_or("signature", "")?)?
+        }
+        "function_call" => {
+            reply.open_call(index, step.str_or("id", "")?, step.field("name")?.as_str()?)
+            reply.add_state(index, step.str_or("signature", "")?)?
+            if step.opt_field("arguments")? is .Some(a) && a.kind()? is .Object && a.next_field()? is .Some(_) {
+                reply.add(index, std.text.from_utf8_lossy(step.field("arguments")?.raw()?))?
+            }
+        }
+        _ => reply.raw(index, std.text.from_utf8_lossy(step.raw()?))
+    }
+}
+
+priv fn gemini_cite(c: std.json.Cursor, index: u64, mut reply: Draft) fails { std.json.Bad, Failure } {
+    let .Some(list) = c.opt_field("annotations")? else { return }
+    if !(list.kind()? is .Array) { return }
+    while list.next_elem()? is .Some(n) {
+        reply.cite(index, Source {
+            url: n.opt_str("url")? ?? n.opt_str("document_uri")? ?? ""
+            title: n.opt_str("title")? ?? n.opt_str("name")? ?? n.opt_str("file_name")? ?? ""
+        })?
+    }
+}
+
+priv fn gemini_delta(d: std.json.Cursor, index: u64, mut reply: Draft) fails { std.json.Bad, Failure } {
+    if !reply.has(index) { return }
+    let kind = d.str_or("type", "")?
+    let i = draft_at(reply, index)?
+    if reply.blocks[i].kind is .Raw {
+        if kind == std.json.Cursor.new(reply.blocks[i].state).str_or("type", "")? {
+            reply.merge_state(index, std.text.from_utf8_lossy(d.raw()?))?
+        } else if kind == "thought_signature" {
+            reply.merge_state(index, "{\"signature\":${std.json.encode(d.str_or("signature", "")?)}}")?
+        }
+        return
+    }
+    match kind {
+        "text" | "text_annotation_delta" => {
+            reply.add(index, d.opt_str("text")? ?? "")?
+            gemini_cite(d, index, mut reply)?
+        }
+        "thought_summary" => if d.opt_field("content")? is .Some(t) { reply.add(index, t.str_or("text", "")?)? }
+        "thought_signature" => reply.add_state(index, d.str_or("signature", "")?)?
+        "arguments_delta" => reply.add(index, d.str_or("arguments", "")?)?
+        _ => ()
+    }
+}
+
+priv fn gemini_usage(u: std.json.Cursor, mut out: Usage) fails { std.json.Bad } {
+    out.input = u.u64_or("total_input_tokens", 0)? + u.u64_or("total_tool_use_tokens", 0)?
+    out.cache_read = u.u64_or("total_cached_tokens", 0)?
+    out.reasoning = u.u64_or("total_thought_tokens", 0)?
+    out.output = u.u64_or("total_output_tokens", 0)? + out.reasoning
+}

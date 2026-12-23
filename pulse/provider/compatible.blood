@@ -1,0 +1,318 @@
+namespace pulse
+
+@derive(Copy, Eq, Show)
+pub enum SchemaMode {
+    Enforced
+    /// The host holds the model to JSON, and the schema is part of the prompt.
+    JsonOnly
+    /// The schema is part of the prompt and nothing is enforced.
+    Prompt
+}
+
+@derive(Copy, Eq, Show)
+pub enum Dialect { Plain, OpenRouter, DeepSeek, Mistral }
+
+pub struct Compatible {
+    pub model: str
+    /// `""` sends none.
+    pub key: str
+    /// Up to but without `/chat/completions`.
+    pub base_url: str
+    /// Marks the messages it wrote. Give each host its own name when a chat moves between two,
+    /// because hosts cannot read each other's reasoning.
+    pub host: str = "compatible"
+    pub dialect: Dialect = .Plain
+    pub schema: SchemaMode = .Enforced
+    pub max_tokens: Option<u64> = .None
+    pub effort: Option<Effort> = .None
+    /// Each as its JSON definition.
+    pub hosted: Vec<str> = []
+    /// A JSON object. Its members replace those that Pulse sends.
+    pub extra: str = ""
+    /// Each replaces the header of the same name that Pulse sends.
+    pub headers: Vec<(str, str)> = []
+}
+
+priv fn without_slash(url: str) -> str { if url.ends_with("/") { url[0..url.len() - 1].clone() } else { url.clone() } }
+
+pub fn compatible(model: str, key: str, base_url: str) -> Compatible {
+    Compatible { model: model.clone(), key: key.clone(), base_url: without_slash(base_url) }
+}
+
+pub fn openrouter(model: str, key: str) -> Compatible {
+    Compatible { host: "openrouter", dialect: .OpenRouter, ..compatible(model, key, "https://openrouter.ai/api/v1") }
+}
+
+pub fn deepseek(model: str, key: str) -> Compatible {
+    Compatible { host: "deepseek", dialect: .DeepSeek, schema: .JsonOnly, ..compatible(model, key, "https://api.deepseek.com") }
+}
+
+/// Groq does not stream a reply that it holds to a schema, so the schema goes in the prompt.
+pub fn groq(model: str, key: str) -> Compatible {
+    Compatible { host: "groq", schema: .Prompt, ..compatible(model, key, "https://api.groq.com/openai/v1") }
+}
+
+pub fn mistral(model: str, key: str) -> Compatible {
+    Compatible { host: "mistral", dialect: .Mistral, ..compatible(model, key, "https://api.mistral.ai/v1") }
+}
+
+pub fn together(model: str, key: str) -> Compatible {
+    Compatible { host: "together", ..compatible(model, key, "https://api.together.ai/v1") }
+}
+
+pub fn fireworks(model: str, key: str) -> Compatible {
+    Compatible { host: "fireworks", ..compatible(model, key, "https://api.fireworks.ai/inference/v1") }
+}
+
+pub fn cerebras(model: str, key: str) -> Compatible {
+    Compatible { host: "cerebras", ..compatible(model, key, "https://api.cerebras.ai/v1") }
+}
+
+impl Provider for Compatible {
+    fn name(p: Self) -> str { p.host.clone() }
+
+    fn request(p: Self, r: Request) -> http.ClientRequest fails { Failure } {
+        let body = try { chat_body(p, r)? } catch { std.json.Bad { expected, .. } => fail unwritable(expected), _ => ? }
+        with_headers(signed_post("${p.base_url}/chat/completions", "authorization", if p.key.len() > 0 { "Bearer ${p.key}" } else { "" }, body)?, p.headers)?
+    }
+
+    fn read(p: Self, data: [u8], mut reply: Draft) fails { Failure } {
+        if data.eq(b"[DONE]") {
+            let .Some(finish) = reply.stop else { fail broken("it ended without a reason") }
+            reply.end(finish)
+            return
+        }
+        try { chat_event(p, data, mut reply)? } catch { std.json.Bad { expected, .. } => fail broken("expected $expected"), _ => ? }
+    }
+
+    fn refused(p: Self, status: u16, headers: http.ClientHeaders, body: [u8]) -> Failure { copied_refusal(p.host, status, headers, body) }
+}
+
+priv fn chat_body(p: Compatible, r: Request) -> str fails { std.json.Bad, Failure } {
+    let w = std.json.Writer.with_capacity(4096)
+    w.begin_object()
+    w.field_str("model", p.model)
+    w.field_bool("stream", true)
+    if !(p.dialect is .Mistral) {
+        w.key("stream_options")
+        w.raw("{\"include_usage\":true}")?
+    }
+    if p.max_tokens is .Some(n) { w.field_u64("max_tokens", n) }
+    if p.effort is .Some(e) {
+        if p.dialect is .OpenRouter {
+            w.key("reasoning")
+            w.begin_object()
+            w.field_str("effort", effort_name(e))
+            w.end_object()
+        } else {
+            w.field_str("reasoning_effort", effort_name(e))
+        }
+    }
+    if r.output.len() > 0 { chat_format(mut w, p, r.output)? }
+    if r.tools.len() + p.hosted.len() > 0 {
+        w.key("tools")
+        w.begin_array()
+        for t in r.tools {
+            w.begin_object()
+            w.field_str("type", "function")
+            w.key("function")
+            w.begin_object()
+            w.field_str("name", t.name)
+            w.field_str("description", t.description)
+            w.field_raw("parameters", t.input_schema)?
+            w.end_object()
+            w.end_object()
+        }
+        put_hosted(mut w, p.hosted)?
+        w.end_array()
+        match r.choice {
+            .Auto => ()
+            .None => w.field_str("tool_choice", "none")
+            .Any => w.field_str("tool_choice", if p.dialect is .Mistral { "any" } else { "required" })
+            .Only { name } => w.field_raw("tool_choice", "{\"type\":\"function\",\"function\":{\"name\":${std.json.encode(name)}}}")?
+        }
+    }
+    w.key("messages")
+    w.begin_array()
+    let system: str = r.system.to_owned()
+    if r.output.len() > 0 && !(p.schema is .Enforced) {
+        if system.len() > 0 { system.push("\n\n") }
+        system.push("Reply with JSON only, with no other text and no code fence. It must follow this JSON Schema:\n")
+        system.push(r.output)
+    }
+    if system.len() > 0 { chat_message(mut w, "system", system) }
+    for m in r.messages {
+        if m.role is .Assistant {
+            chat_reply(mut w, p, m)?
+            continue
+        }
+        if m.role is .User && m.parts.any({ x => x is .File { .. } }) {
+            chat_files(mut w, p.host, m.parts)?
+            continue
+        }
+        let seen: Vec<Part> = []
+        for part in m.parts {
+            match part {
+                .Text { text, .. } => chat_message(mut w, if m.role is .System { "system" } else { "user" }, text)
+                .Result { id, name, output, failed, files } => {
+                    w.begin_object()
+                    w.field_str("role", "tool")
+                    w.field_str("tool_call_id", chat_id(p, id))
+                    w.field_str("content", result_text(output, failed))
+                    w.end_object()
+                    if files.len() > 0 {
+                        seen.push(.Text { text: "What $name returned:" })
+                        for f in files { seen.push(.File { file: f.clone() }) }
+                    }
+                }
+                _ => ()
+            }
+        }
+        if seen.len() > 0 { chat_files(mut w, p.host, seen)? }
+    }
+    w.end_array()
+    w.end_object()
+    overlaid(w.finish(), p.extra)?
+}
+
+/// A tool result can hold only text here, so its files follow in a message of the user.
+priv fn chat_files(mut w: std.json.Writer, host: str, parts: [Part]) fails { Failure } {
+    w.begin_object()
+    w.field_str("role", "user")
+    w.key("content")
+    w.begin_array()
+    for part in parts {
+        w.begin_object()
+        match part {
+            .Text { text, .. } => {
+                w.field_str("type", "text")
+                w.field_str("text", text)
+            }
+            .File { file: f } => {
+                let far = f.url.len() > 0
+                if f.media_type.starts_with("image/") {
+                    w.field_str("type", "image_url")
+                    w.key("image_url")
+                    w.begin_object()
+                    w.field_str("url", if far { f.url } else { data_url(f) })
+                    w.end_object()
+                } else if f.media_type.starts_with("audio/") {
+                    if far { fail cannot_send(f, host, "audio only as data") }
+                    w.field_str("type", "input_audio")
+                    w.key("input_audio")
+                    w.begin_object()
+                    w.field_str("data", f.data)
+                    w.field_str("format", if f.media_type == "audio/mpeg" { "mp3" } else { f.media_type.replace("audio/", "") })
+                    w.end_object()
+                } else {
+                    w.field_str("type", "file")
+                    w.key("file")
+                    w.begin_object()
+                    w.field_str("filename", if f.name.len() > 0 { f.name } else { "document" })
+                    w.field_str("file_data", if far { f.url } else { data_url(f) })
+                    w.end_object()
+                }
+            }
+            _ => ()
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn chat_message(mut w: std.json.Writer, role: str, text: str) {
+    w.begin_object()
+    w.field_str("role", role)
+    w.field_str("content", text)
+    w.end_object()
+}
+
+priv fn chat_format(mut w: std.json.Writer, p: Compatible, schema: view str) fails { std.json.Bad } {
+    match p.schema {
+        .Prompt => ()
+        .JsonOnly => {
+            w.key("response_format")
+            w.raw("{\"type\":\"json_object\"}")?
+        }
+        .Enforced => {
+            w.key("response_format")
+            w.begin_object()
+            w.field_str("type", "json_schema")
+            w.key("json_schema")
+            w.begin_object()
+            w.field_str("name", "answer")
+            w.field_bool("strict", can_be_strict(std.json.Cursor.new(schema))?)
+            w.field_raw("schema", schema)?
+            w.end_object()
+            w.end_object()
+            if p.dialect is .OpenRouter {
+                w.key("provider")
+                w.raw("{\"require_parameters\":true}")?
+            }
+        }
+    }
+}
+
+/// Mistral takes only ids of nine letters and digits, so one from another provider is shortened.
+priv fn chat_id(p: Compatible, id: str) -> str {
+    if !(p.dialect is .Mistral) { return id.clone() }
+    let bytes: [u8] = id
+    let plain = bytes.len() == 9
+    let sum: u64 = 14695981039346656037
+    for b in bytes {
+        if !std.text.is_ascii_alnum(b) { plain = false }
+        sum = std.u64.wrapping_mul(sum ^ b.to_u64(), 1099511628211)
+    }
+    if plain { return id.clone() }
+    "${100000000 + sum % 900000000}"
+}
+
+/// No host takes a reply with no text and no call.
+priv fn chat_reply(mut w: std.json.Writer, p: Compatible, m: Message) fails { std.json.Bad } {
+    let text: str = ""
+    let thought: str = ""
+    let proof: str = ""
+    for part in m.parts {
+        if part is .Text { text: t, .. } { text.push(t) }
+        if part is .Reasoning { text: t, state } && m.provider == p.host {
+            thought.push(t)
+            proof = state.clone()
+        }
+    }
+    let calls = m.parts.any({ x => x is .Call { .. } })
+    if text.len() == 0 && !calls { return }
+    w.begin_object()
+    w.field_str("role", "assistant")
+    if p.dialect is .Mistral && thought.len() > 0 {
+        w.key("content")
+        w.raw("[{\"type\":\"thinking\",\"thinking\":[{\"type\":\"text\",\"text\":${std.json.encode(thought)}}],\"closed\":true},{\"type\":\"text\",\"text\":${std.json.encode(text)}}]")?
+    } else {
+        w.field_str("content", text)
+    }
+    match p.dialect {
+        .OpenRouter => if proof.len() > 0 { w.field_raw("reasoning_details", "[$proof]")? }
+        .DeepSeek => w.field_str("reasoning_content", thought)
+        .Plain => if thought.len() > 0 && proof.len() > 0 { w.field_str(proof, thought) }
+        .Mistral => ()
+    }
+    if calls {
+        w.key("tool_calls")
+        w.begin_array()
+        for part in m.parts {
+            if part is .Call { id, name, input, .. } {
+                w.begin_object()
+                w.field_str("id", chat_id(p, id))
+                w.field_str("type", "function")
+                w.key("function")
+                w.begin_object()
+                w.field_str("name", name)
+                w.field_str("arguments", call_input(input))
+                w.end_object()
+                w.end_object()
+            }
+        }
+        w.end_array()
+    }
+    w.end_object()
+}

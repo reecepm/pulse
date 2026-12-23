@@ -1,0 +1,39 @@
+namespace pulse
+
+priv fn introduce(app: McpApp, service: Service, before: Option<McpLogin>, move login: McpLogin) -> McpLogin needs { http.Client, std.sys.Clock } fails { Failure } {
+    if app.client_id.len() > 0 { return McpLogin { id: app.client_id.clone(), secret: app.client_secret.clone(), in_body: service.proofs.contains("client_secret_post"), ..login } }
+    if app.metadata_url.len() > 0 && service.takes_pages { return McpLogin { id: app.metadata_url.clone(), ..login } }
+    if before is .Some(b) {
+        let good = b.secret_until == 0 || b.secret_until > seconds_now()
+        if good && b.callback == app.callback && b.id != app.metadata_url { return McpLogin { id: b.id.clone(), secret: b.secret.clone(), in_body: b.in_body, secret_until: b.secret_until, ..login } }
+    }
+    if service.register_url.len() == 0 {
+        fail not_ready("The sign-in service `${service.issuer}` has to know the app first. Register it there, and set `McpApp.id` and `McpApp.issuer`.")
+    }
+    let proof: str = if service.proofs.len() == 0 || service.proofs.contains("none") { "none" } else if service.proofs.contains("client_secret_post") { "client_secret_post" } else { "client_secret_basic" }
+    let first = register(service, app, proof, login.scopes)?
+    let picky = first.0 == 400 && login.scopes.len() > 0 && token_refused(first.0, first.1).code == "invalid_client_metadata"
+    let (status, reply) = if picky { register(service, app, proof, [])? } else { first }
+    if status != 200 && status != 201 {
+        let why = token_refused(status, reply)
+        fail Failure { message: "The app could not be registered. ${why.message}", ..why }
+    }
+    try {
+        let c = std.json.Cursor.new(reply)
+        let id = label(c, "client_id")?
+        if id.len() == 0 { fail strange_service(service.issuer) }
+        let given = label(c, "token_endpoint_auth_method")?
+        McpLogin { id, secret: if given == "none" { "" } else { label(c, "client_secret")? }, in_body: given == "client_secret_post", secret_until: seconds_in(c, "client_secret_expires_at")?, ..login }
+    } catch {
+        std.json.Bad { .. } => fail strange_service(service.issuer)
+        _ => ?
+    }
+}
+
+/// Some services refuse an app that names permissions of the MCP server, and others only give an app
+/// what it named.
+priv fn register(service: Service, app: McpApp, proof: str, scopes: Vec<str>) -> (u16, str) needs { http.Client } fails { Failure } {
+    let kind: str = if is_local(app.callback) { "native" } else { "web" }
+    let about = "{\"client_name\":${std.json.encode(app.name)},\"redirect_uris\":[${std.json.encode(app.callback)}],\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"],\"token_endpoint_auth_method\":\"$proof\",\"application_type\":\"$kind\"${if scopes.len() > 0 { ",\"scope\":${std.json.encode(std.text.join(scopes, " "))}" } else { "" }}}"
+    send_small(with_valid_header(http.ClientRequest.post(service.register_url).with_json_body(about), "accept", "application/json"))?
+}

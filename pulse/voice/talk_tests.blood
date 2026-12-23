@@ -1,0 +1,131 @@
+namespace pulse
+
+priv fn serve_talk(listener: std.os.Fd, steps: Vec<(u64, Vec<str>)>, until: u64) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
+    let fd = std.sys.Net.accept(listener)?
+    let sock = http.Socket.from_fd(move fd)?
+    defer sock.close_before(until)
+    let head: Vec<str> = []
+    loop {
+        let .Some(line) = sock.read_line_str(4096, until)? else { return head }
+        if line.len() == 0 { break }
+        head.push(line)
+    }
+    let key: str = ""
+    for line in head { if line.starts_with("Sec-WebSocket-Key: ") { key = line[19..line.len()].clone() } }
+    sock.write_all("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${http.websocket_accept_key(key)}\r\n\r\n", until)?
+    let got: Vec<str> = [head[0].clone()]
+    let bytes = std.bytes.Bytes.new()
+    for (count, answers) in steps {
+        for _ in 0..count {
+            let .Some(text) = read_text_frame(mut sock, mut bytes, until)? else { return got }
+            got.push(text)
+        }
+        for a in answers { sock.write_all(http.ws_encode_frame(true, http.WS_OPCODE_TEXT, a, .None).view_of(), until)? }
+    }
+    while read_text_frame(mut sock, mut bytes, until)? is .Some(text) { got.push(text) }
+    got
+}
+
+priv fn serve_or_fail(listener: std.os.Fd, steps: Vec<(u64, Vec<str>)>, until: u64) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let got: Option<Vec<str>> = try serve_talk(listener, steps, until)
+    match move got { .Some(lines) => lines, .None => ["the server failed"] }
+}
+
+priv fn read_text_frame(mut sock: http.Socket, mut bytes: std.bytes.Bytes, until: u64) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, tls.Error } {
+    loop {
+        match http.ws_decode_frame(bytes.view_of(), 1048576) {
+            .Frame { frame, consumed } => {
+                bytes.consume(consumed)
+                if frame.opcode == http.WS_OPCODE_TEXT { return .Some(std.text.from_utf8_lossy(frame.payload)) }
+                if frame.opcode == http.WS_OPCODE_CLOSE {
+                    sock.write_all(http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, frame.payload, .None).view_of(), until)?
+                    return .None
+                }
+            }
+            .Incomplete => if sock.read(mut bytes, 4096, until)? == 0 { return .None }
+            _ => return .None
+        }
+    }
+}
+
+priv fn talk_with(steps: Vec<(u64, Vec<str>)>, mut chat: Chat, hold: (mut Talk<OpenAI>, mut Chat) -> Result<bool, Failure>) -> (Result<bool, Failure>, Vec<str>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let until = std.sys.Clock.now() + 5000000000
+    scope {
+        let server = fork { serve_or_fail(listener, steps, until) }
+        let model = OpenAI { base_url: "http://127.0.0.1:$port", ..openai("talk-test", "k") }
+        let opened = try talk(model, Voice {}, mut chat)
+        let went: Result<bool, Failure> = match move opened {
+            .Ok(t) => {
+                let t = move t
+                let result = hold(mut t, mut chat)
+                t.hang_up()
+                result
+            }
+            .Err(f) => .Err(f)
+        }
+        let got = std.tasks.Task.join(move server)
+        (went, match move got { .Ok(lines) => lines, .Err { .. } => ["the server stopped"] })
+    }
+}
+
+const READY: str = r#"{"type":"session.updated","session":{}}"#
+
+test "a conversation goes from the first word to a call and its answer" {
+    provide { std.sys.Host, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let lines = voice_lines("voice-openai-calls")?
+        let steps: Vec<(u64, Vec<str>)> = [(1, [READY.clone()]), (1, lines[0..2].to_vec()), (3, lines[5..lines.len()].to_vec())]
+        let chat = Chat.new()
+        let events: Vec<str> = []
+        let (went, got) = talk_with(steps, mut chat, { (mut t: Talk<OpenAI>, mut c: Chat) -> Result<bool, Failure> =>
+            try {
+                t.hear([0, 0])?
+                loop {
+                    let event = t.next(mut c, 2000)?
+                    events.push(event_text(event))
+                    match event {
+                        .Calls(calls) => for call in calls { answer_call(mut c, call, { kit: Kit, _ => .Ok(if kit is .RollDie { "4" } else { "Rain." }) }) }
+                        .Said { .. } | .Quiet => break
+                        _ => ()
+                    }
+                }
+                true
+            }
+        })?
+        assert went is .Ok(_)
+        assert events == ["calls roll_die,get_weather", "model: You rolled a four.", "said Stop 70/13"]
+        assert got[0] == "GET /realtime?model=talk-test HTTP/1.1"
+        assert got[2] == r#"{"type":"input_audio_buffer.append","audio":"AAA="}"#
+        assert got[3].contains(r#""call_id":"call_test1","output":"4""#) && got[4].contains(r#""call_id":"call_test2","output":"Rain.""#)
+        assert got[5] == r#"{"type":"response.create","event_id":"reply"}"# && got.len() == 6
+    }
+}
+
+test "a picture shown while a call waits does not leave the call without an answer" {
+    provide { std.sys.Host, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let steps: Vec<(u64, Vec<str>)> = [(1, [READY.clone(), r#"{"type":"response.created"}"#, r#"{"type":"response.done","response":{"status":"completed","output":[{"type":"function_call","call_id":"call_test1","name":"roll_die","arguments":"{}"}]}}"#])]
+        let chat = Chat.new()
+        let (went, _) = talk_with(steps, mut chat, { (mut t: Talk<OpenAI>, mut c: Chat) -> Result<bool, Failure> =>
+            try {
+                let waits = t.next(mut c, 2000)? is .Calls(_)
+                t.show(mut c, File { media_type: "image/png", data: "Ym94" })?
+                waits
+            }
+        })?
+        assert went is .Ok(true)
+        assert chat_lines(chat) == ["call roll_die", "refused: This did not run. It has to wait for a person, which a spoken conversation cannot do.", "file image/png"]
+    }
+}
+
+test "settings that the provider refuses end the conversation before it begins" {
+    provide { std.sys.Host, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let steps: Vec<(u64, Vec<str>)> = [(1, [r#"{"type":"error","error":{"code":"invalid_value","message":"No such voice."}}"#])]
+        let chat = Chat.new()
+        let (went, _) = talk_with(steps, mut chat, { (mut _t: Talk<OpenAI>, mut _c: Chat) -> Result<bool, Failure> => .Ok(true) })?
+        assert went is .Err(f) && f.message == "No such voice."
+    }
+}

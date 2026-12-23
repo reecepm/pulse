@@ -1,0 +1,194 @@
+namespace garden
+
+pub enum Msg {
+    News
+    Draft(ui.FieldChange)
+    Send
+    Say(str)
+    Stop
+    Retry
+    Approve(str)
+    Deny(str)
+}
+
+pub struct Model {
+    pub chat: pulse.ui.ChatState = pulse.ui.ChatState.new()
+    pub draft: ui.TextField = ui.TextField {}
+    pub note: str = ""
+    priv end: f32 = 0.0
+}
+
+pub fn Model.new(note: str) -> Model { Model { note: note.clone() } }
+
+pub fn on(mut m: Model, move msg: Msg) {
+    match move msg {
+        .News => ()
+        .Draft(change) => { let _ = m.draft.apply_change(change) }
+        .Send => if m.chat.send(m.draft.value.clone()) { m.draft.set("") }
+        .Say(text) => { let _ = m.chat.send(text) }
+        .Stop => m.chat.stop()
+        .Retry => m.chat.retry()
+        .Approve(ask) => m.chat.approve(ask)
+        .Deny(ask) => m.chat.deny(ask)
+    }
+}
+
+/// Call it after each frame. `true` means that the window has to be drawn again.
+pub fn follow(mut m: Model, mut scene: ui.Scene<Msg>) -> bool {
+    let size = scene.vp()
+    let .Some(range) = scene.scroll_range(size.w / 2.0, size.h / 2.0) else { return false }
+    let log = ui.Id { bits: range.key }
+    let was_at_end = scene.scroll_of(log) >= m.end - 24.0
+    m.end = range.most
+    if !was_at_end || !scene.eph.scroll_by(log, range.most, range.most, scene.now_ns) { return false }
+    scene.scroll_moved = true
+    scene.invalidate()
+    true
+}
+
+priv fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+priv const PAPER: u32 = 0x101411
+priv const PANEL: u32 = 0x191f1b
+priv const LINE: u32 = 0x2b342e
+priv const INK: u32 = 0xedf2ee
+priv const FADED: u32 = 0x93a097
+priv const LEAF: u32 = 0x7cc68d
+priv const DARK: u32 = 0x0d1a11
+priv const CLAY: u32 = 0xe0a06f
+
+priv fn words(size: f32, color: u32) -> ui.Style { ui.Style { font: ui.Font.sized(size, ui.FACE_REGULAR), color: .Some(rgb(color)) } }
+
+pub fn draw(m: Model, mut v: ui.View<Msg>) {
+    let page = v.style(ui.Style { bg: .Some(rgb(PAPER)) })
+    v.col("page", ui.Box { h: .Fill, style: page }) { mut v =>
+        head(m, mut v)
+        v.scroll("log", ui.Box { h: .Fill, gap: 18.0, pad: ui.Insets.xy(28.0, 20.0) }) { mut v =>
+            if m.chat.messages.len() == 0 && !m.chat.busy() { welcome(mut v) }
+            for i in 0..m.chat.messages.len() { message(m.chat.messages[i], i, mut v) }
+            state(m.chat, mut v)
+        }
+        composer(m, mut v)
+    }
+}
+
+priv fn head(m: Model, mut v: ui.View<Msg>) {
+    let title = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(rgb(INK)) })
+    let pill = v.style(ui.Style { bg: .Some(rgb(PANEL)), border: .Some(rgb(LINE)), border_w: 1.0, corners: .Capsule })
+    v.row("head", ui.Box { align: .Center, pad: ui.Insets.xy(28.0, 14.0), h: .Fixed(52.0) }) { mut v =>
+        v.text_box("title", "Garden", .Hug, .Hug, title)
+        v.space()
+        if m.note.len() > 0 {
+            v.row("pill", ui.Box { w: .Hug, pad: ui.Insets.xy(11.0, 5.0), style: pill }) { mut v => v.text_box("note", m.note, .Hug, .Hug, v.style(words(11.5, CLAY))) }
+        }
+    }
+    rule("under", mut v)
+}
+
+priv fn rule(key: str, mut v: ui.View<Msg>) { v.rect(key, ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(rgb(LINE)) }) }) }
+
+priv const STARTS: [str; 2] = ["How dry is the tomato bed?", "Water the tomatoes, please."]
+
+priv fn welcome(mut v: ui.View<Msg>) {
+    let title = v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD), color: .Some(rgb(INK)) })
+    let about = v.style(words(14.0, FADED))
+    let start = v.style(ui.Style { bg: .Some(rgb(PANEL)), hover_bg: .Some(rgb(LINE)), border: .Some(rgb(LINE)), border_w: 1.0, radius: 10.0, pad: ui.Insets.xy(14.0, 10.0), ..words(13.5, INK) })
+    v.col("welcome", ui.Box { gap: 10.0, pad: ui.Insets.xy(0.0, 24.0) }) { mut v =>
+        v.text("title", "What does the garden need?", title)
+        v.text("about", "The agent reads the soil. It asks you before it opens a tap.", about)
+        v.spacer("gap", .Fill, .Fixed(8.0))
+        for text in STARTS { v.button_box(text, text, .Hug, .Hug, start, .Say(text.clone())) }
+    }
+}
+
+priv fn message(m: pulse.ui.Message, i: u64, mut v: ui.View<Msg>) {
+    let mine = m.role is .User
+    v.row_at("message", i, ui.Box { justify: if mine { .End } else { .Start } }) { mut v =>
+        let bubble = v.style(if mine { ui.Style { bg: .Some(rgb(LINE)), radius: 14.0, corners: .Squircle, pad: ui.Insets.xy(14.0, 9.0) } } else { ui.Style {} })
+        v.col("body", ui.Box { w: if mine { .Hug } else { .Fill }, max_w: if mine { 420.0 } else { 620.0 }, gap: 12.0, style: bubble }) { mut v =>
+            for p in 0..m.parts.len() { part(m.parts[p], p, mut v) }
+        }
+    }
+}
+
+priv fn part(p: pulse.ui.Part, i: u64, mut v: ui.View<Msg>) {
+    match p {
+        .Text { text, sources } => {
+            v.text("text $i", text, v.style(words(14.5, INK)))
+            for s in sources { v.text("source $i ${s.url}", "${s.title}  ${s.url}", v.style(words(12.0, FADED))) }
+        }
+        .Reasoning { text } => v.text("thought $i", text, v.style(words(13.0, FADED)))
+        .File { file } => v.text("file $i", if file.name.len() > 0 { file.name } else { file.media_type }, v.style(words(13.0, FADED)))
+        .Call(c) => call(c, i, mut v)
+    }
+}
+
+priv fn call(c: pulse.ui.Call, i: u64, mut v: ui.View<Msg>) {
+    let asks = c.state is .Asking(_)
+    let card = v.style(ui.Style { bg: .Some(rgb(PANEL)), border: .Some(rgb(if asks { CLAY } else { LINE })), border_w: 1.0, radius: 12.0, corners: .Squircle })
+    let (word, color): (str, u32) = match c.state {
+        .Writing => ("Writing", FADED)
+        .Pending => ("Running", FADED)
+        .Asking(_) => ("Needs you", CLAY)
+        .Done { .. } => ("Done", LEAF)
+        .Failed { .. } => ("Not done", CLAY)
+        .Dropped => ("Left out", FADED)
+    }
+    v.col("call $i", ui.Box { gap: 8.0, pad: ui.Insets.xy(16.0, 13.0), style: card }) { mut v =>
+        v.row("top", ui.Box { align: .Center }) { mut v =>
+            v.text_box("name", c.name, .Hug, .Hug, v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(rgb(INK)) }))
+            v.space()
+            v.text_box("state", word, .Hug, .Hug, v.style(words(12.0, color)))
+        }
+        if c.input.len() > 0 && c.input != "{}" { v.text("input", c.input, v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(rgb(FADED)) })) }
+        match c.state {
+            .Done { output } => v.text("output", output, v.style(words(13.0, INK)))
+            .Failed { why } => v.text("why", why, v.style(words(13.0, INK)))
+            .Asking(a) => question(a, mut v)
+            .Writing | .Pending | .Dropped => ()
+        }
+    }
+}
+
+priv fn question(a: pulse.ui.Ask, mut v: ui.View<Msg>) {
+    v.text("ask", a.why, v.style(words(14.0, INK)))
+    if !(a.kind is .Approval) { return }
+    v.row("choice", ui.Box { gap: 8.0, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+        press("yes", "Allow", true, .Approve(a.id.clone()), mut v)
+        press("no", "Do not allow", false, .Deny(a.id.clone()), mut v)
+    }
+}
+
+priv fn press(key: str, label: str, strong: bool, move msg: Msg, mut v: ui.View<Msg>) {
+    let base = ui.Style { radius: 9.0, pad: ui.Insets.xy(15.0, 8.0), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) }
+    let style = if strong {
+        ui.Style { bg: .Some(rgb(LEAF)), hover_bg: .Some(rgb(INK)), color: .Some(rgb(DARK)), ..base }
+    } else {
+        ui.Style { bg: .Some(rgb(LINE)), hover_bg: .Some(rgb(PANEL)), color: .Some(rgb(INK)), ..base }
+    }
+    v.button_box(key, label, .Hug, .Hug, v.style(style), move msg)
+}
+
+priv fn state(s: pulse.ui.ChatState, mut v: ui.View<Msg>) {
+    match s.status {
+        .Waiting => v.row("wait", ui.Box { gap: 9.0, align: .Center }) { mut v =>
+            v.rect("dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: v.style(ui.Style { bg: .Some(rgb(LEAF)), radius: 4.0 }) })
+            v.text("word", "One moment", v.style(words(13.0, FADED)))
+        }
+        .Failed { why } => v.row("failed", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+            v.text_box("why", why, .Hug, .Hug, v.style(words(13.5, CLAY)))
+            press("retry", "Try again", false, .Retry, mut v)
+        }
+        .Ready | .Streaming | .Asking => ()
+    }
+}
+
+priv fn composer(m: Model, mut v: ui.View<Msg>) {
+    let field = v.style(ui.Style { bg: .Some(rgb(PANEL)), border: .Some(rgb(LINE)), border_w: 1.0, radius: 11.0, pad: ui.Insets.xy(14.0, 10.0), ..words(14.0, if m.draft.value.len() == 0 { FADED } else { INK }) })
+    rule("over", mut v)
+    v.row("composer", ui.Box { gap: 10.0, align: .Center, pad: ui.Insets.xy(28.0, 16.0) }) { mut v =>
+        v.text_field("draft", "Write to the garden", m.draft, ui.FieldSpec { h: .Fixed(38.0), style: field }, { move c => .Draft(move c) })
+        v.key(.Enter, ui.Mods {}, .Send)
+        if m.chat.busy() { press("stop", "Stop", false, .Stop, mut v) } else { press("send", "Send", true, .Send, mut v) }
+    }
+}

@@ -1,0 +1,73 @@
+namespace pulse.ui
+
+@derive(std.Json, pulse.Tools)
+enum Shop {
+    /// What a thing costs.
+    Price { item: str }
+    /// Buys a thing. A person has to agree.
+    Buy { item: str }
+    /// Asks for the size.
+    Size
+    /// Where the user is. The app knows.
+    @pulse.Tools(external: true)
+    Where
+}
+
+fn shop_call(call: Shop, info: pulse.ToolCall) -> Result<str, pulse.ToolError> {
+    match call {
+        .Price { item } => if item == "moon" { .Err(pulse.ToolError { message: "Not for sale." }) } else { .Ok("The $item costs 4.") }
+        .Buy { item } => .Ok("Bought $item.")
+        .Size => if info.answers.len() == 0 { .Err(pulse.ask("Which size?")) } else { .Ok("Size ${info.answers[0]}.") }
+        .Where => .Ok("never")
+    }
+}
+
+fn shop_check(call: Shop) -> pulse.Verdict { if call is .Buy { item } { .Ask { why: "Buy $item?" } } else { .Go } }
+
+fn shop_agent() -> pulse.Agent<pulse.Anthropic> { pulse.Agent { model: pulse.anthropic("claude-opus-5-6", "k"), max_retries: 0 } }
+
+fn shop(mut chat: pulse.Chat, bodies: Vec<str>, on_event: pulse.Event -> ()) -> pulse.Reply fails { pulse.Failure } {
+    provide { http.Client.Stub(answers(bodies)), Turns.Counted, std.sys.Clock.Fixed } {
+        pulse.run_checked(shop_agent(), mut chat, on_event, { t: Shop => shop_check(t) }, { (c: Shop, i: pulse.ToolCall) -> Result<str, pulse.ToolError> => shop_call(c, i) })?
+    }
+}
+
+layer Turns.Counted: http.Client needs { http.Client } {
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let n = count.fetch_add(1, .SeqCst) + 1
+        http.Client.open(http.ClientRequest { url: "http://model/$n", ..req.clone() })?
+    }
+    ..
+}
+
+fn answers(bodies: Vec<str>) -> http.ClientStubConfig {
+    let c = http.ClientStubConfig.empty()
+    for i in 0..bodies.len() { c = c.with_route(http.StubRoute.text(.Post, .Exact("/${i + 1}"), 200, bodies[i])) }
+    c
+}
+
+fn model(text: str, calls: Vec<(str, str, str)> = []) -> str {
+    let out: str = "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":9,\"output_tokens\":1}}}\n\n"
+    let half = text.floor_char_boundary(text.len() / 2)
+    if text.len() > 0 {
+        out.push("data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n")
+        for piece in [text[0..half].clone(), text[half..text.len()].clone()] {
+            out.push("data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":${std.json.encode(piece)}}}\n\n")
+        }
+        out.push("data: {\"type\":\"content_block_stop\",\"index\":0}\n\n")
+    }
+    let i: u64 = 1
+    for (id, name, input) in calls {
+        out.push("data: {\"type\":\"content_block_start\",\"index\":$i,\"content_block\":{\"type\":\"tool_use\",\"id\":\"$id\",\"name\":\"$name\",\"input\":{}}}\n\n")
+        out.push("data: {\"type\":\"content_block_delta\",\"index\":$i,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":${std.json.encode(input)}}}\n\n")
+        out.push("data: {\"type\":\"content_block_stop\",\"index\":$i}\n\n")
+        i += 1
+    }
+    out.push("data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"${if calls.len() > 0 { "tool_use" } else { "end_turn" }}\"},\"usage\":{\"output_tokens\":5}}\n\ndata: {\"type\":\"message_stop\"}\n\n")
+    out
+}
+
+fn said(text: str) -> Message { Message { role: .User, parts: [.Text { text: text.clone() }] } }
+
+fn call(id: str, name: str, input: str, state: CallState) -> Part { .Call(Call { id: id.clone(), name: name.clone(), input: input.clone(), state: state.clone() }) }

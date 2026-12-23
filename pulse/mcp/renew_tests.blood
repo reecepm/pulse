@@ -1,0 +1,101 @@
+namespace pulse
+
+const NOBODY: str = "Bearer resource_metadata=\"https://shelf.test/about\""
+
+test "a token that ran out is renewed without the user, and the app can store the new login" {
+    provide { http.Client.Stub(mcp_stub([
+        mcp_turn("/mcp/1", 200, mcp_result(SHELF_TOOLS))?, mcp_turn("/mcp/2", 401, "", [("www-authenticate", NOBODY)])?
+        mcp_turn("/mcp/3", 200, mcp_said("One."))?, mcp_turn("/mcp/4", 200, mcp_said("Two."))?, mcp_turn("/token/1", 200, door_gives("new", "r-2"))?
+    ])), McpTurns, std.sys.Clock.Fixed } {
+        let old = shelf_login("old", "r-1")
+        let s = mcp_connect(shelf(), .Some(old.clone()))?
+        defer s.close()
+        assert s.login() == .Some(old)
+        assert s.answer(find_book())?.text == "One." && s.answer(find_book())?.text == "Two."
+        let used = [r.headers.get("authorization") ?? "" for r in mcp_sent("/mcp")]
+        assert used == ["Bearer old", "Bearer old", "Bearer new", "Bearer new"]
+        assert mcp_body(mcp_sent("/token")[0]).contains("grant_type=refresh_token&refresh_token=r-1")
+        assert s.login() is .Some(l) && l.token == "new" && l.refresh == "r-2"
+    }
+}
+
+test "a login that cannot be renewed stops the call and asks for the user" {
+    for login in [shelf_login("old", ""), shelf_login("old", "r-1")] {
+        provide { http.Client.Stub(mcp_stub([
+            mcp_turn("/mcp/1", 200, mcp_result(SHELF_TOOLS))?, mcp_turn("/mcp/2", 401, "", [("www-authenticate", "Bearer scope=\"shelf:read\"")])?
+            mcp_turn("/token/1", 400, r#"{"error":"invalid_grant"}"#)?, mcp_turn("/mcp/3", 200, mcp_said("Found."))?
+        ])), McpTurns, std.sys.Clock.Fixed } {
+            let s = mcp_connect(shelf(), .Some(login.clone()))?
+            defer s.close()
+            assert (try s.answer(find_book())) is .Err(e) && e.sign_in == .Some(["shelf:read"]) && e.message == "The user has to sign in to https://shelf.test and allow: shelf:read."
+            assert mcp_sent("/token").len() == (if login.refresh == "" { 0 } else { 1 })
+            s.use_login(shelf_login("fresh", "r-9"))?
+            assert s.answer(find_book())?.text == "Found."
+            assert mcp_sent("/mcp")[2].headers.get("authorization") is .Some("Bearer fresh")
+        }
+    }
+}
+
+test "a call that needs more than the user allowed asks for it at once, because renewing cannot help" {
+    provide { http.Client.Stub(mcp_stub([mcp_turn("/mcp/1", 200, mcp_result(SHELF_TOOLS))?, mcp_turn("/mcp/2", 403, "", [("www-authenticate", "Bearer error=\"insufficient_scope\", scope=\"shelf:lend shelf:read\"")])?])), McpTurns, std.sys.Clock.Fixed } {
+        let s = mcp_connect(shelf(), .Some(shelf_login("old", "r-1")))?
+        defer s.close()
+        assert (try s.answer(AnyCall { name: "lend", input: "{}" })) is .Err(e) && e.sign_in == .Some(["shelf:lend", "shelf:read"])
+        assert mcp_sent("/token").len() == 0
+    }
+}
+
+test "a sign-in service that is down is a fault and no reason to ask the user" {
+    provide { http.Client.Stub(mcp_stub([mcp_turn("/mcp/1", 200, mcp_result(SHELF_TOOLS))?, mcp_turn("/mcp/2", 401, "")?, mcp_turn("/token/1", 503, "")?])), McpTurns, std.sys.Clock.Fixed } {
+        let s = mcp_connect(shelf(), .Some(shelf_login("old", "r-1")))?
+        defer s.close()
+        assert (try s.answer(find_book())) is .Err(e) && e.sign_in is .None && e.message.contains("status 503")
+        assert s.login() == .Some(shelf_login("old", "r-1"))
+    }
+}
+
+test "connecting renews a login too, and fails with Auth when that does not help" {
+    provide { http.Client.Stub(mcp_stub([mcp_turn("/mcp/1", 401, "")?, mcp_turn("/token/1", 200, door_gives("new", "r-2"))?, mcp_turn("/mcp/2", 401, "")?])), McpTurns, std.sys.Clock.Fixed } {
+        let went = try { mcp_connect(shelf(), .Some(shelf_login("old", "r-1")))?.close() }
+        assert went is .Err(f) && f.kind is .Auth && f.status == 401
+        assert http.ClientStubCtrl.request_count() == 3
+        assert mcp_why(try { mcp_connect(http.ClientRequest.post("https://other.test/mcp"), .Some(shelf_login("old", "")))?.close() }) == "This login is for another MCP server."
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}
+
+layer McpByToken: http.Client needs { http.Client } {
+    let both: std.sync.Latch = std.sync.Latch.new(2)
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let method = req.headers.get("mcp-method") ?? ""
+        if method.len() == 0 { return http.Client.open(req)? }
+        let token = (req.headers.get("authorization") ?? "").replace("Bearer ", "")
+        if method == "tools/call" && token == "old" {
+            both.count_down()
+            let _ = both.wait_timeout(std.time.seconds(5))
+        }
+        http.Client.open(http.ClientRequest { url: "https://shelf.test/$method/$token", ..req.clone() })?
+    }
+    ..
+}
+
+test "calls at the same time that find the token run out renew it once" {
+    let wants = events_of([
+        r#"{"type":"message_start","message":{"usage":{"input_tokens":1,"output_tokens":1}}}"#
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_01test","name":"find","input":{}}}"#, r#"{"type":"content_block_stop","index":0}"#
+        r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_02test","name":"lend","input":{}}}"#, r#"{"type":"content_block_stop","index":1}"#
+        r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":2}}"#, r#"{"type":"message_stop"}"#
+    ])
+    provide { http.Client.Stub(mcp_stub([
+        mcp_turn("/tools/list/old", 200, mcp_result(SHELF_TOOLS))?, mcp_turn("/tools/call/old", 401, "")?, mcp_turn("/tools/call/new", 200, mcp_said("Done."))?
+        mcp_turn("/token", 200, door_gives("new", "r-2"))?
+    ])), McpByToken, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let s = mcp_connect(shelf(), .Some(shelf_login("old", "r-1")))?
+        defer s.close()
+        let (_, chat) = replay(wants, 4096)?
+        let run = Run.new<AnyCall>()
+        run.answer_together(mut chat, chat.waiting(), { _ => () }, |c: AnyCall, i: ToolCall| -> Result<Output, ToolError> { try s.answer(c, i.key) })
+        assert mcp_sent("/token").len() == 1 && mcp_sent("/tools/call/old").len() == 2 && mcp_sent("/tools/call/new").len() == 2
+        assert chat.messages[chat.messages.len() - 1].parts.len() == 2
+    }
+}

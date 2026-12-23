@@ -1,0 +1,74 @@
+namespace pulse
+
+@derive(std.Json, Tools)
+priv enum GardenKit {
+    /// Waters a bed.
+    Water {
+        /// Which bed.
+        bed: str
+        litres: f64
+        tools: Vec<str> = []
+        deep: Option<bool> = .None
+    }
+    /// Rings the bell.
+    Ring
+}
+
+priv fn declared_type(schema: str) -> str {
+    let text = declare_tools([ToolSpec { name: "t", description: "", input_schema: schema.clone() }])
+    let from = (text.find("t(input: ") ?? 0) + 9
+    let to = text.find("): Promise<unknown>;") ?? 0
+    text[from..to].clone()
+}
+
+test "a tool is declared with its docs, and a field with a default may be left out" {
+    assert declare_tools(specs_of<GardenKit>()) == "declare const tools: {\n  /** Waters a bed. */\n  water(input: { /** Which bed. */ bed: string; litres: number; tools?: string[]; deep?: boolean }): Promise<unknown>;\n  /** Rings the bell. */\n  ring(input: {}): Promise<unknown>;\n};"
+}
+
+test "schemas that others wrote become types" {
+    assert declared_type(r#"{"enum":["a",1,null]}"#) == "\"a\" | 1 | null"
+    assert declared_type(r#"{"const":"on"}"#) == "\"on\""
+    assert declared_type(r#"{"type":["string","null"]}"#) == "string | null"
+    assert declared_type(r#"{"type":"array","items":{"type":["integer","null"]}}"#) == "(number | null)[]"
+    assert declared_type(r#"{"oneOf":[{"type":"integer"},{"type":"number"},{"type":"boolean"}]}"#) == "number | boolean"
+    assert declared_type(r#"{"type":"object","additionalProperties":{"type":"string"}}"#) == "Record<string, string>"
+    assert declared_type(r#"{"type":"object"}"#) == "Record<string, unknown>"
+    assert declared_type(r#"{"type":"object","properties":{"two words":{}}}"#) == "{ \"two words\"?: unknown }"
+    assert declared_type("not JSON") == "unknown"
+}
+
+test "a tool's own words cannot end the comment they are in" {
+    let text = declare_tools([ToolSpec { name: "a-b", description: "One */ two\nthree", input_schema: "{}" }])
+    assert text.contains("  /** One * / two three */\n  \"a-b\"(input: unknown)")
+}
+
+test "a reference is written out where it is used" {
+    assert declared_type(r##"{"type":"object","properties":{"from":{"$ref":"#/$defs/a~1b"},"to":{"$ref":"#/$defs/a~1b"},"by":{"$ref":"#/$defs/none"},"at":{"$ref":"other.json"}},"$defs":{"a/b":{"type":"string"}}}"##) == "{ from?: string; to?: string; by?: unknown; at?: unknown }"
+}
+
+test "a type that contains itself ends in unknown" {
+    assert declared_type(r##"{"$ref":"#/$defs/node","$defs":{"node":{"type":"object","properties":{"name":{"type":"string"},"kids":{"type":"array","items":{"$ref":"#/$defs/node"}}}}}}"##) == "{ name?: string; kids?: unknown[] }"
+    assert declared_type(r##"{"$ref":"#/$defs/a","$defs":{"a":{"$ref":"#/$defs/b"},"b":{"$ref":"#/$defs/a"}}}"##) == "unknown"
+}
+
+test "references that multiply stay small" {
+    let defs: Vec<str> = []
+    for i in 0..20 {
+        let fields: Vec<str> = []
+        for f in 0..20 { fields.push("\"f$f\":{\"$$ref\":\"#/$$defs/d${i + 1}\"}") }
+        defs.push("\"d$i\":{\"type\":\"object\",\"properties\":{${std.text.join(fields, ",")}}}")
+    }
+    defs.push("\"d20\":{\"type\":\"string\"}")
+    let text = declared_type("{\"$$ref\":\"#/$$defs/d0\",\"$$defs\":{${std.text.join(defs, ",")}}}")
+    assert text.len() < 12000
+    assert text.starts_with("{ f0?: { f0?: ")
+}
+
+test "a schema that is too long loses the end and not the beginning" {
+    let fields: Vec<str> = []
+    for i in 0..2000 { fields.push("\"field$i\":{\"type\":\"string\"}") }
+    let long = declared_type("{\"type\":\"object\",\"properties\":{\"first\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\"}}},${std.text.join(fields, ",")}}}")
+    assert long.len() < 12000
+    assert long.starts_with("{ first?: { x?: number }; field0?: string; ")
+    assert long.ends_with("; [more: string]: unknown }")
+}

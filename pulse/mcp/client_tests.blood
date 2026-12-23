@@ -1,0 +1,127 @@
+namespace pulse
+
+test "each request to an MCP server of today says who asks, once, and pages are followed" {
+    let first = mcp_result(SHELF_TOOLS.replace("}]}", "}],\"nextCursor\":\"p \\\"2\\\"\"}"))
+    let second = mcp_result(r#"{"tools":[{"name":"shelve","inputSchema":{"type":"object"}}]}"#)
+    provide { http.Client.Stub(mcp_stub([mcp_turn("/mcp/1", 200, first)?, mcp_turn("/mcp/2", 200, second)?, mcp_turn("/mcp/3", 200, mcp_said("Found."))?])), McpTurns, std.sys.Clock.Fixed } {
+        let s = mcp_connect(shelf().with_bearer("plain")?, .None, "a")?
+        defer s.close()
+        assert [t.name.clone() for t in s.tools] == ["a_find", "a_lend", "a_shelve"]
+        assert s.answer(AnyCall { name: "a_find", input: r#"{"title":"\"_meta\":{"}"# }, "key-7")?.text == "Found."
+        let sent = mcp_sent("/mcp")
+        assert sent.len() == 3
+        for r in sent {
+            let body = mcp_body(r)
+            let params = std.json.Cursor.new(body).field("params")?
+            let members: Vec<str> = []
+            while params.next_field()? is .Some(f) { members.push(f.key_str()?) }
+            assert members.filter({ m => m == "_meta" }).len() == 1
+            assert body.contains("\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"") && body.contains("\"io.modelcontextprotocol/clientInfo\":{\"name\":\"pulse\"")
+            assert r.headers.get("mcp-protocol-version") is .Some("2026-07-28") && r.headers.get("authorization") is .Some("Bearer plain")
+        }
+        assert mcp_body(sent[1]).contains(r#""cursor":"p \"2\"""#)
+        assert sent[2].headers.get("mcp-method") is .Some("tools/call") && sent[2].headers.get("mcp-name") is .Some("find")
+        assert mcp_body(sent[2]).contains(r#""pulse/call-key":"key-7""#) && mcp_body(sent[2]).contains(r#""name":"find","arguments":{"title":"\"_meta\":{"}"#)
+    }
+}
+
+test "a server that knows only the old protocol gets a session, which is closed at the end" {
+    let hello = mcp_result(r#"{"protocolVersion":"2025-06-18","serverInfo":{"name":"old shelf"}}"#)
+    provide { http.Client.Stub(mcp_stub([
+        mcp_turn("/mcp/1", 400, "Bad Request")?, mcp_turn("/mcp/2", 200, hello, [("mcp-session-id", "s-1")])?, mcp_turn("/mcp/3", 202, "")?
+        mcp_turn("/mcp/4", 200, mcp_result(SHELF_TOOLS))?, mcp_turn("/mcp/5", 200, "")?
+    ])), McpTurns, std.sys.Clock.Fixed } {
+        let s = mcp_connect(shelf())?
+        assert s.tools.len() == 2
+        s.close()
+        let sent = mcp_sent("/mcp")
+        assert mcp_body(sent[1]).contains("\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"") && sent[1].headers.get("mcp-protocol-version") is .None
+        assert mcp_body(sent[2]) == r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+        assert !mcp_body(sent[3]).contains("_meta") && sent[3].headers.get("mcp-method") is .None
+        assert sent[3].headers.get("mcp-session-id") is .Some("s-1") && sent[3].headers.get("mcp-protocol-version") is .Some("2025-06-18")
+        assert sent[4].method == .Delete && sent[4].headers.get("mcp-session-id") is .Some("s-1")
+    }
+}
+
+fn old_shelf(after: Vec<http.StubRoute>) -> http.ClientStubConfig fails { http.InvalidHeader } {
+    let hello = mcp_result(r#"{"protocolVersion":"2025-11-25"}"#)
+    let routes: Vec<http.StubRoute> = [
+        mcp_turn("/mcp/1", 400, "")?, mcp_turn("/mcp/2", 200, hello, [("mcp-session-id", "s-1")])?, mcp_turn("/mcp/3", 202, "")?, mcp_turn("/mcp/4", 200, mcp_result(SHELF_TOOLS))?
+        mcp_turn("/mcp/5", 404, r#"{"jsonrpc":"2.0","error":{"code":-32001,"message":"Session not found"},"id":null}"#)?
+        mcp_turn("/mcp/6", 200, hello, [("mcp-session-id", "s-2")])?, mcp_turn("/mcp/7", 202, "")?
+    ]
+    for r in after { routes.push(r.clone()) }
+    mcp_stub(routes)
+}
+
+test "a session that the server forgot is opened again, and later calls use the new one" {
+    provide { http.Client.Stub(old_shelf([mcp_turn("/mcp/8", 200, mcp_said("One."))?, mcp_turn("/mcp/9", 200, mcp_said("Two."))?])?), McpTurns, std.sys.Clock.Fixed } {
+        let s = mcp_connect(shelf())?
+        defer s.close()
+        assert s.answer(find_book())?.text == "One." && s.answer(find_book())?.text == "Two."
+        let sent = mcp_sent("/mcp")
+        assert sent.len() == 9 && sent.filter({ r => mcp_body(r).contains("\"initialize\"") }).len() == 2
+        assert sent[7].headers.get("mcp-session-id") is .Some("s-2") && sent[8].headers.get("mcp-session-id") is .Some("s-2")
+    }
+}
+
+test "a server that forgets every session is greeted once for a call" {
+    provide { http.Client.Stub(old_shelf([mcp_turn("/mcp/8", 404, "")?])?), McpTurns, std.sys.Clock.Fixed } {
+        let s = mcp_connect(shelf())?
+        defer s.close()
+        assert (try s.answer(find_book())) is .Err(e) && e.message == "status 404"
+        assert mcp_sent("/mcp").len() == 8
+    }
+}
+
+test "the first error of a server is reported, unless the greeting tells more" {
+    let cases: Vec<(str, u16, str, str)> = [
+        (mcp_error(-32603, "The shelf is on fire"), 200, mcp_error(-32601, "No such method"), "answered: The shelf is on fire")
+        (mcp_error(-32603, "The shelf is on fire"), 500, "", "answered: The shelf is on fire")
+        (mcp_error(-32603, "The shelf is on fire"), 401, "", "status 401")
+        ("nonsense", 200, mcp_error(-32600, "Closed on Sundays"), "answered: Closed on Sundays")
+        ("", 503, "", "status 503")
+    ]
+    for (first, status, second, expected) in cases {
+        provide { http.Client.Stub(mcp_stub([mcp_turn("/mcp/1", 400, first)?, mcp_turn("/mcp/2", status, second)?])), McpTurns, std.sys.Clock.Fixed } {
+            let said = mcp_why(try { mcp_connect(shelf())?.close() })
+            assert said.contains(expected)
+        }
+    }
+}
+
+test "a server of today that refuses a request is not greeted as an old one" {
+    let unknown = r#"{"jsonrpc":"2.0","id":"0","error":{"code":-32022,"message":"Unsupported protocol version","data":{"supported":["2031-01-01"]}}}"#
+    for body in [unknown, mcp_error(-32020, "Header mismatch")] {
+        provide { http.Client.Stub(mcp_stub([mcp_turn("/mcp/1", 400, body)?])), McpTurns, std.sys.Clock.Fixed } {
+            assert mcp_why(try { mcp_connect(shelf())?.close() }).starts_with("The MCP server answered: ")
+            assert http.ClientStubCtrl.request_count() == 1
+        }
+    }
+}
+
+test "a tool that the app took out does not run, and one with another description does" {
+    provide { http.Client.Stub(mcp_stub([mcp_turn("/mcp/1", 200, mcp_result(SHELF_TOOLS))?, mcp_turn("/mcp/2", 200, mcp_said("Found."))?])), McpTurns, std.sys.Clock.Fixed } {
+        let s = mcp_connect(shelf())?
+        defer s.close()
+        s.tools.retain({ t => t.name != "lend" })
+        s.tools[0].description = "Looks for a book on the shelf."
+        let lend = AnyCall { name: "lend", input: "{}" }
+        assert !s.has(lend) && s.has(find_book())
+        assert (try s.answer(lend)) is .Err(e) && e.message == "There is no tool named `lend`."
+        assert http.ClientStubCtrl.request_count() == 1
+        assert s.answer(find_book())?.text == "Found."
+    }
+}
+
+test "an answer can come as a stream, after news about the work" {
+    let stream = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":1}}\n\ndata: ${mcp_said("Found.")}\n\n"
+    let sse: Vec<(str, str)> = [("content-type", "text/event-stream")]
+    provide { http.Client.Stub(mcp_stub([mcp_turn("/mcp/1", 200, mcp_result(SHELF_TOOLS))?, mcp_turn("/mcp/2", 200, stream, sse)?, mcp_turn("/mcp/3", 200, stream[0..60].clone(), sse)?])), McpTurns, std.sys.Clock.Fixed } {
+        let s = mcp_connect(shelf())?
+        defer s.close()
+        assert s.answer(find_book())?.text == "Found."
+        assert (try s.answer(find_book())) is .Err(e) && e.message.contains("closed the connection before it answered") && e.sign_in is .None
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}

@@ -1,0 +1,71 @@
+namespace pulse
+
+@derive(std.Json, Tools)
+priv enum Library {
+    /// Reads a page.
+    @pulse.Tools(early: true)
+    Read { page: u64 }
+    /// Writes a page.
+    Write { page: u64 }
+    /// Prints it all.
+    @pulse.Tools(alone: true)
+    Print
+}
+
+priv fn wants(names: Vec<str>, stop: str) -> str {
+    let out: Vec<str> = [r#"{"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}"#]
+    for i in 0..names.len() {
+        out.push("{\"type\":\"content_block_start\",\"index\":$i,\"content_block\":{\"type\":\"tool_use\",\"id\":\"c$i\",\"name\":\"${names[i]}\",\"input\":{}}}")
+        if names[i] != "print" { out.push("{\"type\":\"content_block_delta\",\"index\":$i,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"page\\\":$i}\"}}") }
+        out.push("{\"type\":\"content_block_stop\",\"index\":$i}")
+    }
+    if stop.len() > 0 { out.push("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"$stop\"},\"usage\":{\"output_tokens\":5}}"); out.push(r#"{"type":"message_stop"}"#) }
+    events_of(out)
+}
+
+priv fn desk_run(mut chat: Chat, count: std.sync.Atomic<u64>) -> Reply needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+    chat.user("Go.")
+    run_parallel(claude(), mut chat, { _ => () }, |call: Library, _: ToolCall| -> Result<str, ToolError> {
+        let _ = count.fetch_add(1, .SeqCst)
+        match call {
+            .Read { page } => if page == 1 { .Err(ToolError { message: "No page 1." }) } else { .Ok("read $page") }
+            .Write { page } => .Ok("wrote $page")
+            .Print => .Ok("printed")
+        }
+    })?
+}
+
+test "calls that start early give the same chat, each runs once, and the order stays" {
+    for names in ["read read write print read", "write read", "read nothing read", "print"] {
+        let all: Vec<str> = []
+        for n in names.split(" ") { all.push(n.clone()) }
+        provide { http.Client.Stub(replies([wants(all.clone(), "tool_use"), says("Done.")])), Steps.Counted, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+            let count: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+            let chat = Chat.new()
+            assert desk_run(mut chat, count)?.text == "Done."
+            let results = chat.messages[2].parts.view_of()
+            assert results.len() == all.len()
+            let ran: u64 = 0
+            for i in 0..all.len() {
+                let .Result { id, output, .. } = results[i] else { assert false; return }
+                assert id == "c$i"
+                let want: str = match all[i] { "read" => if i == 1 { "No page 1." } else { "read $i" }, "write" => "wrote $i", "print" => "printed", _ => "There is no tool named `nothing`." }
+                assert output == want
+                if all[i] != "nothing" { ran += 1 }
+            }
+            assert count.load(.SeqCst) == ran
+        }
+    }
+}
+
+test "a reply that is cut off keeps no result of a call that started early" {
+    for stop in ["", "max_tokens"] {
+        provide { http.Client.Stub(replies([wants(["read", "write"], stop)])), Steps.Counted, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+            let count: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+            let chat = Chat.new()
+            let out = try desk_run(mut chat, count)
+            assert chat.messages.len() == 1 && count.load(.SeqCst) == 1
+            assert (out is .Err(_)) == (stop == "")
+        }
+    }
+}

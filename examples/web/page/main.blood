@@ -1,0 +1,52 @@
+namespace web.page
+
+struct State { model: garden.Model, remote: pulse.ui.Remote, surface: ui.web.Surface<garden.Msg> }
+
+fn on(mut m: garden.Model, move msg: garden.Msg, move cmds: ui.Cmds<garden.Msg>) -> ui.Cmds<garden.Msg> {
+    garden.on(mut m, move msg)
+    move cmds
+}
+
+@export("open_surface")
+pub fn open_surface(width: f32, height: f32, reduced: bool) -> u64 {
+    let model = garden.Model.new("")
+    let remote = pulse.ui.Remote.new("/chat", "garden")
+    remote.load_url = "/chat/load"
+    model.chat.load()
+    std.hot.box_new<State>(State { model: move model, remote: move remote, surface: ui.web.Surface.open<garden.Msg>(width, height, reduced) })
+}
+
+@export("chat_post")
+pub fn chat_post(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let room = out.len()
+    s.remote.post(mut s.model.chat, mut out[0..room])
+}
+
+@export("chat_take")
+pub fn chat_take(handle: u64, run: u32, what: u32, data: [u8]) {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return }
+    defer { std.hot.box_put<State>(handle, move s) }
+    s.remote.receive(mut s.model.chat, run, what, data)
+    s.surface.win.invalidate()
+}
+
+@export("step_surface")
+pub fn step_surface(handle: u64, now_ns: u64, kind: u32, mods: u32, a: i32, b: i32, mut header: [u32]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let h = s.surface.step_with(mut s.model, now_ns, kind, mods, a, b, garden.draw, on)
+    if garden.follow(mut s.model, mut s.surface.win) { h = s.surface.step_with(mut s.model, now_ns, 0, 0, 0, 0, garden.draw, on) }
+    ui.web.write_header(h, mut header)
+}
+
+@export("edit_surface")
+pub fn edit_surface(handle: u64, id: u64, time_ns: u64, basis: u64, command: u32, anchor: u32, caret: u32, data: [u8]) -> bool {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move s) }
+    s.surface.edit_with(mut s.model, id, time_ns, basis, command, anchor, caret, data, garden.draw, on)
+}
+
+@export("close_surface")
+pub fn close_surface(handle: u64) -> bool { std.hot.try_box_drop<State>(handle) }

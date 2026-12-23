@@ -1,0 +1,58 @@
+namespace pulse
+
+fn mcp_page(tools: str, next: str) -> str { "{\"tools\":[$tools],\"nextCursor\":${std.json.encode(next)}}" }
+fn mcp_tool(name: str, schema: str) -> str { "{\"name\":${std.json.encode(name)},\"inputSchema\":$schema}" }
+
+test "a list of tools that never ends is refused" {
+    let circle = Offer {}
+    assert read_offer(mcp_page("", "a"), "", true, mut circle)? == "a" && read_offer(mcp_page("", "b"), "", true, mut circle)? == "b"
+    assert mcp_why(try read_offer(mcp_page("", "a"), "", true, mut circle)).contains("does not end")
+    let endless = Offer {}
+    let pages: u64 = 0
+    while (try read_offer(mcp_page("", "page $pages"), "", true, mut endless)) is .Ok(_) { pages += 1 }
+    assert pages == 99
+    let long = Offer {}
+    for i in 0u64..99u64 { let _ = read_offer(mcp_page("", "page $i"), "", true, mut long)? }
+    assert read_offer(mcp_page(mcp_tool("last", "{}"), ""), "", true, mut long)? == "" && long.tools.len() == 1
+}
+
+test "a tool that no model can be offered is left out, and the reason is there" {
+    let cases: Vec<(str, str)> = [
+        ("[]", "its schema is not an object")
+        (r#"{"anyOf":[{"type":"object"}]}"#, "anyOf")
+        (r#"{"type":"object","properties":{"at":{"type":"number","x-mcp-header":"At"}}}"#, "x-mcp-header")
+        (r#"{"type":"object","properties":{"at":{"type":"string","x-mcp-header":"A t"}}}"#, "x-mcp-header")
+        (r#"{"type":"object","properties":{"at":{"type":"string","x-mcp-header":"At"},"to":{"type":"object","properties":{"at":{"type":"string","x-mcp-header":"AT"}}}}}"#, "two arguments")
+    ]
+    for (schema, reason) in cases {
+        let offer = Offer {}
+        let _ = read_offer(mcp_page("${mcp_tool("bad", schema)},${mcp_tool("good", "{}")}", ""), "", true, mut offer)?
+        assert [t.name.clone() for t in offer.tools] == ["good"]
+        assert offer.left_out.len() == 1 && offer.left_out[0].starts_with("bad: ") && offer.left_out[0].contains(reason)
+    }
+    let twice = Offer {}
+    let _ = read_offer(mcp_page("${mcp_tool("a.b", "{}")},${mcp_tool("a b", "{}")}", ""), "", true, mut twice)?
+    assert twice.tools.len() == 1 && twice.left_out == ["a b: another tool is known as `a_b` too"]
+}
+
+test "a program does not care about headers" {
+    let offer = Offer {}
+    let _ = read_offer(mcp_page(mcp_tool("move", r#"{"type":"object","properties":{"at":{"type":"number","x-mcp-header":"At"}}}"#), ""), "", false, mut offer)?
+    assert offer.tools.len() == 1 && offer.remotes[0].marks.len() == 0
+}
+
+test "marked arguments are found where the schema puts them" {
+    let offer = Offer {}
+    let schema = r#"{"type":"object","properties":{"zone":{"type":"string","x-mcp-header":"Zone"},"box":{"type":"object","properties":{"row":{"type":"integer","x-mcp-header":"Row"},"open":{"type":"boolean","x-mcp-header":"Open"}}}}}"#
+    let _ = read_offer(mcp_page(mcp_tool("stow", schema), ""), "", true, mut offer)?
+    let marks = offer.remotes[0].marks
+    assert marked(r#"{"box":{"open":true,"row":12},"zone":"north"}"#, marks) == [("Zone", "north"), ("Row", "12"), ("Open", "true")]
+    assert marked(r#"{"box":{"row":null}}"#, marks).len() == 0 && marked(r#"{"box":3}"#, marks).len() == 0
+}
+
+test "every provider can take the name of a tool" {
+    let cases: Vec<(str, str)> = [("find", "find"), ("shelf/find.v2", "shelf_find_v2"), ("2nd", "_2nd"), ("-x", "_-x"), ("Straße", "Stra_e")]
+    for (name, shown) in cases { assert fitting_name(name) == shown }
+    let long = "find".repeat(40)
+    assert fitting_name(long).len() == 128 && fitting_name("${long}a") != fitting_name("${long}b")
+}

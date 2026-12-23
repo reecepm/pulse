@@ -1,0 +1,15 @@
+{"type":"response.created","sequence_number":0,"response":{"id":"resp_03test","object":"response","status":"in_progress","model":"gpt-6.3-astra"}}
+{"type":"response.in_progress","sequence_number":1,"response":{"id":"resp_03test","object":"response","status":"in_progress","model":"gpt-6.3-astra"}}
+{"type":"response.output_item.added","sequence_number":2,"output_index":0,"item":{"id":"rs_03test","type":"reasoning","summary":[],"encrypted_content":"sealed"}}
+{"type":"response.output_item.done","sequence_number":3,"output_index":0,"item":{"id":"rs_03test","type":"reasoning","summary":[],"encrypted_content":"sealed-thought-03=="}}
+{"type":"response.output_item.added","sequence_number":4,"output_index":1,"item":{"id":"fc_03a","type":"function_call","call_id":"call_03a","name":"get_weather","status":"in_progress","arguments":""}}
+{"type":"response.function_call_arguments.delta","sequence_number":5,"item_id":"fc_03a","output_index":1,"delta":"{\"ci"}
+{"type":"response.function_call_arguments.delta","sequence_number":6,"item_id":"fc_03a","output_index":1,"delta":"ty\":\"Li"}
+{"type":"response.function_call_arguments.delta","sequence_number":7,"item_id":"fc_03a","output_index":1,"delta":"sbon\"}"}
+{"type":"response.function_call_arguments.done","sequence_number":8,"item_id":"fc_03a","output_index":1,"name":"get_weather","arguments":"{\"city\":\"Lisbon\"}"}
+{"type":"response.output_item.done","sequence_number":9,"output_index":1,"item":{"id":"fc_03a","type":"function_call","call_id":"call_03a","name":"get_weather","status":"completed","arguments":"{\"city\":\"Lisbon\"}"}}
+{"type":"response.output_item.added","sequence_number":10,"output_index":2,"item":{"id":"fc_03b","type":"function_call","call_id":"call_03b","name":"roll_die","status":"in_progress","arguments":""}}
+{"type":"response.function_call_arguments.delta","sequence_number":11,"item_id":"fc_03b","output_index":2,"delta":"{}"}
+{"type":"response.function_call_arguments.done","sequence_number":12,"item_id":"fc_03b","output_index":2,"name":"roll_die","arguments":"{}"}
+{"type":"response.output_item.done","sequence_number":13,"output_index":2,"item":{"id":"fc_03b","type":"function_call","call_id":"call_03b","name":"roll_die","status":"completed","arguments":"{}"}}
+{"type":"response.completed","sequence_number":14,"response":{"id":"resp_03test","object":"response","status":"completed","model":"gpt-6.3-astra","usage":{"input_tokens":61,"input_tokens_details":{"cached_tokens":0},"output_tokens":28,"output_tokens_details":{"reasoning_tokens":8},"total_tokens":89}}}

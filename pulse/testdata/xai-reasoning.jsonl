@@ -1,0 +1,16 @@
+{"type":"response.created","sequence_number":0,"response":{"id":"resp_11test","object":"response","status":"in_progress","model":"grok-4.7"}}
+{"type":"response.in_progress","sequence_number":1,"response":{"id":"resp_11test","object":"response","status":"in_progress","model":"grok-4.7"}}
+{"type":"response.output_item.added","sequence_number":2,"output_index":0,"item":{"id":"rs_11test","type":"reasoning","summary":[],"encrypted_content":"sealed"}}
+{"type":"response.reasoning_summary_part.added","sequence_number":3,"item_id":"rs_11test","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":""}}
+{"type":"response.reasoning_summary_text.delta","sequence_number":4,"item_id":"rs_11test","output_index":0,"summary_index":0,"delta":"The user wants "}
+{"type":"response.reasoning_summary_text.delta","sequence_number":5,"item_id":"rs_11test","output_index":0,"summary_index":0,"delta":"one colour."}
+{"type":"response.reasoning_summary_text.done","sequence_number":6,"item_id":"rs_11test","output_index":0,"summary_index":0,"text":"The user wants one colour."}
+{"type":"response.reasoning_summary_part.done","sequence_number":7,"item_id":"rs_11test","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":"The user wants one colour."}}
+{"type":"response.output_item.done","sequence_number":8,"output_index":0,"item":{"id":"rs_11test","type":"reasoning","summary":[{"type":"summary_text","text":"The user wants one colour."}],"encrypted_content":"sealed-grok-11=="}}
+{"type":"response.output_item.added","sequence_number":9,"output_index":1,"item":{"id":"msg_11test","type":"message","role":"assistant","status":"in_progress","content":[]}}
+{"type":"response.content_part.added","sequence_number":10,"item_id":"msg_11test","output_index":1,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}
+{"type":"response.output_text.delta","sequence_number":11,"item_id":"msg_11test","output_index":1,"content_index":0,"delta":"Teal."}
+{"type":"response.output_text.done","sequence_number":12,"item_id":"msg_11test","output_index":1,"content_index":0,"text":"Teal."}
+{"type":"response.content_part.done","sequence_number":13,"item_id":"msg_11test","output_index":1,"content_index":0,"part":{"type":"output_text","text":"Teal.","annotations":[]}}
+{"type":"response.output_item.done","sequence_number":14,"output_index":1,"item":{"id":"msg_11test","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Teal.","annotations":[]}]}}
+{"type":"response.completed","sequence_number":15,"response":{"id":"resp_11test","object":"response","status":"completed","model":"grok-4.7","usage":{"input_tokens":20,"input_tokens_details":{"cached_tokens":0},"output_tokens":14,"output_tokens_details":{"reasoning_tokens":11},"total_tokens":34}}}

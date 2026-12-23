@@ -1,0 +1,49 @@
+namespace desktop
+
+fn press(mut r: ui.app.Runner<Win, garden.Msg>, mut model: garden.Model, line: pulse.ui.Line, move msg: garden.Msg) needs { std.sys.Net } {
+    garden.on(mut model, move msg)
+    line.sync(mut model.chat)
+    r.invalidate(.Chat)
+}
+
+fn wait(mut r: ui.app.Runner<Win, garden.Msg>, mut model: garden.Model, line: pulse.ui.Line) -> u64 needs { std.sys.Net, ui.WindowHost } {
+    let n: u64 = 0
+    while model.chat.busy() {
+        let _ = turn(mut r, mut model, line)
+        n += 1
+    }
+    n
+}
+
+test "the window draws while the agent works, asks before the tap opens, and stops it" {
+    provide { ui.WindowHost, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, http.Client.Stub(garden.script()), garden.Scripted } {
+        let line = pulse.ui.Line.open()?
+        defer line.release()
+        scope {
+            let agent = garden.agent("none")
+            let other = fork { serve(line, agent) }
+            let model = garden.Model.new(garden.SCRIPTED)
+            let r = ui.app.Runner.open_headless<Win, garden.Msg>()
+            press(mut r, mut model, line, .Say("Water the tomatoes, please."))
+            assert wait(mut r, mut model, line) > 10
+            assert model.chat.status is .Asking
+            let calls = model.chat.asking()
+            assert calls.len() == 1 && calls[0].name == "open_tap"
+            if calls[0].state is .Asking(a) { press(mut r, mut model, line, .Approve(a.id.clone())) }
+            let _ = wait(mut r, mut model, line)
+            assert model.chat.status is .Ready && model.chat.messages.len() == 2
+
+            press(mut r, mut model, line, .Say("And the roses?"))
+            while !(model.chat.status is .Streaming) { let _ = turn(mut r, mut model, line) }
+            press(mut r, mut model, line, .Stop)
+            assert model.chat.status is .Ready && model.chat.messages.len() == 4
+
+            press(mut r, mut model, line, .Say("Are the tomatoes dry?"))
+            while !(model.chat.status is .Streaming) { let _ = turn(mut r, mut model, line) }
+            r.close()
+            line.close()
+            other.join_ok()
+        }
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}

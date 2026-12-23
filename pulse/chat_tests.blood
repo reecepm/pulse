@@ -1,0 +1,241 @@
+namespace pulse
+
+@derive(std.Json, pulse.Tools, Eq, Show)
+enum Bank {
+    /// Reads the balance.
+    Balance
+    /// Sends money.
+    @pulse.Tools(alone: true)
+    Send { to: str, amount: u64 }
+    /// Books a trip. Asks for the date when it needs one.
+    Book { city: str }
+    /// Hands in the answer.
+    @pulse.Tools(ends_run: true)
+    Finish { answer: str }
+}
+
+fn guard(call: Bank, fee: str) -> Verdict {
+    match call {
+        .Send { to, .. } if to == "mallory" => .Deny { why: "Mallory is blocked." }
+        .Send { to, amount } => .Ask { why: "Send $amount to $to?", terms: fee.clone() }
+        _ => .Go
+    }
+}
+
+fn teller(call: Bank, info: ToolCall, mut done: Vec<str>) -> Result<str, ToolError> {
+    match call {
+        .Balance => .Ok("100")
+        .Send { to, amount } => {
+            done.push("$amount to $to with ${info.key}")
+            .Ok("Sent $amount to $to.")
+        }
+        .Book { city } => if info.answers.len() == 0 { .Err(pulse.ask("When?")) } else { .Ok("Booked $city for ${info.answers[0]}.") }
+        .Finish { answer } => .Ok(answer.clone())
+    }
+}
+
+fn both(a: str, b: str) -> str {
+    let first = a.replace(r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":7}}"#, r#"{"type":"ping"}"#).replace(r#"{"type":"message_stop"}"#, r#"{"type":"ping"}"#)
+    let second = b.replace("\"index\":1", "\"index\":2").replace(r#"{"type":"message_start","message":{"usage":{"input_tokens":20,"cache_read_input_tokens":100,"output_tokens":1}}}"#, r#"{"type":"ping"}"#).replace("\"index\":0", "\"index\":3")
+    "$first$second"
+}
+
+fn turn(mut chat: Chat, fee: str, mut done: Vec<str>) -> Reply needs { http.Client, std.sys.Clock } fails { Failure } {
+    run_checked(claude(), mut chat, { _ => () }, { c: Bank => guard(c, fee) }, { (c: Bank, info: ToolCall) -> Result<str, ToolError> => teller(c, info, mut done) })?
+}
+
+test "a call waits for a person, in any process, and runs once with one key" {
+    let body = both(calls("t1", "balance", "{}"), calls("t2", "send", r#"{"to":"bob","amount":5}"#))
+    provide { http.Client.Stub(replies([body, says("Done.")])), Steps.Counted, std.sys.Clock.Fixed } {
+        let chat = Chat.named("order-7")
+        chat.user("Pay Bob.")
+        let done: Vec<str> = []
+        let reply = turn(mut chat, "no fee", mut done)?
+        assert reply.finish == .Waiting && done.len() == 0
+        assert chat.waiting().len() == 2
+        let later = std.json.decode<Chat>(std.json.encode(chat))?
+        assert later.asking().len() == 1 && later.asking()[0].why == "Send 5 to bob?"
+        assert turn(mut later, "no fee", mut done)?.finish == .Waiting
+        let old = later.asking()[0].id.clone()
+
+        later.approve(old)?
+        assert turn(mut later, "1 fee", mut done)?.finish == .Waiting && done.len() == 0
+        assert (try later.approve(old)) is .Err(NotWaiting { .. })
+        let hold = later.asking()[0].id.clone()
+        later.approve(hold)?
+        assert (try later.approve(hold)) is .Err(NotWaiting { .. })
+        let key = later.holds[0].call.key.clone()
+        assert key.len() == 32 && key == chat.waiting()[1].key
+        let reply = turn(mut later, "1 fee", mut done)?
+        assert reply.text == "Done." && done == ["5 to bob with $key"]
+        assert later.holds.len() == 0
+        assert later.messages[2].parts.len() == 2
+    }
+}
+
+test "a person can change the input, refuse, and a check can refuse without them" {
+    let send = calls("t1", "send", r#"{"to":"bob","amount":5}"#)
+    let bad = calls("t2", "send", r#"{"to":"mallory","amount":5}"#)
+    provide { http.Client.Stub(replies([send, bad, send.replace("t1", "t3"), says("Ok.")])), Steps.Counted, std.sys.Clock.Fixed } {
+        let chat = Chat.new()
+        chat.user("Pay.")
+        let done: Vec<str> = []
+        let _ = turn(mut chat, "", mut done)?
+        chat.approve_as(chat.asking()[0].id, r#"{"to":"bob","amount":2}"#)?
+        let _ = turn(mut chat, "", mut done)?
+        assert done.len() == 1 && done[0].starts_with("2 to bob")
+        assert chat.messages[2].parts[0] is .Result { output, .. } && output == "A person changed the input before this ran. It ran with: {\"to\":\"bob\",\"amount\":2}\nSent 2 to bob."
+        assert chat.messages[4].parts[0] is .Result { output: "Mallory is blocked.", failed: true, .. }
+        chat.deny(chat.asking()[0].id, "Too much.")?
+        assert turn(mut chat, "", mut done)?.text == "Ok."
+        assert chat.messages[6].parts[0] is .Result { output: "Too much.", failed: true, .. }
+        assert done.len() == 1
+    }
+}
+
+test "a tool asks, stops the run, and goes on with the answer" {
+    provide { http.Client.Stub(replies([calls("t1", "book", r#"{"city":"Rome"}"#), says("Booked.")])), Steps.Counted, std.sys.Clock.Fixed } {
+        let chat = Chat.new()
+        chat.user("Book Rome.")
+        let done: Vec<str> = []
+        assert turn(mut chat, "", mut done)?.finish == .Waiting
+        let q = chat.asking()[0].clone()
+        assert q.question is .Some(Question { text: "When?", .. })
+        assert (try chat.approve(q.id)) is .Err(NotWaiting { .. })
+        chat.respond(q.id, "Monday")?
+        assert turn(mut chat, "", mut done)?.text == "Booked."
+        assert chat.messages[2].parts[0] is .Result { output: "Booked Rome for Monday.", .. }
+    }
+}
+
+test "a last tool ends the run, and the calls after it do not run" {
+    let body = both(calls("t1", "finish", r#"{"answer":"42"}"#), calls("t2", "balance", "{}"))
+    provide { http.Client.Stub(replies([body])), Steps.Counted, std.sys.Clock.Fixed } {
+        let chat = Chat.new()
+        chat.user("Go.")
+        let done: Vec<str> = []
+        let reply = turn(mut chat, "", mut done)?
+        assert reply.text == "42" && reply.finish == .Stop && reply.steps == 1
+        assert chat.waiting().len() == 0
+        assert chat.messages[2].parts[1] is .Result { failed: true, .. }
+    }
+}
+
+test "tools known only at run time stand beside an enum's" {
+    let extra = ToolSpec { name: "search_docs", description: "Searches.", input_schema: r#"{"type":"object"}"# }
+    provide { http.Client.Stub(replies([calls("t1", "search_docs", r#"{"q":"x"}"#), calls("t2", "roll_die", ""), says("Ok.")])), Steps.Counted, std.sys.Clock.Fixed } {
+        let chat = Chat.new()
+        chat.user("Go.")
+        let seen: Vec<str> = []
+        let agent: Agent<Anthropic> = Agent { tools: [extra], ..claude() }
+        let _ = run(agent, mut chat, { _ => () }, { call: KnownOrAny<Kit>, _ => {
+            match call {
+                .Known(k) => seen.push(if k is .RollDie { "die" } else { "weather" })
+                .Other(c) => seen.push("${c.name} ${c.input}")
+            }
+            Result<str, ToolError>.Ok("ok")
+        } })?
+        assert seen == ["search_docs {\"q\":\"x\"}", "die"]
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].body is .Json(body) && body.contains(r#""name":"search_docs""#) && body.contains(r#""name":"roll_die""#)
+    }
+}
+
+test "a tool result can hold pictures, and each provider gets them its own way" {
+    let (_, chat) = replay(calls("t1", "roll_die", ""), 64)?
+    let dot = File.of("image/png", b"dot")
+    chat.answer_with("t1", Output { text: "See.", files: [dot.clone()] })
+    chat.user_with("And this?", [File { name: "a.pdf", ..File.of("application/pdf", b"pdf") }, File.at("image/jpeg", "https://x.test/a.jpg")])
+    chat.system("Answer in French.")
+    let a = body_for(anthropic("claude-opus-5-6", "k"), chat)?
+    assert a.contains(r#"{"type":"image","source":{"type":"base64","media_type":"image/png","data":"ZG90"}}"#)
+    assert a.contains(r#"{"type":"image","source":{"type":"url","url":"https://x.test/a.jpg"}}"#)
+    assert a.contains(r#""type":"document""#) && a.contains("Answer in French.")
+    let o = body_for(openai("gpt-6.3-astra", "k"), chat)?
+    assert o.contains(r#""output":[{"type":"input_text","text":"See."},{"type":"input_image","image_url":"data:image/png;base64,ZG90"}]"#)
+    assert o.contains(r#"{"type":"input_file","filename":"a.pdf","file_data":"data:application/pdf;base64,cGRm"}"#)
+    assert o.contains(r#""role":"developer""#)
+    let g = body_for(gemini("g", "k"), chat)?
+    assert g.contains(r#""result":[{"type":"text","text":"See."},{"type":"image","mime_type":"image/png","data":"ZG90"}]"#)
+    assert g.contains(r#"{"type":"image","mime_type":"image/jpeg","uri":"https://x.test/a.jpg"}"#)
+    let c = body_for(openrouter("m", "k"), chat)?
+    assert c.contains(r#"{"type":"text","text":"What roll_die returned:"},{"type":"image_url","image_url":{"url":"data:image/png;base64,ZG90"}}"#)
+    assert std.json.decode<Chat>(std.json.encode(chat))? == chat
+}
+
+fn body_with<M: Provider>(move model: M, chat: Chat, move choice: Choice) -> str fails { Failure } {
+    let copy = chat.clone()
+    let r = Run.new<Kit>()
+    let step = r.next(Agent { model, choice }, mut copy)?
+    if step is .Send(r) && r.body is .Json { data, .. } { data.clone() } else { "" }
+}
+
+test "each provider is told which tool to use, and about its own tools" {
+    let chat = Chat.new()
+    chat.user("Go.")
+    let only: Choice = .Only { name: "roll_die" }
+    assert body_with(Anthropic { hosted: [pulse.anthropic.web_search()], ..anthropic("c", "k") }, chat, only.clone())?.contains(r#""tool_choice":{"type":"tool","name":"roll_die"}"#)
+    let o = body_with(OpenAI { hosted: [pulse.openai.web_search()], ..openai("o", "k") }, chat, only.clone())?
+    assert o.contains(r#"{"type":"web_search"}]"#) && o.contains(r#""tool_choice":{"type":"function","name":"roll_die"}"#)
+    let g = body_with(Gemini { hosted: [pulse.gemini.web_search()], ..gemini("g", "k") }, chat, only.clone())?
+    assert g.contains(r#"{"type":"google_search"}]"#) && g.contains(r#""tool_choice":{"allowed_tools":{"mode":"any","tools":["roll_die"]}}"#)
+    assert body_with(openrouter("m", "k"), chat, only)?.contains(r#""tool_choice":{"type":"function","function":{"name":"roll_die"}}"#)
+}
+
+test "a long run gets shorter, keeps the question, and loses nothing" {
+    let agent = claude()
+    let chat = Chat.named("long")
+    chat.user("Find the bug.")
+    for i in 0..12 {
+        chat.messages.push(Message { role: .Assistant, provider: "anthropic", parts: [.Reasoning { text: "hm", state: "sig" }, .Call { id: "c$i", name: "read", input: "{}" }] })
+        chat.answer("c$i", "line ".repeat(400))
+    }
+    chat.messages.push(Message { role: .Assistant, provider: "anthropic", parts: [.Call { id: "z", name: "read", input: "{}" }] })
+    let key = chat.waiting()[0].key.clone()
+    let all = chat.messages.len()
+    let limits = Limits { max_tokens: 3000 }
+    provide { http.Client.Stub(replies([says("Notes: line 3 is wrong.")])), Steps.Counted, std.sys.Clock.Fixed } {
+        assert chat.tokens() > 3000
+        let lean = chat.clone()
+        assert lean.clear_results(limits)
+        assert body_for(anthropic("c", "k"), lean)?.contains("no longer shown") == false || lean.waiting().len() == 1
+        let enough = chat.clone()
+        assert enough.compact(limits, agent.model)? is .None && enough.tokens() <= limits.max_tokens
+        assert enough.tokens() < chat.tokens()
+        limits.max_tokens = 400
+        assert chat.compact(limits, agent.model)? is .Some(_)
+        assert chat.messages.len() == all && chat.tokens() < 400
+        assert chat.compact(limits, agent.model)? is .None
+        chat.answer("z", "end")
+        let body = body_for(anthropic("c", "k"), chat)?
+        assert body.contains("Notes: line 3 is wrong.") && body.contains("Find the bug.") && !body.contains("\"sig\"")
+        let old = chat.archive()
+        assert old.len() + chat.messages.len() == all + 3 && chat.archive().len() == 0
+        assert body_for(anthropic("c", "k"), chat)? == body
+        chat.messages.pop()?
+        assert chat.waiting()[0].key == key
+    }
+}
+
+priv fn chat_that_calls(input: str) -> Chat {
+    let chat = Chat.named("shop")
+    chat.user("Pay.")
+    chat.messages.push(Message { role: .Assistant, provider: "compatible", parts: [.Call { id: "call_1_0", name: "pay", input: input.clone() }] })
+    chat
+}
+
+test "a result follows its call when the app said something in between" {
+    let chat = chat_that_calls("{}")
+    chat.system("The user opened the settings.")
+    chat.answer("call_1_0", "Paid.")
+    assert chat.messages.len() == 4
+    assert chat.messages[2].role is .Tool && chat.messages[3].role is .System
+    assert chat.waiting() == []
+}
+
+test "another input gives a call another key" {
+    let chat = chat_that_calls(r#"{"to":"Ada"}"#)
+    let first = chat.waiting()[0].key.clone()
+    assert chat_that_calls(r#"{"to":"Ada"}"#).waiting()[0].key == first
+    assert chat_that_calls(r#"{"to":"Bob"}"#).waiting()[0].key != first
+}

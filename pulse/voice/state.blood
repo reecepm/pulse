@@ -1,0 +1,212 @@
+namespace pulse
+
+priv fn bytes_per_ms(f: AudioFormat) -> u64 { match f { .Pcm24k => 48, .Pcm16k => 32, .Pcmu | .Pcma => 8 } }
+
+priv struct TalkState {
+    priv format: AudioFormat = .Pcm24k
+    priv events: Vec<VoiceEvent> = []
+    priv returned: u64 = 0
+    priv awaiting_words: Vec<(str, u64)> = []
+    priv speaking_at: Option<u64> = .None
+    priv item: str = ""
+    priv active: bool = false
+    priv muted: bool = false
+    priv wanted: bool = false
+    priv asked: bool = false
+    priv user_speaks: bool = false
+    priv user_sent: bool = false
+    priv unseen: u64 = 0
+    priv given: Vec<str> = []
+    priv usage: Usage = Usage {}
+    priv bytes: u64 = 0
+    priv plays_until: u64 = 0
+}
+
+priv const NO_WORDS: str = "[The user spoke, and there is no transcript of it.]"
+
+priv fn talk_next_event(mut t: TalkState) -> Option<VoiceEvent> {
+    if t.returned == t.events.len() {
+        t.events.clear()
+        t.returned = 0
+        return .None
+    }
+    let event = std.mem.replace(mut t.events[t.returned], .Quiet)
+    t.returned += 1
+    .Some(event)
+}
+
+priv fn talk_apply(mut t: TalkState, mut chat: Chat, message: VoiceMessage, now: u64) -> Vec<VoiceCommand> {
+    let out: Vec<VoiceCommand> = []
+    match message {
+        .Ready | .Fatal(_) => ()
+        .ResultReceived => if t.unseen > 0 { t.unseen -= 1 }
+        .WordsPending { item } => t.place_user(mut chat, item)
+        .Began => t.begin()
+        .Audio { item, bytes } => {
+            if t.muted { return out }
+            t.speak(mut chat, item)
+            t.bytes += bytes.len()
+            t.plays_until = std.num.max<u64>(t.plays_until, now) + bytes.len() * 1000000 / bytes_per_ms(t.format)
+            t.events.push(.Audio(bytes.clone()))
+        }
+        .Words { item, role, text } => {
+            if role is .User {
+                t.user_words(mut chat, item, text)
+                t.events.push(.Words { role, text: text.clone() })
+                return out
+            }
+            if t.muted { return out }
+            t.speak(mut chat, item)
+            if t.speaking_at is .None {
+                chat.messages.push(Message { role: .Assistant, parts: [.Text { text: "" }] })
+                t.speaking_at = .Some(chat.messages.len() - 1)
+            }
+            if t.speaking_at is .Some(i) { chat_text(mut chat, i, { old => "$old$text" }) }
+            t.events.push(.Words { role, text: text.clone() })
+        }
+        .UserStarted => {
+            t.user_speaks = true
+            t.forget_user("")
+            t.hush(mut chat, now, mut out)
+            t.muted = t.active
+            t.events.push(.Interrupted)
+        }
+        .Calls(calls) => if !t.muted {
+            if t.asked || !t.active { t.open(mut chat) }
+            t.put_calls(mut chat, calls)
+        }
+        .Ended { finish, usage } => {
+            t.usage = t.usage.plus(usage)
+            let dropped = t.muted
+            t.active = false
+            t.muted = false
+            t.speaking_at = .None
+            talk_ask(mut t, mut out)
+            let last = !t.asked && !t.wanted && t.given.len() == 0
+            if last { t.forget_user("") }
+            if !dropped && last {
+                t.events.push(.Said { finish, usage: std.mem.replace(mut t.usage, Usage {}) })
+            }
+        }
+        .Trouble(why) => t.events.push(.Trouble(why.clone()))
+        .Late { again, why } => {
+            t.asked = false
+            t.muted = t.muted && t.active
+            if again { t.wanted = true } else { t.events.push(.Trouble(why.clone())) }
+        }
+    }
+    out
+}
+
+priv fn TalkState.begin(mut t: TalkState) {
+    if !t.asked && t.unseen == 0 { t.wanted = false }
+    t.asked = false
+    t.active = true
+    t.user_speaks = false
+    t.user_sent = false
+    t.speaking_at = .None
+}
+
+priv fn TalkState.open(mut t: TalkState, mut chat: Chat) {
+    if t.user_sent && !t.asked && !t.wanted { t.place_user(mut chat, "") }
+    t.unseen = 0
+    t.begin()
+    t.bytes = 0
+}
+
+/// Some providers do not say that a reply begins.
+priv fn TalkState.speak(mut t: TalkState, mut chat: Chat, item: str) {
+    if item.len() == 0 && (t.asked || t.wanted || !t.active) { t.open(mut chat) }
+    if item != t.item {
+        t.item = item.clone()
+        t.bytes = 0
+        t.speaking_at = .None
+    }
+}
+
+priv fn TalkState.place_user(mut t: TalkState, mut chat: Chat, item: str) {
+    if t.awaiting_words.any({ h => h.0 == item }) { return }
+    chat.messages.push(Message { role: .User, parts: [.Text { text: NO_WORDS.clone() }] })
+    t.awaiting_words.push((item.clone(), chat.messages.len() - 1))
+    t.speaking_at = .None
+}
+
+priv fn TalkState.user_words(mut t: TalkState, mut chat: Chat, item: str, text: str) {
+    if text.trim().len() == 0 && item.len() > 0 { return }
+    t.place_user(mut chat, item)
+    for h in t.awaiting_words { if h.0 == item { chat_text(mut chat, h.1, { old => if old == NO_WORDS { text.clone() } else { "$old$text" } }) } }
+    if item.len() > 0 { t.forget_user(item) }
+}
+
+priv fn TalkState.forget_user(mut t: TalkState, item: str) { t.awaiting_words.retain({ h => h.0 != item }) }
+
+priv fn chat_text(mut chat: Chat, at: u64, change: str -> str) {
+    if at >= chat.messages.len() || chat.messages[at].parts.len() == 0 { return }
+    let text: str = if chat.messages[at].parts[0] is .Text { text, .. } { change(text) } else { return }
+    chat.messages[at].parts[0] = .Text { text }
+}
+
+priv fn TalkState.put_calls(mut t: TalkState, mut chat: Chat, calls: Vec<ToolCall>) {
+    let at = match t.speaking_at {
+        .Some(i) if i + 1 == chat.messages.len() => i
+        _ => { chat.messages.push(Message { role: .Assistant, parts: [] }); chat.messages.len() - 1 }
+    }
+    for c in calls {
+        chat.messages[at].parts.push(.Call { id: c.id.clone(), name: c.name.clone(), input: c.input.clone() })
+        t.given.push(c.id.clone())
+    }
+    t.speaking_at = .None
+    t.events.push(.Calls(chat.waiting()))
+}
+
+/// No provider says which words were heard, so the text is cut in proportion to the sound.
+priv fn TalkState.hush(mut t: TalkState, mut chat: Chat, now: u64, mut out: Vec<VoiceCommand>) {
+    if t.plays_until <= now || t.bytes == 0 { return }
+    let whole = t.bytes / bytes_per_ms(t.format)
+    let left = (t.plays_until - now) / 1000000
+    let ms = if left < whole { whole - left } else { 0 }
+    t.plays_until = now
+    t.bytes = 0
+    out.push(.Cut { item: t.item.clone(), ms })
+    let i = chat.messages.len()
+    while i > 0 && !(chat.messages[i - 1].role is .Assistant) { i -= 1 }
+    if i == 0 || whole == 0 { return }
+    chat_text(mut chat, i - 1, { old =>
+        let to = old.floor_char_boundary(old.len() * ms / whole)
+        let kept: str = old[0..to].clone()
+        if to < old.len() { kept = kept[0..kept.rfind(" ") ?? 0].clone() }
+        if kept.len() > 0 { kept } else { "[The user interrupted before hearing this.]" }
+    })
+}
+
+priv fn talk_stop(mut t: TalkState, mut chat: Chat, now: u64, mut out: Vec<VoiceCommand>) {
+    t.hush(mut chat, now, mut out)
+    if t.active || t.asked {
+        t.muted = true
+        out.push(.Stop)
+    }
+}
+
+/// No provider begins a reply while another is under way or the user speaks.
+priv fn talk_ask(mut t: TalkState, mut out: Vec<VoiceCommand>) {
+    if !t.wanted || t.active || t.asked || t.user_speaks { return }
+    t.wanted = false
+    t.asked = true
+    out.push(.Reply)
+}
+
+priv fn talk_settle(mut t: TalkState, mut chat: Chat, mut out: Vec<VoiceCommand>) {
+    if t.given.len() == 0 { return }
+    let given = std.mem.replace(mut t.given, [])
+    for call in chat.waiting() { if given.contains(call.id) { chat.refuse(call.id, "This did not run. It has to wait for a person, which a spoken conversation cannot do.") } }
+    let parts: Vec<Part> = []
+    let i = chat.messages.len()
+    while i > 0 && parts.len() < given.len() {
+        i -= 1
+        for p in chat.messages[i].parts { if p is .Result { id, .. } && given.contains(id) { parts.push(p.clone()) } }
+    }
+    t.unseen += parts.len()
+    t.wanted = true
+    out.push(.Results { parts })
+    talk_ask(mut t, mut out)
+}

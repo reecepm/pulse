@@ -1,0 +1,107 @@
+namespace pulse
+
+/// Requests begun per millisecond. A listener resets what does not fit its backlog, and
+/// macOS caps that at 128, so 1,024 at once lose 896.
+priv const NEW_PER_MS: u64 = 16
+
+/// `on_event` and `on_call` get the place of the chat in `chats`. A failure ends only its own chat.
+/// A slow `on_call` holds up every chat.
+pub fn run_all<T: Tools, R: ToolOutput, M: Provider>(agent: Agent<M>, mut chats: Vec<Chat>, at_once: u64, on_event: (u64, Event) -> (), on_call: (u64, T, ToolCall) -> Result<R, ToolError>) -> Vec<Result<Reply, Failure>>
+    needs { Wire, std.sys.Clock } fails { Failure }
+{
+    let open: Vec<bool> = [false for _ in 0..chats.len()]
+    let went = try run_many(agent, mut chats, at_once, on_event, on_call, mut open)
+    for i in 0..open.len() { if open[i] { Wire.drop(i) } }
+    went?
+}
+
+priv fn run_many<T: Tools, R: ToolOutput, M: Provider>(agent: Agent<M>, mut chats: Vec<Chat>, at_once: u64, on_event: (u64, Event) -> (), on_call: (u64, T, ToolCall) -> Result<R, ToolError>, mut is_open: Vec<bool>) -> Vec<Result<Reply, Failure>>
+    needs { Wire, std.sys.Clock } fails { Failure }
+{
+    let most = std.num.max<u64>(at_once, 1)
+    let runs: Vec<Run<T>> = []
+    let out: Vec<Option<Result<Reply, Failure>>> = []
+    let unsent: std.VecDeque<(u64, http.ClientRequest)> = std.VecDeque.new()
+    let asleep: Vec<(u64, u64)> = []
+    let left = chats.len()
+    let open: u64 = 0
+    let due: Vec<u64> = []
+    let next_at: u64 = 0
+    for i in 0..chats.len() {
+        let r = Run.new<T>()
+        r.seed = std.sys.Clock.now() + i
+        runs.push(r)
+        out.push(.None)
+        due.push(i)
+    }
+    loop {
+        for i in due {
+            let turn = try chat_on(mut runs[i], agent, mut chats[i], i, on_event, on_call)
+            match turn {
+                .Ok(.Send(request)) => unsent.push_back((i, request))
+                .Ok(.Sleep(ms)) => asleep.push((i, std.sys.Clock.now() + ms * 1000000))
+                .Ok(.Over(reply)) => { out[i] = .Some(.Ok(reply)); left -= 1 }
+                .Err(f) => { out[i] = .Some(.Err(f)); left -= 1 }
+                .Ok(.Calls(_)) => ()
+            }
+        }
+        due.clear()
+        if left == 0 { break }
+        if std.tasks.scope_cancelled() { fail cancelled() }
+        let now = std.sys.Clock.now()
+        if now >= next_at {
+            next_at = now + 1000000
+            for _ in 0..std.num.min<u64>(NEW_PER_MS, most - open) {
+                let .Some((i, request)) = unsent.pop_front() else { break }
+                Wire.send(i, move request)
+                is_open[i] = true
+                open += 1
+            }
+        }
+        let within: u64 = if unsent.len() > 0 && open < most { 1 } else { 1000 }
+        let still: Vec<(u64, u64)> = []
+        for (i, at) in asleep {
+            if at <= now {
+                due.push(i)
+                within = 0
+            } else {
+                within = std.num.min<u64>(within, (at - now) / 1000000 + 1)
+                still.push((i, at))
+            }
+        }
+        asleep = still
+        if open == 0 && due.len() == 0 {
+            std.sys.Clock.sleep(std.time.millis(within.to_i64()))
+            continue
+        }
+        for (i, heard) in Wire.hear(within)? {
+            let over = heard is .Ended | .Lost(_)
+            match heard {
+                .Began { status, headers } => runs[i].began(status, headers)
+                .Bytes(data) => {
+                    runs[i].feed(agent, data)
+                    while runs[i].pop() is .Some(e) { on_event(i, e) }
+                }
+                .Ended => runs[i].ended(agent)
+                .Lost(e) => runs[i].lost(e)
+            }
+            if over {
+                is_open[i] = false
+                open -= 1
+                due.push(i)
+            }
+        }
+    }
+    let results: Vec<Result<Reply, Failure>> = []
+    for r in move out { if move r is .Some(result) { results.push(result) } }
+    results
+}
+
+priv fn chat_on<T: Tools, R: ToolOutput, M: Provider>(mut r: Run<T>, agent: Agent<M>, mut chat: Chat, i: u64, on_event: (u64, Event) -> (), on_call: (u64, T, ToolCall) -> Result<R, ToolError>) -> Need fails { Failure } {
+    loop {
+        match run_on(mut r, agent, mut chat, { e => on_event(i, e) })? {
+            .Calls(calls) => for call in calls { r.answer(mut chat, call, { e => on_event(i, e) }, { want, call => on_call(i, want, call) }) }
+            other => break other
+        }
+    }
+}

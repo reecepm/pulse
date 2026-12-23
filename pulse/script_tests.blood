@@ -1,0 +1,327 @@
+namespace pulse
+
+@derive(std.Json, Tools)
+priv enum StallKit {
+    /// What an item costs.
+    Price { item: str }
+    /// Orders an item.
+    Order { item: str, count: i64 = 1 }
+    /// Draws a label.
+    Label { item: str }
+    /// Asks the visitor to sign.
+    @pulse.Tools(external: true)
+    Sign { name: str }
+}
+
+priv fn stall() -> Scripts { Scripts { kit: specs_of<StallKit>(), wait_ms: 5000 } }
+
+priv fn script_of(lines: Vec<str>) -> ToolCall {
+    ToolCall { id: "call_01test", name: "run_script", input: "{\"script\":${std.json.encode(std.text.join(lines, "\n"))}}", key: "key_01test" }
+}
+
+priv fn serve_stall(call: StallKit, at: ToolCall, mut orders: Vec<str>) -> Output fails { ToolError } {
+    match call {
+        .Price { item } => if item == "moon" { fail ToolError { message: "The moon is not for sale." } } else { Output { text: "{\"cents\":${item.len() * 10},\"stock\":90071992547409931}" } }
+        .Order { item, count } => {
+            if count > 9 && at.answers.len() == 0 { fail ToolError { memo: "asked about $count", ..ask("Really $count of $item?") } }
+            orders.push("$count $item${if at.memo.len() > 0 { ", ${at.memo}, ${at.answers[0]}" } else { "" }}")
+            Output { text: "ordered $count $item" }
+        }
+        .Label { item } => Output { text: "drawn", files: [File.of("image/png", std.bytes.of_str(item))] }
+        .Sign { name } => {
+            orders.push("signed $name")
+            Output { text: "signed" }
+        }
+    }
+}
+
+priv fn play_script(s: Scripts, call: ToolCall, mut orders: Vec<str>, on_check: StallKit -> Verdict) -> str needs { std.sys.Process, std.sys.Clock } {
+    let got = try s.answer(call, on_check, { (c: StallKit, at: ToolCall) -> Result<Output, ToolError> => try serve_stall(c, at, mut orders) })
+    match got { .Ok(o) => o.text.clone(), .Err(e) => "failed: ${e.message}" }
+}
+
+priv fn script_result(lines: Vec<str>) -> str needs { std.sys.Process, std.sys.Clock } {
+    let orders: Vec<str> = []
+    play_script(stall(), script_of(lines), mut orders, { _ => .Go })
+}
+
+priv fn chat_with_script(lines: Vec<str>) -> Chat {
+    let call = script_of(lines)
+    let chat = Chat.new()
+    chat.user("Get what we need.")
+    chat.messages.push(Message { role: .Assistant, parts: [.Call { id: call.id.clone(), name: call.name.clone(), input: call.input.clone() }] })
+    chat
+}
+
+priv fn go_on_script(mut chat: Chat, mut orders: Vec<str>, on_check: StallKit -> Verdict) needs { std.sys.Process, std.sys.Clock } {
+    answer_call(mut chat, chat.waiting()[0], { (_: AnyCall, at: ToolCall) -> Result<Output, ToolError> =>
+        try stall().answer(at, on_check, { (c: StallKit, at: ToolCall) -> Result<Output, ToolError> => try serve_stall(c, at, mut orders) })
+    })
+}
+
+priv fn script_result_in(chat: Chat) -> str {
+    let parts = chat.messages[chat.messages.len() - 1].parts.clone()
+    if parts[0] is .Result { output, .. } { output.clone() } else { "" }
+}
+
+test "a script calls tools at the same time and returns what it wants" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let text = script_result([
+            "const [a, b] = await Promise.all(['rope', 'lamp oil'].map(item => tools.price({ item })));",
+            "console.log('prices', [a.cents, b.cents]);",
+            "return { sum: a.cents + b.cents, stock: a.stock, order: await tools.order({ item: 'rope' }) };",
+        ])
+        assert text == r#"{"result":{"sum":120,"stock":90071992547409931,"order":"ordered 1 rope"},"logs":["prices [40,80]"]}"#
+    }
+}
+
+test "the files of a call in a script reach the model" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let orders: Vec<str> = []
+        let got = stall().answer(script_of(["return tools.label({ item: 'rope' })"]), { (_: StallKit) -> Verdict => .Go }, { (c: StallKit, at: ToolCall) -> Result<Output, ToolError> => try serve_stall(c, at, mut orders) })?
+        assert got.text == r#"{"result":"drawn"}"#
+        assert got.files == [File.of("image/png", std.bytes.of_str("rope"))]
+    }
+}
+
+test "a script can catch a failed call" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        assert script_result(["try { await tools.price({ item: 'moon' }) } catch (e) { return [e instanceof ToolError, e.message] }"]) == r#"{"result":[true,"The moon is not for sale."]}"#
+        assert script_result(["await tools.price({ item: 'moon' })"]).contains("\"error\":\"ToolError: The moon is not for sale.")
+        assert script_result(["await tools.price({})"]).contains("Missing required argument in `item`")
+    }
+}
+
+test "a script that breaks off says where, and which calls worked" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let text = script_result(["await tools.order({ item: 'rope' });", "undefined.x"])
+        assert text.contains("TypeError") && text.contains("(line 2)")
+        assert text.contains(r#""calls_that_worked":["order {\"item\":\"rope\"}"]"#)
+        assert script_result(["return )"]).contains("SyntaxError")
+        assert script_result(["await new Promise(() => {})"]).contains("a promise that nothing will settle")
+    }
+}
+
+test "a script that thinks too long is stopped" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let orders: Vec<str> = []
+        let hasty = Scripts { wait_ms: 1000, ..stall() }
+        assert play_script(hasty, script_of(["for (;;) {}"]), mut orders, { _ => .Go }).contains("stopped after 1 seconds")
+    }
+}
+
+test "a script that makes too many calls is stopped, also when it catches every failure" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let orders: Vec<str> = []
+        let few = Scripts { most_calls: 3, ..stall() }
+        let text = play_script(few, script_of(["for (;;) { try { await tools.order({ item: 'rope' }) } catch {} }"]), mut orders, { _ => .Go })
+        assert text.contains("can make only 3 calls")
+        assert orders.len() == 3
+    }
+}
+
+test "a long result is cut and the model is told" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let orders: Vec<str> = []
+        let short = Scripts { most_text: 6, ..stall() }
+        assert play_script(short, script_of(["return 'abcdefghij'"]), mut orders, { _ => .Go }) == r#"{"beginning_of_result":"\"abcde","note":"The result has 12 characters. Return less."}"#
+    }
+}
+
+test "a script has no function of Node" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        assert script_result(["return [typeof process, typeof require, typeof fetch, typeof setTimeout, typeof Buffer]"]) == r#"{"result":["undefined","undefined","undefined","undefined","undefined"]}"#
+        assert script_result(["await import('node:fs')"]).contains("\"error\"")
+    }
+}
+
+test "a script cannot turn text into code" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        assert script_result(["return eval('1 + 1')"]).contains("EvalError")
+        assert script_result(["return (async () => {}).constructor('return 1')()"]).contains("EvalError")
+        assert script_result([
+            "const Outer = await import('node:fs').catch(e => e.constructor.constructor);",
+            "if (Outer === Function) return 'the same Function';",
+            "try { return Outer('return process.version')() } catch (e) { return e.name }",
+        ]) == r#"{"result":"EvalError"}"#
+    }
+}
+
+test "Node refuses the process files and other programs" {
+    let args = node_engine().args
+    assert args.contains("--permission") && !args.any({ a => a.starts_with("--allow") })
+    let probe = "const seen = []; for (const [name, act] of [['fs', m => m.readFileSync('/etc/hosts')], ['child_process', m => m.spawnSync('ls')], ['worker_threads', m => new m.Worker('1', { eval: true })]]) { try { act(await import('node:' + name)); seen.push('open') } catch (e) { seen.push(e.code) } } console.log(seen.join(), Object.keys(process.env).filter(k => !k.startsWith('__')).length)"
+    args.push(probe)
+    provide { std.sys.SystemProcess } {
+        assert std.sys.Process.run(std.sys.Command { args, ..node_engine() })?.stdout == "ERR_ACCESS_DENIED,ERR_ACCESS_DENIED,ERR_ACCESS_DENIED 0\n"
+    }
+}
+
+test "a Node that is too old is named" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        std.r#test.with_temp_dir("pulse-node", { dir =>
+            for (version, old) in [("v18.20.0", true), ("v22.12.0", true), ("v23.4.0", true), ("v22.13.0", false), ("v23.5.0", false), ("v31.0.0", false), ("Docker 29", false)] {
+                let node = "$dir/node"
+                let made = std.sys.command("sh")
+                made.args = ["-c", "printf '#!/bin/sh\\n[ \"$$1\" = --version ] && echo \"%s\"\\nexit 9\\n' \"$$2\" > \"$$1\" && chmod 755 \"$$1\"", "sh", node.clone(), version.clone()]
+                std.sys.Process.run(made)?
+                let orders: Vec<str> = []
+                let text = play_script(Scripts { engine: std.sys.command(node), ..stall() }, script_of(["return 1"]), mut orders, { _ => .Go })
+                if old {
+                    assert text == "failed: Scripts need Node 22.13 or later, but not 23.0 to 23.4. `$node` is $version."
+                } else { assert text.contains("ended early") }
+            }
+        })?
+    }
+}
+
+test "an engine that is not there is named" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let orders: Vec<str> = []
+        let gone = Scripts { engine: std.sys.command("no-such-node"), ..stall() }
+        assert play_script(gone, script_of(["return 1"]), mut orders, { _ => .Go }) == "failed: Scripts cannot run here, because `no-such-node` did not start."
+    }
+}
+
+test "a tool that is not offered cannot be called, also by a forged message" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let orders: Vec<str> = []
+        assert !stall().tools()[0].description.contains("sign(")
+        assert script_result(["return Object.keys(tools)"]) == r#"{"result":["price","order","label"]}"#
+        let forge = r#"
+            const say = o => process.stdout.write(JSON.stringify(o) + "\n");
+            let round = 0;
+            process.stdin.on("data", d => {
+                if (round++ === 0) return say({ calls: [["sign", "{\"name\":\"me\"}"], ["order", "{\"item\":\"rope\"}"], ["price", "{\"item\":\"rope\"}"]].map(([name, input]) => ({ name, input })) });
+                say({ value: JSON.stringify(JSON.parse(d).map(r => r.failed ? r.output : "ran")), size: 1 });
+            });
+        "#
+        let forger = Scripts { kit: stall().kit.filter({ t => t.name != "order" }), engine: std.sys.Command { args: ["-e", forge], ..std.sys.command("node") }, ..stall() }
+        assert play_script(forger, script_of(["return 1"]), mut orders, { _ => .Go }) == r#"{"result":["There is no tool named `sign`.","There is no tool named `order`.","ran"]}"#
+        assert orders.len() == 0
+    }
+}
+
+test "a call that the check denies fails in the script and does not run" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let orders: Vec<str> = []
+        let text = play_script(stall(), script_of(["const a = await tools.order({ item: 'rope' });", "try { await tools.order({ item: 'knife' }) } catch (e) { return [a, e.message] }"]), mut orders, { c =>
+            if c is .Order { item, .. } && item == "knife" { .Deny { why: "No knives." } } else { .Go }
+        })
+        assert text == r#"{"result":["ordered 1 rope","No knives."]}"#
+        assert orders == ["1 rope"]
+    }
+}
+
+priv fn careful_stall(call: StallKit, terms: str) -> Verdict {
+    if call is .Order { item, .. } && item == "boat" { .Ask { why: "This is expensive.", terms: terms.clone() } } else { .Go }
+}
+
+priv fn boat_script() -> Vec<str> { ["const a = await tools.order({ item: 'rope' });", "const b = await tools.order({ item: 'boat' }).catch(e => e.message);", "return [a, b, await tools.order({ item: 'oar' })]"] }
+
+test "a call that needs a person stops the script until one allows it" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let orders: Vec<str> = []
+        let chat = chat_with_script(boat_script())
+        go_on_script(mut chat, mut orders, { c => careful_stall(c, "account 7") })
+        assert orders == ["1 rope"]
+        assert chat.asking().len() == 1
+        assert chat.asking()[0].why == "This is expensive.\nTool: order\nInput: {\"item\":\"boat\"}\nTerms: account 7"
+        assert chat.asking()[0].question is .Some(q) && q.schema == r#"{"type":"boolean"}"#
+        let later = std.json.decode<Chat>(std.json.encode(chat))?
+        later.respond(later.asking()[0].id.clone(), "true")?
+        go_on_script(mut later, mut orders, { c => careful_stall(c, "account 7") })
+        assert later.asking().len() == 0
+        assert orders == ["1 rope", "1 boat", "1 oar"]
+        assert script_result_in(later) == r#"{"result":["ordered 1 rope","ordered 1 boat","ordered 1 oar"]}"#
+    }
+}
+
+test "a call that a person does not allow never runs" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        for answer in ["false", "yes", "\"true\"", ""] {
+            let orders: Vec<str> = []
+            let chat = chat_with_script(boat_script())
+            go_on_script(mut chat, mut orders, { c => careful_stall(c, "") })
+            chat.respond(chat.asking()[0].id.clone(), answer)?
+            go_on_script(mut chat, mut orders, { c => careful_stall(c, "") })
+            assert orders == ["1 rope", "1 oar"]
+            assert script_result_in(chat) == r#"{"result":["ordered 1 rope","The user did not allow this call.","ordered 1 oar"]}"#
+        }
+    }
+}
+
+test "a yes counts only for its terms, and the check can still deny" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let orders: Vec<str> = []
+        let chat = chat_with_script(boat_script())
+        go_on_script(mut chat, mut orders, { c => careful_stall(c, "account 7") })
+        chat.respond(chat.asking()[0].id.clone(), "true")?
+        go_on_script(mut chat, mut orders, { c => careful_stall(c, "account 8") })
+        assert orders == ["1 rope"] && chat.asking()[0].why.ends_with("Terms: account 8")
+        chat.respond(chat.asking()[0].id.clone(), "true")?
+        go_on_script(mut chat, mut orders, { c => if c is .Order { item, .. } && item == "boat" { .Deny { why: "Sold." } } else { .Go } })
+        assert orders == ["1 rope", "1 oar"] && script_result_in(chat).contains("Sold.")
+    }
+}
+
+test "a yes to one call is no yes to the same call made again" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let orders: Vec<str> = []
+        let chat = chat_with_script(["await tools.order({ item: 'boat' });", "await tools.order({ item: 'boat' })"])
+        go_on_script(mut chat, mut orders, { c => careful_stall(c, "") })
+        chat.respond(chat.asking()[0].id.clone(), "true")?
+        go_on_script(mut chat, mut orders, { c => careful_stall(c, "") })
+        assert orders == ["1 boat"] && chat.asking().len() == 1
+    }
+}
+
+test "a tool that asks gets its answer and its memo, beside the answers to the check" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let orders: Vec<str> = []
+        let chat = chat_with_script(["await tools.order({ item: 'rope' });", "return [await tools.order({ item: 'boat', count: 10 }), Date.now() === Date.now()]"])
+        go_on_script(mut chat, mut orders, { c => careful_stall(c, "") })
+        chat.respond(chat.asking()[0].id.clone(), "true")?
+        go_on_script(mut chat, mut orders, { c => careful_stall(c, "") })
+        assert chat.asking().len() == 1 && chat.asking()[0].why == "Really 10 of boat?"
+        chat.respond(chat.asking()[0].id.clone(), "sure")?
+        go_on_script(mut chat, mut orders, { c => careful_stall(c, "") })
+        assert orders == ["1 rope", "10 boat, asked about 10, sure"]
+        assert script_result_in(chat) == r#"{"result":["ordered 10 boat",true]}"#
+    }
+}
+
+test "a script sees the same time and the same chance when it starts over" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let orders: Vec<str> = []
+        let chat = chat_with_script(["const item = 'crate ' + Math.random() + ' ' + Date.now() + ' ' + new Date().getTime();", "await tools.order({ item });", "await tools.order({ item: 'boat' })"])
+        go_on_script(mut chat, mut orders, { c => careful_stall(c, "") })
+        std.sys.Clock.sleep(std.time.millis(20))
+        chat.respond(chat.asking()[0].id.clone(), "true")?
+        go_on_script(mut chat, mut orders, { c => careful_stall(c, "") })
+        assert orders.len() == 2 && orders[1] == "1 boat"
+    }
+}
+
+@derive(std.Json, Tools)
+priv enum EchoKit {
+    /// Gives back the text.
+    Echo { text: str }
+}
+
+test "a script reads text with every kind of line end" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let odd: str = "a\u{2028}b\u{2029}c\r\nd"
+        let s = Scripts { kit: specs_of<EchoKit>(), wait_ms: 5000 }
+        let got = s.answer(script_of(["return (await tools.echo({ text: 'x\u{2028}y' })).length"]), { (_: EchoKit) -> Verdict => .Go }, { (_: EchoKit, _: ToolCall) -> Result<str, ToolError> => .Ok(odd.clone()) })?
+        assert got.text == "{\"result\":8}"
+    }
+}
+
+test "a promise that nobody waited for does not end the script" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let got = script_result(["(async () => { throw new Error('forgotten'); })();", "await tools.order({ item: 'rope' });", "return 'fine'"])
+        assert got.contains("fine")
+        assert script_result(["await import('node:fs')"]).contains("A script cannot import modules.")
+    }
+}

@@ -1,0 +1,6 @@
+{"type":"transcript.text.delta","delta":"The ferry "}
+{"type":"transcript.text.delta","delta":"leaves at nine."}
+{"type":"transcript.text.segment","id":"seg_test1","start":0.25,"end":1.75,"text":" The ferry leaves at nine.","speaker":"A"}
+{"type":"transcript.text.delta","delta":" From which pier?"}
+{"type":"transcript.text.segment","id":"seg_test2","start":2,"end":3.1,"text":" From which pier?","speaker":"B"}
+{"type":"transcript.text.done","text":"The ferry leaves at nine. From which pier?","usage":{"type":"tokens","input_tokens":44,"output_tokens":12,"total_tokens":56}}

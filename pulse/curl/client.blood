@@ -1,0 +1,186 @@
+namespace pulse.curl
+
+priv struct Line {
+    wire: u64
+    method: http.Method = .Get
+    url: str = ""
+    gen: u32 = 0
+    busy: bool = false
+    news: News = News {}
+}
+
+priv struct News {
+    head: Option<(u16, http.ClientHeaders)> = .None
+    data: Vec<u8> = []
+    over: bool = false
+    lost: Option<http.ClientError> = .None
+}
+
+priv fn News.take_in(mut n: News, move heard: pulse.WireEvent) {
+    match move heard {
+        .Began { status, headers } => n.head = .Some((status, headers))
+        .Bytes(data) => n.data.push_bytes(data)
+        .Ended => n.over = true
+        .Lost(e) => n.lost = .Some(e)
+    }
+}
+
+/// Follows no redirect. A cancelled `std.tasks` scope ends a wait within 50 ms.
+pub layer Client.Curl(config: Config): http.Client needs { Curl } {
+    let cap: http.BodyMintCap = http.next_client_issuer()
+    let lines: std.sync.Mutex<Vec<Line>> = no_lines()
+    defer close_lines(lines)
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let (at, wire, gen) = lines.with { mut l => borrow(mut l, config, req) }
+        let ended = try answer_to(lines, at, wire, gen, req)
+        match ended {
+            .Ok((status, headers)) => http.OpenedResponse.new(status, move headers, http.BodyHandle.mint(cap, at.to_u32(), gen))
+            .Err(e) => {
+                lines.with { mut l => give_back(mut l[at]) }
+                fail e
+            }
+        }
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let .Some((slot, gen)) = http.BodyHandle.parts(cap, handle) else { fail stranger() }
+        let at = slot.to_u64()
+        loop {
+            let ready = lines.with { mut l => next_chunk(mut l[at], gen, max_bytes) }
+            if ready is .Some(chunk) { break chunk? }
+            listen(lines, at, lines.with { mut l => l[at].wire })?
+        }
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let .Some((slot, gen)) = http.BodyHandle.unpack(cap, move handle) else { fail stranger() }
+        let at = slot.to_u64()
+        lines.with { mut l => if l[at].gen == gen && l[at].busy { give_back(mut l[at]) } }
+    }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let wire = open_wire(config)
+        defer close_wire(wire)
+        batch(wire, reqs, if max_in_flight == 0 { http.CLIENT_DEFAULT_BATCH_MAX_IN_FLIGHT } else { max_in_flight })
+    }
+}
+
+priv fn no_lines() -> std.sync.Mutex<Vec<Line>> { std.sync.Mutex.new([]) }
+
+priv fn close_lines(lines: std.sync.Mutex<Vec<Line>>) needs { Curl } {
+    lines.with { mut l => for line in l { Curl.close(line.wire) } }
+}
+
+priv fn stranger() -> http.ClientError { http.invalid_body_handle_error(.Get, "", "the body is closed or belongs to another client") }
+
+priv fn borrow(mut lines: Vec<Line>, config: Config, req: http.ClientRequest) -> (u64, u64, u32) needs { Curl } {
+    let at = lines.len()
+    for i in 0..lines.len() { if !lines[i].busy { at = i; break } }
+    if at == lines.len() { lines.push(Line { wire: open_wire(config) }) }
+    lines[at].busy = true
+    lines[at].method = req.method
+    lines[at].url = url_without_secrets(req.url)
+    lines[at].gen = std.u32.wrapping_add(lines[at].gen, 1)
+    (at, lines[at].wire, lines[at].gen)
+}
+
+priv fn give_back(mut line: Line) needs { Curl } {
+    Curl.drop(line.wire, line.gen.to_u64())
+    line.news = News {}
+    line.busy = false
+}
+
+priv fn answer_to(lines: std.sync.Mutex<Vec<Line>>, at: u64, wire: u64, gen: u32, req: http.ClientRequest) -> (u16, http.ClientHeaders)
+    needs { Curl } fails { http.ClientError }
+{
+    if try_send(wire, gen.to_u64(), req) is .Some(e) { fail e }
+    loop {
+        listen(lines, at, wire)?
+        let (head, lost) = lines.with { mut l => (std.mem.replace(mut l[at].news.head, .None), l[at].news.lost.clone()) }
+        if head is .Some(h) { break h }
+        if lost is .Some(e) { fail e }
+    }
+}
+
+priv fn listen(lines: std.sync.Mutex<Vec<Line>>, at: u64, wire: u64) needs { Curl } fails { http.ClientError } {
+    let news = try { wait(wire)? } catch {
+        kind => fail lines.with { mut l => http.ClientError.Request { method: l[at].method, url: l[at].url.clone(), kind: kind.clone() } }
+    }
+    for (tag, heard) in move news {
+        let held: Option<pulse.WireEvent> = .Some(move heard)
+        lines.with { mut l =>
+            if l[at].gen.to_u64() == tag && std.mem.replace(mut held, .None) is .Some(h) { l[at].news.take_in(move h) }
+        }
+    }
+}
+
+priv fn wait(wire: u64) -> Vec<(u64, pulse.WireEvent)> needs { Curl } fails { http.RequestError } {
+    loop {
+        if std.tasks.scope_cancelled() { fail .Cancelled }
+        let news = try { heard(wire, CANCEL_CHECK_MS)? } catch { f => fail .Transport { detail: f.message } }
+        if news.len() > 0 { break news }
+    }
+}
+
+priv fn next_chunk(mut line: Line, gen: u32, max: u64) -> Option<Result<http.ClientBodyChunk, http.ClientError>> {
+    if line.gen != gen || !line.busy { return .Some(.Err(stranger())) }
+    take_chunk(mut line.news, max)
+}
+
+priv fn take_chunk(mut n: News, max: u64) -> Option<Result<http.ClientBodyChunk, http.ClientError>> {
+    if n.data.len() > max {
+        let rest = n.data[max..].to_vec()
+        n.data.truncate(max)
+        return .Some(.Ok(http.ClientBodyChunk { data: std.mem.replace(mut n.data, rest), done: false }))
+    }
+    if n.lost is .Some(e) && n.data.len() == 0 { return .Some(.Err(e.clone())) }
+    if n.data.len() == 0 && !n.over { return .None }
+    .Some(.Ok(http.ClientBodyChunk { data: std.mem.replace(mut n.data, []), done: n.over }))
+}
+
+priv fn batch(wire: u64, reqs: [http.ClientRequest], at_once: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> needs { Curl } {
+    let news: Vec<News> = [News {} for _ in 0..reqs.len()]
+    let bodies: Vec<Vec<u8>> = [[] for _ in 0..reqs.len()]
+    let kept: u64 = 0
+    let next: u64 = 0
+    let open: u64 = 0
+    while next < reqs.len() || open > 0 {
+        while next < reqs.len() && open < at_once {
+            match try_send(wire, next, reqs[next]) {
+                .Some(e) => news[next].lost = .Some(e)
+                .None => open += 1
+            }
+            next += 1
+        }
+        if open == 0 { break }
+        let heard = try wait(wire)
+        match move heard {
+            .Ok(all) => for (tag, h) in move all {
+                if news[tag].lost is .Some(_) { continue }
+                if h is .Ended | .Lost(_) { open -= 1 }
+                news[tag].take_in(move h)
+                let data = std.mem.replace(mut news[tag].data, [])
+                if data.len() == 0 { continue }
+                let (status, headers) = news[tag].head.clone() ?? continue
+                let others = kept - bodies[tag].len()
+                let fits = try http.client_batch_append(reqs[tag], status, headers, others, mut bodies[tag], data)
+                match fits {
+                    .Ok(_) => kept += data.len()
+                    .Err(e) => {
+                        news[tag].lost = .Some(e)
+                        Curl.drop(wire, tag)
+                        open -= 1
+                    }
+                }
+            }
+            .Err(kind) => {
+                for i in 0..reqs.len() { if !news[i].over && news[i].lost is .None { news[i].lost = .Some(failed(reqs[i], kind)) } }
+                break
+            }
+        }
+    }
+    let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
+    for i in 0..reqs.len() {
+        if news[i].lost is .Some(e) { out.push(.Err(e.clone())); continue }
+        let (status, headers) = news[i].head.clone() ?? (0, http.ClientHeaders.new())
+        out.push(.Ok(http.ClientResponse { status, headers, body: std.mem.replace(mut bodies[i], []), method: reqs[i].method, url: reqs[i].url.clone() }))
+    }
+    out
+}

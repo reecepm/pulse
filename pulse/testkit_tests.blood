@@ -1,0 +1,100 @@
+namespace pulse
+
+layer Steps.Counted: http.Client needs { http.Client } {
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let n = count.fetch_add(1, .SeqCst) + 1
+        http.Client.open(http.ClientRequest { url: "http://model/$n", ..req.clone() })?
+    }
+    ..
+}
+
+fn recording(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: str = ""
+    let dir = if std.sys.Fs.exists("testdata")? { "testdata" } else { "pulse/testdata" }
+    for line in std.sys.Fs.read_text_os(std.path.OsPath.from_str("$dir/$name.jsonl"))?.split("\n") {
+        if line.trim().len() > 0 { out.push("data: ${line.trim()}\n\n") }
+    }
+    out
+}
+
+fn events_of(lines: Vec<str>) -> str {
+    let out: str = ""
+    for l in lines { out.push("data: $l\n\n") }
+    out
+}
+
+fn says(text: str) -> str {
+    events_of([
+        r#"{"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}"#,
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+        "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":${std.json.encode(text)}}}",
+        r#"{"type":"content_block_stop","index":0}"#,
+        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}"#,
+        r#"{"type":"message_stop"}"#,
+    ])
+}
+
+fn calls(id: str, name: str, input: str) -> str {
+    events_of([
+        r#"{"type":"message_start","message":{"usage":{"input_tokens":20,"cache_read_input_tokens":100,"output_tokens":1}}}"#,
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig=="}}"#,
+        r#"{"type":"content_block_stop","index":0}"#,
+        "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"$id\",\"name\":\"$name\",\"input\":{}}}",
+        "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":${std.json.encode(input)}}}",
+        r#"{"type":"content_block_stop","index":1}"#,
+        r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":7}}"#,
+        r#"{"type":"message_stop"}"#,
+    ])
+}
+
+fn replies(bodies: Vec<str>) -> http.ClientStubConfig {
+    let c = http.ClientStubConfig.empty()
+    for i in 0..bodies.len() {
+        let n = i + 1
+        c = c.with_route(http.StubRoute.text(.Post, .Exact("/$n"), 200, bodies[i]))
+    }
+    c
+}
+
+fn claude() -> Agent<Anthropic> { Agent { model: anthropic("claude-opus-5-6", "k"), system: "Be brief." } }
+
+fn body_for<M: Provider>(move model: M, chat: Chat) -> str fails { Failure } {
+    let run = Run.new<Kit>()
+    let copy = chat.clone()
+    let step = run.next(Agent { model, system: "Be brief." }, mut copy)?
+    if step is .Send(r) && r.body is .Json { data, .. } { data.clone() } else { "" }
+}
+
+fn replay(body: str, size: u64) -> (Vec<Event>, Chat) fails { Failure } { replay_as(anthropic("claude-opus-5-6", "k"), body, size)? }
+
+fn replay_as<M: Provider>(move model: M, body: str, size: u64) -> (Vec<Event>, Chat) fails { Failure } {
+    let agent = Agent { model, system: "Be brief." }
+    let chat = Chat.new()
+    chat.user("Go.")
+    let run = Run.new<Kit>()
+    let events: Vec<Event> = []
+    let at: u64 = 0
+    loop {
+        match run.next(agent, mut chat)? {
+            .Send(_) => run.began(200, http.ClientHeaders.new())
+            .Read => {
+                if at == body.len() { run.ended(agent) } else {
+                    let to = std.num.min<u64>(at + size, body.len())
+                    let bytes: [u8] = body
+                    run.feed(agent, bytes[at..to])
+                    at = to
+                }
+            }
+            .Emit(e) => {
+                let over = e is .StepEnd { .. }
+                events.push(e)
+                if over { break (events, chat) }
+            }
+            .Wait(_) => ()
+            .Tools(_) => ()
+            .Done(_) => break (events, chat)
+        }
+    }
+}

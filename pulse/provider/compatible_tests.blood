@@ -1,0 +1,145 @@
+namespace pulse
+
+fn local() -> Compatible { compatible("small-model", "", "http://localhost:11434/v1") }
+
+test "a compatible server is named by model, key and address, and an empty key is not sent" {
+    let r = asking_for(local(), "", "")?
+    assert r.url == "http://localhost:11434/v1/chat/completions"
+    assert r.headers.get("authorization") is .None
+    assert json_of(r) == r#"{"model":"small-model","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"Go."}]}"#
+    assert Provider.name(local()) == "compatible"
+    let named = Provider.refused(Compatible { host: "ollama", ..local() }, 404, http.ClientHeaders.new(), b"no such model")
+    assert named == Failure { kind: .Rejected, message: "ollama answered with status 404: no such model", status: 404 }
+}
+
+test "a compatible host's text ends with the usage in the last chunk" {
+    provide { std.sys.Host } {
+        let (events, chat) = both_ways(local(), "compatible-text")?
+        assert written(events) == "Snails can sleep for three years."
+        assert events[events.len() - 1] == ending(.Stop, Usage { input: 11, cache_read: 3, output: 8 })
+        chat.user("Why?")
+        assert body_for(local(), chat)?.contains(r#"{"role":"assistant","content":"Snails can sleep for three years."},{"role":"user","content":"Why?"}"#)
+    }
+}
+
+test "reasoning goes back under the name the host gave it, and to no other host" {
+    provide { std.sys.Host } {
+        let (events, chat) = both_ways(groq("g", "k"), "groq-reasoning")?
+        assert events[0] == .Reasoning { part: 0, delta: "Seven is " }
+        assert events[events.len() - 1] == ending(.Stop, Usage { input: 14, output: 21, reasoning: 12 })
+        chat.user("More.")
+        assert body_for(groq("g", "k"), chat)?.contains(r#"{"role":"assistant","content":"Yes, 7 is prime.","reasoning":"Seven is prime."}"#)
+        assert !body_for(cerebras("c", "k"), chat)?.contains("Seven is")
+
+        let (_, counted) = both_ways(local(), "compatible-reasoning-content")?
+        counted.user("More.")
+        assert body_for(local(), counted)?.contains(r#"{"role":"assistant","content":"Eight.","reasoning_content":"Count the legs."}"#)
+    }
+}
+
+test "DeepSeek's calls arrive in pieces, and its reasoning goes back with them" {
+    provide { std.sys.Host } {
+        let (events, chat) = both_ways(deepseek("d", "k"), "deepseek-call")?
+        assert events[events.len() - 1] == ending(.ToolCalls, Usage { input: 30, cache_read: 16, output: 25, reasoning: 9 })
+        let waiting = chat.waiting()
+        assert waiting.len() == 2 && waiting[0].input == r#"{"city":"Lisbon"}"# && waiting[1].name == "roll_die"
+        chat.answer("call_04a", "Sunny.")
+        chat.answer("call_04b", "4")
+        assert body_for(deepseek("d", "k"), chat)?.contains(r#"{"role":"assistant","content":"","reasoning_content":"I need the weather.","tool_calls":[{"id":"call_04a","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Lisbon\"}"}},{"id":"call_04b","type":"function","function":{"name":"roll_die","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_04a","content":"Sunny."},{"role":"tool","tool_call_id":"call_04b","content":"4"}"#)
+    }
+}
+
+test "calls without an id or an index stay apart and get ids of their own" {
+    provide { std.sys.Host } {
+        let (_, chat) = both_ways(local(), "compatible-call-without-id")?
+        let waiting = chat.waiting()
+        assert waiting.len() == 2
+        assert waiting[0].name == "get_weather" && waiting[0].input == r#"{"city":"Oslo"}"#
+        assert waiting[1].name == "roll_die" && waiting[0].id.len() > 0 && waiting[0].id != waiting[1].id
+        for call in waiting { chat.answer(call.id, "done") }
+        let body = body_for(local(), chat)?
+        for call in waiting { assert body.contains("{\"id\":\"${call.id}\"") && body.contains("\"tool_call_id\":\"${call.id}\"") }
+    }
+}
+
+test "a compatible host's refusal is told as one, with its words" {
+    provide { std.sys.Host } {
+        let (events, chat) = both_ways(local(), "compatible-refusal")?
+        assert events[events.len() - 1] == ending(.Refusal, Usage { input: 16, output: 8 })
+        assert chat.messages.len() == 1
+        assert draft_of(local(), stream_of("compatible-refusal"))?.why == "I will not write that threat."
+    }
+}
+
+test "Mistral thinks inside the content, and takes only short ids" {
+    provide { std.sys.Host } {
+        let (events, chat) = both_ways(mistral("m", "k"), "mistral-thinking")?
+        assert events[0] == .Reasoning { part: 0, delta: "Two pairs " }
+        assert written(events) == "It is 4."
+        chat.messages[1].parts.push(.Call { id: "call_long_one", name: "roll_die", input: "" })
+        chat.answer("call_long_one", "4")
+        let body = body_for(mistral("m", "k"), chat)?
+        assert body.contains(r#"{"role":"assistant","content":[{"type":"thinking","thinking":[{"type":"text","text":"Two pairs make four."}],"closed":true},{"type":"text","text":"It is 4."}],"tool_calls":[{"id":""#)
+        assert !body.contains("call_long_one") && !body.contains("stream_options")
+        assert chat_id(mistral("m", "k"), "call_long_one").len() == 9
+        assert chat_id(mistral("m", "k"), "abcDEF123") == "abcDEF123"
+    }
+}
+
+test "OpenRouter's reasoning goes back whole, without text that was never signed" {
+    provide { std.sys.Host } {
+        let (events, chat) = both_ways(openrouter("m", "k"), "compatible-openrouter-details")?
+        assert events[events.len() - 1] == ending(.ToolCalls, Usage { input: 19, output: 17, reasoning: 7 })
+        chat.answer("call_08a", "4")
+        assert body_for(openrouter("m", "k"), chat)?.contains(r#""reasoning_details":[{"type":"reasoning.text","text":"Roll once.","signature":"signed-08==","format":"anthropic-claude-v1","index":0},{"type":"reasoning.encrypted","data":"sealed-08","id":"rd_08test"}],"tool_calls":[{"id":"call_08a""#)
+    }
+}
+
+test "a reply with nothing a compatible host accepts is not sent" {
+    let chat = Chat.new()
+    chat.user("Go.")
+    chat.messages.push(Message { role: .Assistant, provider: "openai", parts: [.Reasoning { text: "hm", state: "s" }, .Raw("{}")] })
+    chat.user("More.")
+    for model in [local(), deepseek("d", "k"), mistral("m", "k")] {
+        assert body_for(model.clone(), chat)?.contains(r#"{"role":"user","content":"Go."},{"role":"user","content":"More."}]"#)
+    }
+}
+
+test "an error in the middle of a compatible stream says whether to try again" {
+    let limited = try draft_of(openrouter("m", "k"), events_of([r#"{"error":{"code":429,"message":"Slow down."},"choices":[{"delta":{"content":""},"finish_reason":"error"}]}"#]))
+    assert limited is .Err(f) && f == Failure { kind: .RateLimited, message: "Slow down.", retryable: true, status: 429, code: "429" }
+    let busy = try draft_of(deepseek("m", "k"), events_of([r#"{"choices":[{"delta":{},"finish_reason":"insufficient_system_resource"}]}"#]))
+    assert busy is .Err(f) && f.kind == .Server && f.retryable
+    let early = try draft_of(local(), events_of([r#"{"choices":[{"delta":{"content":"Hi"}}]}"#, "[DONE]"]))
+    assert early is .Err(f) && f.kind == .Network && f.retryable
+}
+
+test "a schema is enforced where the host can, and written into the prompt where it cannot" {
+    let schema: str = r#"{"type":"object","additionalProperties":false,"properties":{},"required":[]}"#
+    let enforced = json_of(asking_for(openrouter("m", "k"), "", schema)?)
+    assert enforced.contains(r#""strict":true,"schema":{"type":"object""#) && enforced.contains(r#""provider":{"require_parameters":true}"#)
+    let json_only = json_of(asking_for(deepseek("d", "k"), "", schema)?)
+    assert json_only.contains(r#""response_format":{"type":"json_object"}"#) && json_only.contains("It must follow this JSON Schema:")
+    let prompt = json_of(asking_for(groq("g", "k"), "", schema)?)
+    assert !prompt.contains("response_format") && prompt.contains("It must follow this JSON Schema:")
+}
+
+test "calls that all have the index 0 stay apart" {
+    let body = events_of([
+        r#"{"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"id":"call_a","index":0,"type":"function","function":{"name":"weather","arguments":"{\"city\":"}}]}}]}"#,
+        r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"Rome\"}"}}]}}]}"#,
+        r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"id":"call_b","index":0,"type":"function","function":{"name":"weather","arguments":"{\"city\":"}}]}}]}"#,
+        r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"id":"call_b","index":0,"function":{"arguments":"\"Oslo\"}"}}]}}]}"#,
+        r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+        "[DONE]"])
+    let (_, chat) = replay_as(compatible("m", "", "http://localhost:11434/v1/"), body, 4096)?
+    let inputs = [call.input.clone() for call in chat.waiting()]
+    assert inputs == [r#"{"city":"Rome"}"#, r#"{"city":"Oslo"}"#]
+}
+
+test "a slash at the end of the address does no harm" {
+    let chat = Chat.new()
+    chat.user("Go.")
+    let request = Provider.request(compatible("m", "", "http://localhost:11434/v1/"), Request { system: "", messages: chat.messages, tools: [], choice: .Auto, output: "" })?
+    assert request.url == "http://localhost:11434/v1/chat/completions"
+}

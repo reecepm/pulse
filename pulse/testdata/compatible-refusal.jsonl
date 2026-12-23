@@ -1,0 +1,6 @@
+{"id":"chat_06test","object":"chat.completion.chunk","model":"small-model","choices":[{"index":0,"delta":{"role":"assistant","content":null,"refusal":""},"finish_reason":null}]}
+{"id":"chat_06test","object":"chat.completion.chunk","model":"small-model","choices":[{"index":0,"delta":{"refusal":"I will not "},"finish_reason":null}]}
+{"id":"chat_06test","object":"chat.completion.chunk","model":"small-model","choices":[{"index":0,"delta":{"refusal":"write that threat."},"finish_reason":null}]}
+{"id":"chat_06test","object":"chat.completion.chunk","model":"small-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+{"id":"chat_06test","object":"chat.completion.chunk","model":"small-model","choices":[],"usage":{"prompt_tokens":16,"completion_tokens":8,"total_tokens":24,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":0}}}
+[DONE]

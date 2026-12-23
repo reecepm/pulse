@@ -1,0 +1,257 @@
+namespace pulse
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum FailureKind {
+    Auth
+    /// The provider will never accept this request as it stands, or the account cannot pay.
+    Rejected
+    RateLimited
+    Server
+    /// The connection failed, timed out, or ended before the reply was whole.
+    Network
+    /// The model refused, ran out of room, or did not fit the schema.
+    Output
+    Cancelled
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Failure {
+    pub kind: FailureKind
+    pub message: str
+    pub retryable: bool = false
+    pub status: u16 = 0
+    /// The provider's own name for the error.
+    pub code: str = ""
+    pub retry_after_ms: Option<u64> = .None
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum Finish {
+    Stop
+    ToolCalls
+    /// The token limit cut it off. Its last tool call may be incomplete, so none are run.
+    Length
+    Refusal
+    /// The provider wants the same conversation sent again to go on.
+    Paused
+    /// A call waits for a person or for the app: see `Chat.asking`.
+    Waiting
+    Other
+}
+
+/// `part` counts the parts of the message.
+@derive(std.Json, Eq, Show)
+pub enum Event {
+    Text { part: u64, delta: str }
+    Reasoning { part: u64, delta: str }
+    CallStart { part: u64, id: str, name: str }
+    /// JSON text, which is not valid until the call is whole.
+    CallInput { part: u64, delta: str }
+    Source { part: u64, source: Source }
+    /// A tool call has its result.
+    CallResult { id: str, name: str, output: str, failed: bool }
+    /// One request to the model ended.
+    StepEnd { finish: Finish, usage: Usage }
+    Retry { why: Failure, wait_ms: u64 }
+}
+
+/// `.Any` and `.Only` count for the first request of a run, because the model could never stop
+/// otherwise. The newest Claude models refuse those two.
+@derive(std.Json, Eq, Show)
+pub enum Choice {
+    Auto
+    /// A call that the model makes anyway does not run.
+    None
+    Any
+    Only { name: str }
+}
+
+pub struct Request {
+    pub system: view str
+    pub messages: [Message]
+    pub tools: [ToolSpec]
+    pub choice: Choice
+    /// The JSON Schema the reply must follow, or `""`.
+    pub output: view str
+}
+
+pub trait Provider {
+    /// Marks the messages this provider wrote.
+    fn name(p: Self) -> str
+    fn request(p: Self, r: Request) -> http.ClientRequest fails { Failure }
+    /// `data` is that of one event.
+    fn read(p: Self, data: [u8], mut reply: Draft) fails { Failure }
+    fn refused(p: Self, status: u16, headers: http.ClientHeaders, body: [u8]) -> Failure
+}
+
+@derive(Copy)
+priv enum Kind { Text, Reasoning, Call, Raw, Gone }
+
+priv struct Block {
+    key: u64
+    kind: Kind
+    open: bool = true
+    id: str = ""
+    name: str = ""
+    text: str = ""
+    state: str = ""
+    sources: Vec<Source> = []
+}
+
+/// A provider adds blocks under any `key` it likes, such as the index its API uses.
+pub struct Draft {
+    pub usage: Usage = Usage {}
+    /// What models used that began this reply and handed it over. It is not part of `usage`.
+    pub wasted: Usage = Usage {}
+    /// For an API that says why the model stopped before the reply is over. The reply also counts
+    /// as whole when the response ends after this is set.
+    pub stop: Option<Finish> = .None
+    pub why: str = ""
+    priv blocks: Vec<Block> = []
+    priv events: Vec<Event> = []
+    priv shown: u64 = 0
+    priv finish: Option<Finish> = .None
+    priv chat: str = ""
+    priv turn: u64 = 0
+}
+
+pub fn Draft.new() -> Draft { Draft {} }
+
+priv fn draft_at(d: Draft, key: u64) -> u64 fails { Failure } {
+    let i = d.blocks.len()
+    while i > 0 {
+        i -= 1
+        if d.blocks[i].key == key { return i }
+    }
+    fail broken("a piece of block $key arrived before the block began")
+}
+
+pub fn Draft.has(d: Draft, key: u64) -> bool { (try draft_at(d, key)) is .Ok(_) }
+
+pub fn Draft.open_text(mut d: Draft, key: u64) { d.blocks.push(Block { key, kind: .Text }) }
+
+pub fn Draft.open_reasoning(mut d: Draft, key: u64) { d.blocks.push(Block { key, kind: .Reasoning }) }
+
+/// An `id` that is missing or already used in this reply is replaced by one made up here.
+pub fn Draft.open_call(mut d: Draft, key: u64, id: str, name: str) {
+    let part = d.blocks.len()
+    let taken = d.blocks.any({ b => b.kind is .Call && b.id == id })
+    let own: str = if id == "" || taken { "call_${d.turn}_$part" } else { id.clone() }
+    d.events.push(.CallStart { part, id: own.clone(), name: name.clone() })
+    d.blocks.push(Block { key, kind: .Call, id: own, name: name.clone() })
+}
+
+/// A block the package does not model, to send back as it came.
+pub fn Draft.raw(mut d: Draft, key: u64, json: str) {
+    d.blocks.push(Block { key, kind: .Raw, state: json.clone() })
+}
+
+/// Adds to the block's text, or to the arguments of a call.
+pub fn Draft.add(mut d: Draft, key: u64, move delta: str) fails { Failure } {
+    let i = draft_at(d, key)?
+    if delta.len() == 0 { return }
+    d.blocks[i].text.push(delta)
+    match d.blocks[i].kind {
+        .Text => d.events.push(.Text { part: i, delta })
+        .Reasoning => d.events.push(.Reasoning { part: i, delta })
+        .Call => d.events.push(.CallInput { part: i, delta })
+        .Raw | .Gone => ()
+    }
+}
+
+/// Adds the block's text if none of it has arrived, for an API that repeats it whole at the end.
+pub fn Draft.add_if_empty(mut d: Draft, key: u64, move whole: str) fails { Failure } {
+    if d.blocks[draft_at(d, key)?].text.len() == 0 { d.add(key, whole)? }
+}
+
+pub fn Draft.add_state(mut d: Draft, key: u64, state: str) fails { Failure } {
+    let i = draft_at(d, key)?
+    d.blocks[i].state.push(state)
+}
+
+pub fn Draft.cite(mut d: Draft, key: u64, source: Source) fails { Failure } {
+    let i = draft_at(d, key)?
+    if d.blocks[i].sources.contains(source) || (source.url == "" && source.title == "") { return }
+    d.blocks[i].sources.push(source.clone())
+    d.events.push(.Source { part: i, source: source.clone() })
+}
+
+pub fn Draft.set_state(mut d: Draft, key: u64, state: str) fails { Failure } {
+    let i = draft_at(d, key)?
+    d.blocks[i].state = state.clone()
+}
+
+/// Both `json` and the state are JSON objects. The members of `json` replace those of the state.
+pub fn Draft.merge_state(mut d: Draft, key: u64, json: str) fails { Failure } {
+    let i = draft_at(d, key)?
+    d.blocks[i].state = try { overlaid(d.blocks[i].state, json)? } catch {
+        std.json.Bad { expected, .. } => fail broken("expected $expected")
+    }
+}
+
+pub fn Draft.has_state(d: Draft, key: u64) -> bool fails { Failure } { d.blocks[draft_at(d, key)?].state.len() > 0 }
+
+pub fn Draft.state(d: Draft, key: u64) -> str fails { Failure } { d.blocks[draft_at(d, key)?].state.clone() }
+
+/// For an API that hands the reply over to another model. Events already given stay given.
+pub fn Draft.drop_reasoning_and_calls(mut d: Draft) {
+    for i in 0..d.blocks.len() {
+        if d.blocks[i].kind is .Reasoning | .Call { d.blocks[i].kind = .Gone }
+    }
+}
+
+pub fn Draft.has_calls(d: Draft) -> bool { d.blocks.any({ b => b.kind is .Call }) }
+
+pub fn Draft.close(mut d: Draft, key: u64) fails { Failure } {
+    let i = draft_at(d, key)?
+    d.blocks[i].open = false
+}
+
+/// For an API that shows the end of a call only by beginning the next one.
+pub fn Draft.close_calls(mut d: Draft) { for i in 0..d.blocks.len() { if d.blocks[i].kind is .Call { d.blocks[i].open = false } } }
+
+priv fn draft_calls(d: Draft) -> Vec<ToolCall> {
+    let whole = d.finish is .Some(.ToolCalls)
+    let out: Vec<ToolCall> = []
+    for b in d.blocks { if b.kind is .Call { if b.open && !whole { break }; out.push(ToolCall { id: b.id.clone(), name: b.name.clone(), input: b.text.clone(), key: call_key(d.chat, d.turn + 1, b.id, b.text) }) } }
+    out
+}
+
+pub fn Draft.end(mut d: Draft, finish: Finish) { d.finish = .Some(finish) }
+
+priv fn draft_next_event(mut d: Draft) -> Option<Event> {
+    if d.shown == d.events.len() {
+        d.events.clear()
+        d.shown = 0
+        return .None
+    }
+    let e = std.mem.replace(mut d.events[d.shown], Event.StepEnd { finish: .Other, usage: Usage {} })
+    d.shown += 1
+    .Some(e)
+}
+
+priv fn draft_spoke(d: Draft) -> bool {
+    for b in d.blocks {
+        if b.text.len() > 0 || b.kind is .Call { return true }
+    }
+    false
+}
+
+priv fn draft_parts(move d: Draft, finish: Finish) -> Vec<Part> {
+    let out: Vec<Part> = []
+    for b in move d.blocks {
+        let Block { kind, open, id, name, text, state, sources, .. } = b
+        match kind {
+            .Text => if text.len() > 0 { out.push(.Text { text, state, sources }) }
+            .Reasoning => if !open { out.push(.Reasoning { text, state }) }
+            .Call => if finish is .ToolCalls { out.push(.Call { id, name, input: text, state }) }
+            .Raw => if !open { out.push(.Raw(state)) }
+            .Gone => ()
+        }
+    }
+    out
+}
+
+pub fn broken(why: str) -> Failure {
+    Failure { kind: .Network, message: "The reply was cut short or garbled: $why.", retryable: true }
+}

@@ -1,0 +1,278 @@
+namespace pulse
+
+pub struct Agent<M> {
+    pub model: M
+    pub system: str = ""
+    /// Requests to the model per run, retries not counted.
+    pub max_steps: u64 = 20
+    /// Per step, for failures that can pass and before anything was shown.
+    pub max_retries: u64 = 2
+    /// Tools that are known only while the program runs. The run needs a tool type that takes
+    /// their calls: `pulse.AnyCall`, or `pulse.KnownOrAny<Kit>` beside tools of your own.
+    pub tools: Vec<ToolSpec> = []
+    pub choice: Choice = .Auto
+    pub timeout: http.ClientTimeout = PATIENT
+}
+
+/// A model that thinks can be silent for long, so the whole reply has no limit.
+pub const PATIENT: http.ClientTimeout = http.ClientTimeout { connect_ms: 10000, headers_ms: 600000, total_ms: 0, idle_ms: 300000 }
+
+@derive(std.Json, Eq, Show)
+pub struct Reply {
+    pub text: str
+    /// `.ToolCalls` means `max_steps` ran out while the model still wanted to go on.
+    pub finish: Finish
+    pub usage: Usage
+    /// What failed tries cost, as far as the provider said.
+    pub wasted: Usage
+    pub steps: u64
+    /// Why the model refused, in the provider's words, when it says so.
+    pub why: str = ""
+}
+
+pub enum Step {
+    /// Send this, then report with `Run.began` and `Run.feed`, or with `Run.lost`.
+    Send(http.ClientRequest)
+    /// Read more of the response, then call `Run.feed` or `Run.ended`.
+    Read
+    Emit(Event)
+    /// Settle each call with `Run.answer`.
+    Tools(Vec<ToolCall>)
+    /// Milliseconds.
+    Wait(u64)
+    Done(Reply)
+}
+
+priv enum Phase { Ready, Reading, Refused { status: u16, headers: http.ClientHeaders }, Paused, Over }
+
+/// `Run.advance` drives it over `http.Client`. `Run.next` and the functions below it are for a
+/// transport of your own.
+pub struct Run<T> {
+    /// Any number. Runs with different seeds retry at different moments.
+    pub seed: u64 = 0
+    priv tools: Vec<ToolSpec> = []
+    priv offer: Vec<ToolSpec> = []
+    priv output: str = ""
+    priv terms: str = ""
+    priv phase: Phase = .Ready
+    priv draft: Draft = Draft.new()
+    priv sse: http.SseParser = http.SseParser.new()
+    priv refusal: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv trouble: Option<Failure> = .None
+    priv wait: Option<u64> = .None
+    priv tried: u64 = 0
+    priv steps: u64 = 0
+    priv finish: Finish = .Other
+    priv usage: Usage = Usage {}
+    priv wasted: Usage = Usage {}
+    priv text: str = ""
+    priv why: str = ""
+    priv results_told: Option<u64> = .None
+}
+
+pub fn Run.new<T: Tools>() -> Run<T> { Run { tools: specs_of<T>() } }
+
+pub fn Run.returning<T: Tools, V: Schema>() -> Run<T> { Run { tools: specs_of<T>(), output: answer_schema<V>() } }
+
+pub fn Run.next<T: Tools, M: Provider>(mut r: Run<T>, agent: Agent<M>, mut chat: Chat) -> Step fails { Failure } {
+    if draft_next_event(mut r.draft) is .Some(e) { return .Emit(e) }
+    if r.trouble is .Some(_) { return r.recover(agent)? }
+    if r.wait is .Some(ms) {
+        r.wait = .None
+        return .Wait(ms)
+    }
+    match r.phase {
+        .Reading => {
+            let .Some(finish) = r.draft.finish else { return .Read }
+            r.settle(Provider.name(agent.model), finish, mut chat)
+        }
+        .Refused { .. } => .Read
+        .Over => .Done(r.reply(r.finish))
+        .Paused => r.ask(agent, chat)?
+        .Ready => r.decide(agent, mut chat)?
+    }
+}
+
+priv fn Run.decide<T: Tools, M: Provider>(mut r: Run<T>, agent: Agent<M>, mut chat: Chat) -> Step fails { Failure } {
+    if r.results_told is .None { r.results_told = .Some(results_since(chat).len()) }
+    r.offer = r.offered(agent)
+    let last = ended_by(chat, r.offer)
+    let waiting = chat.waiting()
+    if last is .Some(_) {
+        for call in waiting { chat.refuse(call.id, "The run ended before this ran.") }
+    } else if agent.choice is .None {
+        for call in waiting { chat.refuse(call.id, "No tools may be used now.") }
+    } else {
+        hold_external<T>(mut chat, r.offer, waiting)
+    }
+    if run_news(mut r, chat) is .Some(e) { return .Emit(e) }
+    if last is .Some(output) {
+        r.finish = .Stop
+        r.text = output
+        r.phase = .Over
+        return .Done(r.reply(.Stop))
+    }
+    if std.tasks.scope_cancelled() { fail cancelled() }
+    let asks = chat.asking()
+    if asks.any({ h => !h.external }) { return .Done(r.reply(.Waiting)) }
+    let ready = chat.waiting().filter({ call => !asks.any({ h => h.call.id == call.id }) })
+    if ready.len() > 0 { return .Tools(ready) }
+    if asks.len() > 0 { return .Done(r.reply(.Waiting)) }
+    if chat.messages.len() == 0 { fail Failure { kind: .Rejected, message: "The chat is empty." } }
+    r.ask(agent, chat)?
+}
+
+priv fn may_answer<T>(r: Run<T>, chat: Chat) -> bool {
+    !std.tasks.scope_cancelled() && ended_by(chat, r.offer) is .None && !chat.asking().any({ h => !h.external })
+}
+
+priv fn run_news<T>(mut r: Run<T>, chat: Chat) -> Option<Event> {
+    let results = results_since(chat)
+    let at = r.results_told ?? 0
+    if at >= results.len() { return .None }
+    r.results_told = .Some(at + 1)
+    let .Result { id, name, output, failed, .. } = results[at] else { return .None }
+    .Some(.CallResult { id: id.clone(), name: name.clone(), output: output.clone(), failed })
+}
+
+priv fn terms_of(system: str, tools: [ToolSpec]) -> str {
+    let all: Vec<str> = [system.clone()]
+    for t in tools {
+        all.push(t.name.clone())
+        all.push(t.description.clone())
+        all.push(t.input_schema.clone())
+    }
+    fingerprint(all)
+}
+
+priv fn results_since(chat: Chat) -> Vec<Part> {
+    let at = chat.messages.len()
+    while at > 0 && !(chat.messages[at - 1].role is .Assistant) { at -= 1 }
+    let out: Vec<Part> = []
+    for i in at..chat.messages.len() { for p in chat.messages[i].parts { if p is .Result { .. } { out.push(p.clone()) } } }
+    out
+}
+
+priv fn Run.offered<T, M: Provider>(r: Run<T>, agent: Agent<M>) -> Vec<ToolSpec> {
+    let out = r.tools.clone()
+    for t in agent.tools { out.push(t.clone()) }
+    out
+}
+
+priv fn ended_by(chat: Chat, offer: Vec<ToolSpec>) -> Option<str> {
+    let n = chat.messages.len()
+    if n == 0 || !(chat.messages[n - 1].role is .Tool) { return .None }
+    for p in chat.messages[n - 1].parts {
+        if p is .Result { name, output, failed: false, .. } && offer.any({ t => t.ends_run && t.name == name }) { return .Some(output.clone()) }
+    }
+    .None
+}
+
+priv fn Run.reply<T>(r: Run<T>, finish: Finish) -> Reply {
+    Reply { text: r.text.clone(), finish, usage: r.usage, wasted: r.wasted, steps: r.steps, why: r.why.clone() }
+}
+
+priv fn Run.ask<T, M: Provider>(mut r: Run<T>, agent: Agent<M>, chat: Chat) -> Step fails { Failure } {
+    if r.steps == agent.max_steps {
+        r.phase = .Over
+        return .Done(r.reply(r.finish))
+    }
+    let shorter: Vec<Message> = if chat.compaction is .Some(c) { compacted(c, chat.messages) } else { [] }
+    let after_tools = r.steps > 0 || chat.messages[chat.messages.len() - 1].role is .Tool
+    let request = Provider.request(agent.model, Request {
+        system: agent.system
+        messages: if chat.compaction is .Some(_) { shorter } else { chat.messages }
+        tools: if agent.tools.len() > 0 { r.offer } else { r.tools }
+        choice: match agent.choice { .Any | .Only { .. } if after_tools => .Auto, _ => agent.choice.clone() }
+        output: r.output
+    })?
+    r.terms = terms_of(agent.system, if agent.tools.len() > 0 { r.offer } else { r.tools })
+    r.draft = Draft { turn: chat.archived + chat.messages.len(), chat: chat.id.clone() }
+    r.sse = http.SseParser.new()
+    r.phase = .Reading
+    .Send(request.with_timeout(agent.timeout))
+}
+
+priv fn Run.settle<T>(mut r: Run<T>, by: str, finish: Finish, mut chat: Chat) -> Step {
+    let draft = std.mem.replace(mut r.draft, Draft.new())
+    let usage = draft.usage
+    let wasted = draft.wasted
+    r.why = draft.why.clone()
+    let parts = draft_parts(move draft, finish)
+    r.steps += 1
+    r.tried = 0
+    r.usage = r.usage.plus(usage)
+    r.wasted = r.wasted.plus(wasted)
+    r.finish = finish
+    r.text = ""
+    for p in parts { if p is .Text { text, .. } { r.text.push(text) } }
+    let calls = parts.any({ p => p is .Call { .. } })
+    r.results_told = .Some(0)
+    if !(finish is .Refusal) && parts.any({ p => !(p is .Reasoning { .. }) }) {
+        chat.messages.push(Message { role: .Assistant, parts, provider: by.clone(), tokens: usage.input + usage.output, prompt_hash: r.terms.clone() })
+    }
+    r.phase = if calls { .Ready } else if finish is .Paused { .Paused } else { .Over }
+    .Emit(.StepEnd { finish, usage })
+}
+
+priv fn Run.recover<T, M: Provider>(mut r: Run<T>, agent: Agent<M>) -> Step fails { Failure } {
+    let .Some(why) = std.mem.replace(mut r.trouble, .None) else { return .Read }
+    r.wasted = r.wasted.plus(r.draft.usage).plus(r.draft.wasted)
+    let spoke = draft_spoke(r.draft)
+    r.draft = Draft.new()
+    r.phase = .Ready
+    if spoke || r.tried >= agent.max_retries { fail why }
+    let .Some(wait_ms) = retry_wait(why, r.tried, mut r.seed) else { fail why }
+    r.tried += 1
+    r.wait = .Some(wait_ms)
+    .Emit(.Retry { why, wait_ms })
+}
+
+pub fn Run.began<T>(mut r: Run<T>, status: u16, headers: http.ClientHeaders) {
+    if status < 200 || status >= 300 {
+        r.refusal = std.bytes.Bytes.new()
+        r.phase = .Refused { status, headers: headers.clone() }
+    }
+}
+
+priv fn Run.settled<T>(r: Run<T>) -> bool { r.draft.finish is .Some(_) || r.trouble is .Some(_) }
+
+/// `bytes` can be cut anywhere.
+pub fn Run.feed<T, M: Provider>(mut r: Run<T>, agent: Agent<M>, bytes: [u8]) {
+    if r.phase is .Refused { .. } {
+        if r.refusal.len() < 65536 { r.refusal.push_bytes(bytes) }
+        return
+    }
+    let at: u64 = 0
+    while !r.settled() {
+        let event = try { r.sse.step(bytes, mut at)? } catch {
+            http.BadReply { .. } => {
+                r.trouble = .Some(broken("it is not a valid event stream"))
+                return
+            }
+        }
+        let .Some(e) = event else { return }
+        try { Provider.read(agent.model, e.data, mut r.draft)? } catch {
+            f => { r.trouble = .Some(f) }
+        }
+    }
+}
+
+pub fn Run.ended<T, M: Provider>(mut r: Run<T>, agent: Agent<M>) {
+    if r.settled() { return }
+    if r.draft.stop is .Some(finish) {
+        r.draft.end(finish)
+        return
+    }
+    r.trouble = .Some(match r.phase {
+        .Refused { status, headers } => Provider.refused(agent.model, status, headers, r.refusal)
+        _ => broken("the connection closed early")
+    })
+}
+
+pub fn Run.lost<T>(mut r: Run<T>, e: http.ClientError) {
+    if !r.settled() { r.trouble = .Some(network_failure(e)) }
+}
+
+/// The next thing the model wrote, for a caller that reads and shows in one place.
+pub fn Run.pop<T>(mut r: Run<T>) -> Option<Event> { draft_next_event(mut r.draft) }

@@ -1,0 +1,63 @@
+namespace pulse
+
+priv fn whole_json(text: str) -> str {
+    let bytes: [u8] = text
+    let closers: Vec<u8> = []
+    let good: u64 = 0
+    let quoted = false
+    let escaped: u64 = 0
+    let escape_at: u64 = 0
+    let is_key = false
+    let word = false
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if quoted {
+            if escaped > 0 {
+                escaped = if escaped == 1 && b == 'u' { 5 } else if escaped == 1 { 0 } else if escaped == 2 { 0 } else { escaped - 1 }
+            } else if b == '\\' {
+                escaped = 1
+                escape_at = i
+            } else if b == '"' {
+                quoted = false
+                if !is_key { good = i + 1 }
+            }
+            continue
+        }
+        if word && (b == ',' || b == '}' || b == ']' || b <= ' ') {
+            word = false
+            good = i
+        }
+        match b {
+            '"' => quoted = true
+            '{' => {
+                closers.push('}')
+                is_key = true
+                good = i + 1
+            }
+            '[' => {
+                closers.push(']')
+                is_key = false
+                good = i + 1
+            }
+            '}' | ']' => {
+                let _ = try closers.pop()
+                is_key = false
+                good = i + 1
+            }
+            ':' => is_key = false
+            ',' => is_key = closers.len() > 0 && closers[closers.len() - 1] == '}'
+            _ => if b > ' ' { word = true }
+        }
+    }
+    let out: str = ""
+    if quoted && !is_key {
+        out.push(text[0..if escaped > 0 { escape_at } else { text.len() }])
+        out.push("\"")
+    } else { out.push(text[0..good]) }
+    let i = closers.len()
+    while i > 0 {
+        i -= 1
+        out.push(if closers[i] == '}' { "}" } else { "]" })
+    }
+    out
+}

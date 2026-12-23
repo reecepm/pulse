@@ -1,0 +1,339 @@
+namespace pulse
+
+pub struct OpenAI {
+    pub model: str
+    pub key: str
+    /// Marks the messages it wrote. Change it with `base_url`, because hosts cannot read each
+    /// other's reasoning.
+    pub host: str = "openai"
+    pub base_url: str = "https://api.openai.com/v1"
+    pub max_tokens: Option<u64> = .None
+    pub effort: Option<Effort> = .None
+    /// Without it reasoning arrives with no text.
+    pub show_reasoning: bool = false
+    /// Turn it off for a model that does not reason, such as gpt-4o, which refuses a request that
+    /// asks for reasoning.
+    pub reasons: bool = true
+    /// Each as its JSON definition, such as `pulse.openai.web_search()`.
+    pub hosted: Vec<str> = []
+    /// A JSON object. Its members replace those that Pulse sends.
+    pub extra: str = ""
+    /// Each replaces the header of the same name that Pulse sends.
+    pub headers: Vec<(str, str)> = []
+}
+
+pub fn openai(model: str, key: str) -> OpenAI { OpenAI { model: model.clone(), key: key.clone() } }
+
+pub fn xai(model: str, key: str) -> OpenAI {
+    OpenAI { host: "xai", base_url: "https://api.x.ai/v1", ..openai(model, key) }
+}
+
+pub fn pulse.openai.web_search() -> str { r#"{"type":"web_search"}"# }
+
+pub fn pulse.openai.code_interpreter() -> str { r#"{"type":"code_interpreter","container":{"type":"auto"}}"# }
+
+/// The program can call the tools with `from_hosted_code`, and nothing else.
+pub fn pulse.openai.programs() -> str { r#"{"type":"programmatic_tool_calling"}"# }
+
+/// OpenAI calls the server at `url`, which must be on the public web. Nobody is asked before a
+/// call.
+pub fn pulse.openai.mcp(label: str, url: str) -> str {
+    "{\"type\":\"mcp\",\"server_label\":${std.json.encode(label)},\"server_url\":${std.json.encode(url)},\"require_approval\":\"never\"}"
+}
+
+impl Provider for OpenAI {
+    fn name(p: Self) -> str { p.host.clone() }
+
+    fn request(p: Self, r: Request) -> http.ClientRequest fails { Failure } {
+        let body = try { openai_body(p, r)? } catch { std.json.Bad { expected, .. } => fail unwritable(expected), _ => ? }
+        with_headers(signed_post("${p.base_url}/responses", "authorization", if p.key.len() > 0 { "Bearer ${p.key}" } else { "" }, body)?, p.headers)?
+    }
+
+    fn read(_p: Self, data: [u8], mut reply: Draft) fails { Failure } {
+        try { openai_event(data, mut reply)? } catch { std.json.Bad { expected, .. } => fail broken("expected $expected"), _ => ? }
+    }
+
+    fn refused(p: Self, status: u16, headers: http.ClientHeaders, body: [u8]) -> Failure { copied_refusal(p.host, status, headers, body) }
+}
+
+priv fn effort_name(e: Effort) -> str {
+    match e { .Low => "low", .Medium => "medium", .High => "high", .XHigh => "xhigh", .Max => "max" }
+}
+
+priv fn openai_body(p: OpenAI, r: Request) -> str fails { std.json.Bad, Failure } {
+    let w = std.json.Writer.with_capacity(4096)
+    w.begin_object()
+    w.field_str("model", p.model)
+    w.field_bool("stream", true)
+    w.field_bool("store", false)
+    if p.max_tokens is .Some(n) { w.field_u64("max_output_tokens", n) }
+    if p.reasons {
+        w.key("include")
+        w.raw("[\"reasoning.encrypted_content\"]")?
+        if p.effort is .Some(_) || p.show_reasoning {
+            w.key("reasoning")
+            w.begin_object()
+            if p.effort is .Some(e) { w.field_str("effort", effort_name(e)) }
+            if p.show_reasoning { w.field_str("summary", "auto") }
+            w.end_object()
+        }
+    }
+    if r.output.len() > 0 {
+        w.key("text")
+        w.begin_object()
+        w.key("format")
+        w.begin_object()
+        w.field_str("type", "json_schema")
+        w.field_str("name", "answer")
+        w.field_bool("strict", can_be_strict(std.json.Cursor.new(r.output))?)
+        w.field_raw("schema", r.output)?
+        w.end_object()
+        w.end_object()
+    }
+    if r.tools.len() + p.hosted.len() > 0 {
+        w.key("tools")
+        w.begin_array()
+        for t in r.tools {
+            w.begin_object()
+            w.field_str("type", "function")
+            w.field_str("name", t.name)
+            w.field_str("description", t.description)
+            w.field_bool("strict", can_be_strict(std.json.Cursor.new(t.input_schema))?)
+            w.field_raw("parameters", t.input_schema)?
+            if t.deferred { w.field_bool("defer_loading", true) }
+            if t.from_hosted_code { w.field_raw("allowed_callers", "[\"programmatic\"]")? }
+            w.end_object()
+        }
+        if r.tools.any({ t => t.deferred }) { w.raw("{\"type\":\"tool_search\"}")? }
+        put_hosted(mut w, p.hosted)?
+        w.end_array()
+        match r.choice {
+            .Auto => ()
+            .None => w.field_str("tool_choice", "none")
+            .Any => w.field_str("tool_choice", "required")
+            .Only { name } => w.field_raw("tool_choice", "{\"type\":\"function\",\"name\":${std.json.encode(name)}}")?
+        }
+    }
+    w.key("input")
+    w.begin_array()
+    if r.system.len() > 0 { openai_message(mut w, "system", r.system, "") }
+    for i in 0..r.messages.len() {
+        let m = r.messages[i]
+        if m.role is .User && m.parts.any({ x => x is .File { .. } }) {
+            w.begin_object()
+            w.field_str("role", "user")
+            w.key("content")
+            openai_content(mut w, m.parts)?
+            w.end_object()
+            continue
+        }
+        for part in m.parts {
+            openai_part(mut w, part, m.role, m.provider == p.host, if part is .Result { id, .. } { state_of(r.messages[0..i], id, p.host) } else { "" })?
+        }
+    }
+    w.end_array()
+    w.end_object()
+    overlaid(w.finish(), p.extra)?
+}
+
+priv fn openai_message(mut w: std.json.Writer, role: str, text: str, phase: str) {
+    w.begin_object()
+    w.field_str("role", role)
+    w.field_str("content", text)
+    if phase.len() > 0 { w.field_str("phase", phase) }
+    w.end_object()
+}
+
+priv fn openai_content(mut w: std.json.Writer, parts: [Part]) fails { Failure } {
+    w.begin_array()
+    for part in parts {
+        match part {
+            .Text { text, .. } => if text.len() > 0 {
+                w.begin_object()
+                w.field_str("type", "input_text")
+                w.field_str("text", text)
+                w.end_object()
+            }
+            .File { file } => openai_file(mut w, file)?
+            _ => ()
+        }
+    }
+    w.end_array()
+}
+
+priv fn openai_file(mut w: std.json.Writer, f: File) fails { Failure } {
+    let far = f.url.len() > 0
+    w.begin_object()
+    if f.media_type.starts_with("image/") {
+        w.field_str("type", "input_image")
+        w.field_str("image_url", if far { f.url } else { data_url(f) })
+    } else if f.media_type.starts_with("audio/") {
+        let known = f.media_type == "audio/wav" || f.media_type == "audio/mpeg" || f.media_type == "audio/mp4" || f.media_type == "audio/webm" || f.media_type == "audio/ogg"
+        if far || !known { fail cannot_send(f, "OpenAI", "audio as WAV, MP3, M4A, WebM or Ogg, and only as data") }
+        w.field_str("type", "input_audio")
+        w.field_str("audio_url", data_url(f))
+    } else {
+        w.field_str("type", "input_file")
+        if far { w.field_str("file_url", f.url) } else {
+            w.field_str("filename", if f.name.len() > 0 { f.name } else if f.media_type == "application/pdf" { "document.pdf" } else { "document" })
+            w.field_str("file_data", data_url(f))
+        }
+    }
+    w.end_object()
+}
+
+priv fn state_of(before: [Message], want: str, host: str) -> str {
+    let i = before.len()
+    while i > 0 {
+        i -= 1
+        if before[i].provider != host { continue }
+        for p in before[i].parts { if p is .Call { id, state, .. } && id == want { return state.clone() } }
+    }
+    ""
+}
+
+/// An item with an `id` must come with the very reasoning that led to it, so none goes back with
+/// its `id`.
+priv fn openai_part(mut w: std.json.Writer, part: Part, role: Role, ours: bool, asked: str) fails { std.json.Bad, Failure } {
+    match part {
+        .File { .. } => ()
+        .Text { text, state, .. } => if text.len() > 0 || !(role is .Assistant) { openai_message(mut w, match role { .Assistant => "assistant", .System => "developer", _ => "user" }, text, if ours { state } else { "" }) }
+        .Reasoning { text, state } => if ours && state.len() > 0 {
+            w.begin_object()
+            w.field_str("type", "reasoning")
+            w.field_str("encrypted_content", state)
+            w.key("summary")
+            w.begin_array()
+            if text.len() > 0 {
+                w.begin_object()
+                w.field_str("type", "summary_text")
+                w.field_str("text", text)
+                w.end_object()
+            }
+            w.end_array()
+            w.end_object()
+        }
+        .Call { id, name, input, state } => {
+            w.begin_object()
+            w.field_str("type", "function_call")
+            w.field_str("call_id", id)
+            w.field_str("name", name)
+            w.field_str("arguments", call_input(input))
+            if ours { put_extra(mut w, state)? }
+            w.end_object()
+        }
+        .Result { id, output, failed, files, .. } => {
+            w.begin_object()
+            w.field_str("type", "function_call_output")
+            w.field_str("call_id", id)
+            if files.len() == 0 { w.field_str("output", result_text(output, failed)) } else {
+                let parts: Vec<Part> = [.Text { text: result_text(output, failed) }]
+                for f in files { parts.push(.File { file: f.clone() }) }
+                w.key("output")
+                openai_content(mut w, parts)?
+            }
+            put_extra(mut w, asked)?
+            w.end_object()
+        }
+        .Raw(json) => if ours { w.raw(json)? }
+    }
+}
+
+priv fn openai_event(data: [u8], mut reply: Draft) fails { std.json.Bad, Failure } {
+    let c = std.json.Cursor.new(data)
+    let kind = c.field("type")?.as_str()?
+    match kind {
+        "response.output_text.delta" | "response.function_call_arguments.delta" | "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" | "response.refusal.delta" =>
+            reply.add(c.field("output_index")?.as_u64()?, c.field("delta")?.as_str()?)?
+        "response.reasoning_summary_part.added" => if c.u64_or("summary_index", 0)? > 0 { reply.add(c.field("output_index")?.as_u64()?, "\n\n")? }
+        "response.output_item.added" => openai_open(c.field("item")?, c.field("output_index")?.as_u64()?, mut reply)?
+        "response.output_item.done" => openai_close(c.field("item")?, c.field("output_index")?.as_u64()?, mut reply)?
+        "response.completed" | "response.incomplete" => {
+            let r = c.field("response")?
+            openai_usage(r, mut reply.usage)?
+            let cut = if r.opt_field("incomplete_details")? is .Some(d) { d.str_or("reason", "")? } else { "" }
+            reply.end(match cut {
+                "" => if reply.has_calls() { .ToolCalls } else { reply.stop ?? .Stop }
+                "max_output_tokens" => .Length
+                "content_filter" => .Refusal
+                _ => .Other
+            })
+        }
+        "response.failed" => {
+            let r = c.field("response")?
+            openai_usage(r, mut reply.usage)?
+            fail copied_error(r, 0)?
+        }
+        "error" => fail copied_error(c, 0)?
+        _ => ()
+    }
+}
+
+priv fn openai_open(item: std.json.Cursor, index: u64, mut reply: Draft) fails { std.json.Bad } {
+    match item.field("type")?.as_str()? {
+        "message" => reply.open_text(index)
+        "reasoning" => reply.open_reasoning(index)
+        "function_call" => reply.open_call(index, item.str_or("call_id", "")?, item.field("name")?.as_str()?)
+        _ => ()
+    }
+}
+
+/// Some hosts send only the finished item and no pieces.
+priv fn openai_close(item: std.json.Cursor, index: u64, mut reply: Draft) fails { std.json.Bad, Failure } {
+    let kind = item.field("type")?.as_str()?
+    if !reply.has(index) { openai_open(item, index, mut reply)? }
+    match kind {
+        "message" => {
+            reply.add_if_empty(index, joined(item, "content")?)?
+            reply.add_state(index, item.str_or("phase", "")?)?
+            if item.opt_field("content")? is .Some(list) {
+                while list.next_elem()? is .Some(piece) {
+                    if piece.opt_str("refusal")? is .Some(why) {
+                        reply.stop = .Some(.Refusal)
+                        reply.why.push(why)
+                    }
+                    let .Some(notes) = piece.opt_field("annotations")? else { continue }
+                    while notes.next_elem()? is .Some(n) {
+                        reply.cite(index, Source { url: n.opt_str("url")? ?? "", title: n.opt_str("title")? ?? n.opt_str("filename")? ?? "" })?
+                    }
+                }
+            }
+        }
+        "reasoning" => {
+            reply.add_if_empty(index, joined(item, "summary")?)?
+            reply.add_state(index, item.str_or("encrypted_content", "")?)?
+        }
+        "function_call" => {
+            reply.add_if_empty(index, item.str_or("arguments", "")?)?
+            let more = std.json.Writer.new()
+            more.begin_object()
+            for name in ["namespace", "caller"] {
+                if item.opt_field(name)? is .Some(v) { more.field_raw(name, std.text.from_utf8_lossy(v.raw()?))? }
+            }
+            more.end_object()
+            let state = more.finish()
+            if state != "{}" { reply.set_state(index, state)? }
+        }
+        _ => reply.raw(index, std.text.from_utf8_lossy(item.raw()?))
+    }
+    reply.close(index)?
+}
+
+priv fn joined(c: std.json.Cursor, name: str) -> str fails { std.json.Bad } {
+    let out: str = ""
+    if c.opt_field(name)? is .Some(list) {
+        while list.next_elem()? is .Some(piece) { out.push(piece.str_or("text", piece.str_or("refusal", "")?)?) }
+    }
+    out
+}
+
+priv fn openai_usage(r: std.json.Cursor, mut out: Usage) fails { std.json.Bad } {
+    let .Some(u) = r.opt_field("usage")? else { return }
+    out.input = u.u64_or("input_tokens", 0)?
+    out.output = u.u64_or("output_tokens", 0)?
+    if u.opt_field("input_tokens_details")? is .Some(d) {
+        out.cache_read = d.u64_or("cached_tokens", 0)?
+        out.cache_write = d.u64_or("cache_write_tokens", 0)?
+    }
+    if u.opt_field("output_tokens_details")? is .Some(d) { out.reasoning = d.u64_or("reasoning_tokens", 0)? }
+}

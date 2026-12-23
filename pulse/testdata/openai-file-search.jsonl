@@ -1,0 +1,16 @@
+{"type":"response.created","sequence_number":0,"response":{"id":"resp_07test","object":"response","status":"in_progress","model":"gpt-6.3-astra"}}
+{"type":"response.in_progress","sequence_number":1,"response":{"id":"resp_07test","object":"response","status":"in_progress","model":"gpt-6.3-astra"}}
+{"type":"response.output_item.added","sequence_number":2,"output_index":0,"item":{"id":"fs_07test","type":"file_search_call","queries":["return period"],"status":"in_progress","results":null}}
+{"type":"response.file_search_call.in_progress","sequence_number":3,"item_id":"fs_07test","output_index":0}
+{"type":"response.file_search_call.searching","sequence_number":4,"item_id":"fs_07test","output_index":0}
+{"type":"response.file_search_call.completed","sequence_number":5,"item_id":"fs_07test","output_index":0}
+{"type":"response.output_item.done","sequence_number":6,"output_index":0,"item":{"id":"fs_07test","type":"file_search_call","queries":["return period"],"status":"completed","results":null}}
+{"type":"response.output_item.added","sequence_number":7,"output_index":1,"item":{"id":"msg_07test","type":"message","role":"assistant","status":"in_progress","content":[]}}
+{"type":"response.content_part.added","sequence_number":8,"item_id":"msg_07test","output_index":1,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}
+{"type":"response.output_text.delta","sequence_number":9,"item_id":"msg_07test","output_index":1,"content_index":0,"delta":"Returns are open "}
+{"type":"response.output_text.delta","sequence_number":10,"item_id":"msg_07test","output_index":1,"content_index":0,"delta":"for 40 days."}
+{"type":"response.output_text.annotation.added","sequence_number":11,"item_id":"msg_07test","output_index":1,"content_index":0,"annotation_index":0,"annotation":{"type":"file_citation","index":28,"file_id":"file-07test","filename":"returns.pdf"}}
+{"type":"response.output_text.done","sequence_number":12,"item_id":"msg_07test","output_index":1,"content_index":0,"text":"Returns are open for 40 days."}
+{"type":"response.content_part.done","sequence_number":13,"item_id":"msg_07test","output_index":1,"content_index":0,"part":{"type":"output_text","text":"Returns are open for 40 days.","annotations":[{"type":"file_citation","index":28,"file_id":"file-07test","filename":"returns.pdf"}]}}
+{"type":"response.output_item.done","sequence_number":14,"output_index":1,"item":{"id":"msg_07test","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Returns are open for 40 days.","annotations":[{"type":"file_citation","index":28,"file_id":"file-07test","filename":"returns.pdf"}]}]}}
+{"type":"response.completed","sequence_number":15,"response":{"id":"resp_07test","object":"response","status":"completed","model":"gpt-6.3-astra","usage":{"input_tokens":205,"input_tokens_details":{"cached_tokens":0},"output_tokens":17,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":222}}}

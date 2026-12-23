@@ -1,0 +1,112 @@
+namespace pulse
+
+/// The reply has `finish: .Waiting` when a call waits for a person or for the app. Store the chat,
+/// settle what `Chat.asking` lists, and call this again.
+///
+/// `chat` is whole when this returns or fails, so the run can be tried again as it is. Cancelling
+/// the surrounding `std.tasks` scope closes the connection, starts no further call, and fails the run.
+pub fn run<T: Tools, R: ToolOutput, M: Provider>(agent: Agent<M>, mut chat: Chat, on_event: Event -> (), on_call: (T, ToolCall) -> Result<R, ToolError>) -> Reply
+    needs { http.Client, std.sys.Clock } fails { Failure }
+{
+    run_checked(agent, mut chat, on_event, { (_: T) -> Verdict => .Go }, on_call)?
+}
+
+pub fn run_checked<T: Tools, R: ToolOutput, M: Provider>(agent: Agent<M>, mut chat: Chat, on_event: Event -> (), on_check: T -> Verdict, on_call: (T, ToolCall) -> Result<R, ToolError>) -> Reply
+    needs { http.Client, std.sys.Clock } fails { Failure }
+{
+    let r = Run.new<T>()
+    loop {
+        match r.advance(agent, mut chat, on_event)? {
+            .Over(reply) => break reply
+            .Calls(calls) => for call in chat.review(calls, on_check) { r.answer(mut chat, call, on_event, on_call) }
+        }
+    }
+}
+
+pub enum Turn {
+    /// Settle each of these with `Run.answer`, then advance again.
+    Calls(Vec<ToolCall>)
+    /// The model is done, or a call waits: see `Reply.finish`.
+    Over(Reply)
+}
+
+pub fn Run.advance<T: Tools, M: Provider>(mut r: Run<T>, agent: Agent<M>, mut chat: Chat, on_event: Event -> ()) -> Turn needs { http.Client, std.sys.Clock } fails { Failure } {
+    if r.seed == 0 { r.seed = std.sys.Clock.now() }
+    loop {
+        match run_on(mut r, agent, mut chat, on_event)? {
+            .Send(request) => r.send(agent, request, on_event)
+            .Sleep(ms) => std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+            .Calls(calls) => break .Calls(calls)
+            .Over(reply) => break .Over(reply)
+        }
+    }
+}
+
+/// Does nothing when the call must not run any more: a tool before it asked something or ended the
+/// run, or the run was cancelled.
+pub fn Run.answer<T: Tools, R: ToolOutput>(mut r: Run<T>, mut chat: Chat, call: ToolCall, on_event: Event -> (), on_call: (T, ToolCall) -> Result<R, ToolError>) {
+    if !may_answer(r, chat) { return }
+    answer_call(mut chat, call, on_call)
+    while run_news(mut r, chat) is .Some(e) { on_event(e) }
+}
+
+/// For calls that belong to no `Run`, such as those of `pulse.talk`.
+pub fn answer_call<T: Tools, R: ToolOutput>(mut chat: Chat, call: ToolCall, on_call: (T, ToolCall) -> Result<R, ToolError>) {
+    let wanted = try call.decode<T>()
+    match wanted {
+        .Ok(w) => record(mut chat, call, on_call(w, call))
+        .Err(e) => chat.refuse(call.id, e.reason)
+    }
+}
+
+priv enum Need { Send(http.ClientRequest), Sleep(u64), Calls(Vec<ToolCall>), Over(Reply) }
+
+priv fn run_on<T: Tools, M: Provider>(mut r: Run<T>, agent: Agent<M>, mut chat: Chat, on_event: Event -> ()) -> Need fails { Failure } {
+    loop {
+        match r.next(agent, mut chat)? {
+            .Emit(e) => on_event(e)
+            .Read => ()
+            .Send(request) => break .Send(request)
+            .Wait(ms) => break .Sleep(ms)
+            .Tools(calls) => break .Calls(calls)
+            .Done(reply) => break .Over(reply)
+        }
+    }
+}
+
+pub fn Run.send<T: Tools, M: Provider>(mut r: Run<T>, agent: Agent<M>, request: http.ClientRequest, on_event: Event -> ()) needs { http.Client } {
+    let opened = try open_reply(mut r, request)
+    let .Ok(body) = move opened else { return }
+    defer http.Client.close_body_quiet(move body)
+    let more = true
+    while more {
+        more = read_some(mut r, agent, mut body)
+        while r.pop() is .Some(e) { on_event(e) }
+    }
+}
+
+priv struct NotOpened {}
+
+priv fn open_reply<T: Tools>(mut r: Run<T>, request: http.ClientRequest) -> http.BodyHandle needs { http.Client } fails { NotOpened } {
+    let sent = try http.Client.open(request)
+    match move sent {
+        .Ok(o) => {
+            let (status, headers, body) = http.OpenedResponse.into_parts(move o)
+            r.began(status, headers)
+            move body
+        }
+        .Err(e) => { r.lost(e); fail NotOpened {} }
+    }
+}
+
+priv fn read_some<T: Tools, M: Provider>(mut r: Run<T>, agent: Agent<M>, mut body: http.BodyHandle) -> bool needs { http.Client } {
+    let got = try http.Client.read_body(mut body, http.CLIENT_READ_CHUNK_BYTES)
+    match got {
+        .Ok(chunk) => {
+            r.feed(agent, chunk.data)
+            if chunk.done { r.ended(agent) }
+            !chunk.done && !(r.trouble is .Some(_))
+        }
+        .Err(e) => { r.lost(e); false }
+    }
+}

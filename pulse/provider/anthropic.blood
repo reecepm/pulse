@@ -1,0 +1,314 @@
+namespace pulse
+
+@derive(Copy, Eq, Show)
+pub enum Effort { Low, Medium, High, XHigh, Max }
+
+@derive(Eq, Show)
+pub enum Fallback {
+    /// The reply ends with `Finish.Refusal`.
+    Off
+    /// Another Claude model answers, chosen by Anthropic for the kind of refusal. Some kinds have
+    /// none, and so has Haiku 5.5.
+    Auto
+    /// The first of these models that accepts answers. Anthropic limits which it takes.
+    Models(Vec<str>)
+}
+
+pub struct Anthropic {
+    pub model: str
+    pub key: str
+    pub base_url: str = "https://api.anthropic.com"
+    pub max_tokens: u64 = 64000
+    pub effort: Option<Effort> = .None
+    /// Without it reasoning arrives with no text.
+    pub show_reasoning: bool = false
+    pub cache: bool = true
+    pub fallback: Fallback = .Off
+    /// Each as its JSON definition, such as `pulse.anthropic.web_search()`.
+    pub hosted: Vec<str> = []
+    /// For models before Opus 4.8, which take `Chat.system` only inside a message of the user.
+    pub inline_system: bool = false
+    /// Each replaces the header of the same name that Pulse sends.
+    pub headers: Vec<(str, str)> = []
+    /// A JSON object. Its members replace those that Pulse sends.
+    pub extra: str = ""
+}
+
+pub fn anthropic(model: str, key: str) -> Anthropic {
+    Anthropic { model: model.clone(), key: key.clone() }
+}
+
+pub fn pulse.anthropic.web_search() -> str { r#"{"type":"web_search_20260318","name":"web_search"}"# }
+
+/// Only pages whose address is in the conversation.
+pub fn pulse.anthropic.web_fetch() -> str { r#"{"type":"web_fetch_20260318","name":"web_fetch"}"# }
+
+/// Tools with `from_hosted_code` can be called from it.
+pub fn pulse.anthropic.code_execution() -> str { r#"{"type":"code_execution_20260120","name":"code_execution"}"# }
+
+impl Provider for Anthropic {
+    fn name(_p: Self) -> str { "anthropic" }
+
+    fn request(p: Self, r: Request) -> http.ClientRequest fails { Failure } {
+        let body = try { anthropic_body(p, r)? } catch { std.json.Bad { expected, .. } => fail unwritable(expected), _ => ? }
+        let post = signed_post("${p.base_url}/v1/messages", "x-api-key", p.key, body)?
+        try {
+            post = post.with_header("anthropic-version", "2026-10-21")?
+            for (name, value) in p.headers { post = post.with_header(name, value)? }
+            if !(p.fallback is .Off) || r.messages.any({ m => handed_over(m) }) {
+                let own = post.headers.get("anthropic-beta") ?? ""
+                if !own.contains("server-side-fallback-") {
+                    post = post.with_header("anthropic-beta", if own.len() > 0 { "$own,$FALLBACK_BETA" } else { FALLBACK_BETA })?
+                }
+            }
+            post
+        } catch { _ => fail Failure { kind: .Rejected, message: "One of `headers` cannot be sent." } }
+    }
+
+    fn read(_p: Self, data: [u8], mut reply: Draft) fails { Failure } {
+        try { anthropic_event(data, mut reply)? } catch {
+            std.json.Bad { expected, .. } => fail broken("expected $expected")
+            _ => ?
+        }
+    }
+
+    fn refused(_p: Self, status: u16, headers: http.ClientHeaders, body: [u8]) -> Failure { copied_refusal("Anthropic", status, headers, body) }
+}
+
+priv const FALLBACK_BETA: str = "server-side-fallback-2026-07-01"
+
+/// The API takes the block that marks it only with the beta header, also when the request asks for
+/// no fallback.
+priv fn handed_over(m: Message) -> bool { m.provider == "anthropic" && m.parts.any({ p => p is .Raw(json) && text_member(json, "type") == "fallback" }) }
+
+priv fn text_member(json: str, name: str) -> str {
+    try { std.json.Cursor.new(json).str_or(name, "")? } catch { std.json.Bad { .. } => "" }
+}
+
+priv fn anthropic_body(p: Anthropic, r: Request) -> str fails { std.json.Bad, Failure } {
+    let w = std.json.Writer.with_capacity(4096)
+    w.begin_object()
+    w.field_str("model", p.model)
+    w.field_u64("max_tokens", p.max_tokens)
+    w.field_bool("stream", true)
+    if p.cache {
+        w.key("cache_control")
+        w.raw("{\"type\":\"ephemeral\"}")?
+    }
+    if p.show_reasoning {
+        w.key("thinking")
+        w.raw("{\"type\":\"adaptive\",\"display\":\"summarized\"}")?
+    }
+    match p.fallback {
+        .Off => ()
+        .Auto => w.field_str("fallbacks", "default")
+        .Models(names) => {
+            w.key("fallbacks")
+            w.begin_array()
+            for name in names {
+                w.begin_object()
+                w.field_str("model", name)
+                w.end_object()
+            }
+            w.end_array()
+        }
+    }
+    if p.effort is .Some(_) || r.output.len() > 0 {
+        w.key("output_config")
+        w.begin_object()
+        if p.effort is .Some(e) {
+            w.field_str("effort", effort_name(e))
+        }
+        if r.output.len() > 0 {
+            w.key("format")
+            w.begin_object()
+            w.field_str("type", "json_schema")
+            w.field_raw("schema", r.output)?
+            w.end_object()
+        }
+        w.end_object()
+    }
+    if r.system.len() > 0 { w.field_str("system", r.system) }
+    if r.tools.len() + p.hosted.len() > 0 {
+        w.key("tools")
+        w.begin_array()
+        for t in r.tools {
+            w.begin_object()
+            w.field_str("name", t.name)
+            w.field_str("description", t.description)
+            w.field_bool("eager_input_streaming", true)
+            w.field_raw("input_schema", t.input_schema)?
+            if t.deferred { w.field_bool("defer_loading", true) }
+            if t.from_hosted_code { w.field_raw("allowed_callers", "[\"code_execution_20260120\"]")? }
+            w.end_object()
+        }
+        if r.tools.any({ t => t.deferred }) { w.raw("{\"type\":\"tool_search_tool_regex_20251119\",\"name\":\"tool_search_tool_regex\"}")? }
+        put_hosted(mut w, p.hosted)?
+        w.end_array()
+        match r.choice {
+            .Auto => ()
+            .None => w.field_raw("tool_choice", "{\"type\":\"none\"}")?
+            .Any => w.field_raw("tool_choice", "{\"type\":\"any\"}")?
+            .Only { name } => w.field_raw("tool_choice", "{\"type\":\"tool\",\"name\":${std.json.encode(name)}}")?
+        }
+    }
+    let changed = last_change(r.messages, terms_of(r.system, r.tools))
+    let some: Vec<Message> = if changed > 0 { without_thoughts(r.messages, changed) } else if r.messages.any({ m => says_nothing(m) }) { r.messages.to_vec() } else { [] }
+    some.retain({ m => !says_nothing(m) })
+    let messages: [Message] = if some.len() > 0 { some } else { r.messages }
+    let container = container_of(messages)?
+    if container.len() > 0 { w.field_str("container", container) }
+    w.key("messages")
+    w.begin_array()
+    for i in 0..messages.len() {
+        let m = messages[i]
+        let inline = m.role is .System && (p.inline_system || !takes_system(messages, i))
+        w.begin_object()
+        w.field_str("role", match m.role { .Assistant => "assistant", .System => if inline { "user" } else { "system" }, _ => "user" })
+        w.key("content")
+        w.begin_array()
+        for part in m.parts {
+            if inline && part is .Text { text, .. } {
+                anthropic_part(mut w, .Text { text: reminder(text) }, false)?
+            } else {
+                anthropic_part(mut w, part, m.provider == "anthropic")?
+            }
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    if p.extra.len() > 0 { overlaid(w.finish(), p.extra)? } else { w.finish() }
+}
+
+/// The API refuses reasoning that was written with another system prompt or other tools.
+priv fn last_change(all: [Message], now: str) -> u64 {
+    let i = all.len()
+    while i > 0 {
+        let m = all[i - 1]
+        if m.provider == "anthropic" && m.prompt_hash != "" && m.prompt_hash != now { return i }
+        i -= 1
+    }
+    0
+}
+
+priv fn without_thoughts(all: [Message], end: u64) -> Vec<Message> {
+    let out: Vec<Message> = []
+    for i in 0..all.len() {
+        let m = all[i].clone()
+        if i < end && m.provider == "anthropic" { m.parts.retain({ p => !is_thought(p) }) }
+        out.push(m)
+    }
+    out
+}
+
+/// The API refuses a message without content.
+priv fn says_nothing(m: Message) -> bool {
+    let ours = m.provider == "anthropic"
+    m.role is .Assistant && !m.parts.any({ p => match p {
+        .Reasoning { .. } => ours
+        .Raw(json) => ours && !is_container(json)
+        .Text { text, .. } => text.len() > 0
+        _ => true
+    } })
+}
+
+priv fn is_container(json: str) -> bool { json.starts_with("{\"pulse_container\"") }
+
+/// The API takes one only right after a message of the user or a tool result, and before a reply or
+/// at the end.
+priv fn takes_system(all: [Message], i: u64) -> bool {
+    if i == 0 || all[i - 1].role is .Assistant | .System { return false }
+    i + 1 == all.len() || all[i + 1].role is .Assistant
+}
+
+/// The results of code can only go back to the sandbox that they came from.
+priv fn container_of(all: [Message]) -> str fails { std.json.Bad } {
+    let i = all.len()
+    while i > 0 {
+        i -= 1
+        if all[i].role is .User { break }
+        if all[i].provider != "anthropic" { continue }
+        for p in all[i].parts {
+            if p is .Raw(json) && is_container(json) { return std.json.Cursor.new(json).field("pulse_container")?.as_str()? }
+        }
+    }
+    ""
+}
+
+priv fn anthropic_file(mut w: std.json.Writer, f: File) fails { Failure } {
+    let image = f.media_type.starts_with("image/")
+    let text = f.media_type.starts_with("text/")
+    if !image && !text && f.media_type != "application/pdf" { fail cannot_send(f, "Claude", "images, PDF and text") }
+    w.begin_object()
+    w.field_str("type", if image { "image" } else { "document" })
+    w.key("source")
+    w.begin_object()
+    if f.url.len() > 0 {
+        w.field_str("type", "url")
+        w.field_str("url", f.url)
+    } else if text {
+        w.field_str("type", "text")
+        w.field_str("media_type", "text/plain")
+        w.field_str("data", file_text(f))
+    } else {
+        w.field_str("type", "base64")
+        w.field_str("media_type", f.media_type)
+        w.field_str("data", f.data)
+    }
+    w.end_object()
+    if !image && f.name.len() > 0 { w.field_str("title", f.name) }
+    w.end_object()
+}
+
+priv fn anthropic_part(mut w: std.json.Writer, part: Part, ours: bool) fails { std.json.Bad, Failure } {
+    match part {
+        .File { file } => anthropic_file(mut w, file)?
+        .Text { text, state, .. } => if text.len() > 0 {
+            w.begin_object()
+            w.field_str("type", "text")
+            w.field_str("text", text)
+            if ours && state.len() > 0 { w.field_raw("citations", "[$state]")? }
+            w.end_object()
+        }
+        .Reasoning { text, state } => if ours {
+            w.begin_object()
+            w.field_str("type", "thinking")
+            w.field_str("thinking", text)
+            w.field_str("signature", state)
+            w.end_object()
+        }
+        .Call { id, name, input, state } => {
+            w.begin_object()
+            w.field_str("type", "tool_use")
+            w.field_str("id", anthropic_id(id))
+            w.field_str("name", name)
+            w.field_raw("input", call_input(input))?
+            if ours && state.len() > 0 { w.field_raw("caller", state)? }
+            w.end_object()
+        }
+        .Result { id, output, failed, files, .. } => {
+            w.begin_object()
+            w.field_str("type", "tool_result")
+            w.field_str("tool_use_id", anthropic_id(id))
+            if files.len() == 0 { w.field_str("content", output) } else {
+                w.key("content")
+                w.begin_array()
+                if output.trim().len() > 0 { anthropic_part(mut w, .Text { text: output.clone() }, false)? }
+                for f in files { anthropic_file(mut w, f)? }
+                w.end_array()
+            }
+            if failed { w.field_bool("is_error", true) }
+            w.end_object()
+        }
+        .Raw(json) => if ours && !is_container(json) { w.raw(json)? }
+    }
+}
+
+/// Anthropic takes only letters, digits, `_` and `-` in an id, and some models elsewhere write more.
+priv fn anthropic_id(id: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(id) { out.push_byte(if std.text.is_ascii_alnum(b) || b == '-' { b } else { '_' }) }
+    out.to_str() ?? ""
+}

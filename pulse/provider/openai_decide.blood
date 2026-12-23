@@ -1,0 +1,147 @@
+namespace pulse
+
+impl Decider for OpenAI {
+    fn request(p: Self, about: Subject, asks: [Ask]) -> http.ClientRequest fails { Failure } {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("model", p.model)
+        w.key("input")
+        w.begin_array()
+        try { openai_subject(mut w, about)? } catch { std.json.Bad { expected, .. } => fail unwritable(expected), _ => ? }
+        w.end_array()
+        openai_questions(mut w, asks)
+        with_headers(finished_post(move w, p.extra, "${p.base_url}/decisions", p.key)?, p.headers)?
+    }
+
+    fn read(_p: Self, body: [u8]) -> Answers fails { Failure } {
+        try { openai_answers(std.json.Cursor.new(body))? } catch { std.json.Bad { expected, .. } => fail broken("expected $expected"), _ => ? }
+    }
+
+    fn refused(p: Self, status: u16, headers: http.ClientHeaders, body: [u8]) -> Failure { copied_refusal(p.host, status, headers, body) }
+}
+
+priv fn openai_subject(mut w: std.json.Writer, about: Subject) fails { std.json.Bad, Failure } {
+    match about {
+        .Text(text) => openai_text_message(mut w, "user", "input_text", text)
+        .Data(json) => if holds_objects(json)? {
+            w.begin_object()
+            w.field_str("role", "user")
+            w.key("content")
+            w.begin_array()
+            w.begin_object()
+            w.field_str("type", "input_json")
+            w.field_raw("data", json)?
+            w.end_object()
+            w.end_array()
+            w.end_object()
+        } else { openai_text_message(mut w, "user", "input_text", json) }
+        .Talk(messages) => for m in messages {
+            if m.role is .User {
+                w.begin_object()
+                w.field_str("role", "user")
+                w.key("content")
+                openai_content(mut w, m.parts)?
+                w.end_object()
+                continue
+            }
+            for part in m.parts {
+                match part {
+                    .Text { text, .. } => if text.len() > 0 {
+                        if m.role is .System { openai_text_message(mut w, "developer", "input_text", text) } else { openai_text_message(mut w, "assistant", "output_text", text) }
+                    }
+                    .Call { .. } | .Result { .. } => openai_part(mut w, part, m.role, false, "")?
+                    _ => ()
+                }
+            }
+        }
+    }
+}
+
+priv fn openai_text_message(mut w: std.json.Writer, role: str, kind: str, text: str) {
+    w.begin_object()
+    w.field_str("role", role)
+    w.key("content")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", kind)
+    w.field_str("text", text)
+    w.end_object()
+    w.end_array()
+    w.end_object()
+}
+
+/// A decision takes no other JSON than an object or a list of objects.
+priv fn holds_objects(json: str) -> bool fails { std.json.Bad } {
+    let c = std.json.Cursor.new(json)
+    match c.kind()? {
+        .Object => true
+        .Array => {
+            let some = false
+            while c.next_elem()? is .Some(e) {
+                if !(e.kind()? is .Object) { return false }
+                some = true
+            }
+            some
+        }
+        _ => false
+    }
+}
+
+priv fn openai_questions(mut w: std.json.Writer, asks: [Ask]) {
+    w.key("questions")
+    w.begin_array()
+    for a in asks {
+        w.begin_object()
+        w.field_str("type", match a.kind { .Choice => "choice", .Score => "score", .Chance => "predicate" })
+        w.field_str("name", a.name)
+        w.field_str("instructions", a.about)
+        match a.kind {
+            .Chance => ()
+            .Choice => {
+                w.key("choices")
+                w.begin_array()
+                for o in a.options {
+                    w.begin_object()
+                    w.field_str("value", o.name)
+                    if o.about.len() > 0 { w.field_str("description", o.about) }
+                    w.end_object()
+                }
+                w.end_array()
+            }
+            .Score => {
+                w.key("levels")
+                w.begin_array()
+                for i in 0..a.options.len() {
+                    w.begin_object()
+                    w.field_str("label", "$i")
+                    w.field_str("description", if a.options[i].about.len() > 0 { a.options[i].about } else { a.options[i].name })
+                    w.end_object()
+                }
+                w.end_array()
+            }
+        }
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn openai_answers(c: std.json.Cursor) -> Answers fails { std.json.Bad, Failure } {
+    let out = Answers { answers: [], model: c.str_or("model", "")? }
+    if c.opt_field("usage")? is .Some(_) { openai_usage(c, mut out.usage)? }
+    let list = c.field("answers")?
+    while list.next_elem()? is .Some(a) {
+        let answer = RawAnswer { name: a.str_or("name", "")? }
+        match a.str_or("type", "")? {
+            "refusal" => answer.refused = true
+            "predicate" => answer.chances.push(Odds { value: "true", chance: a.field("probability")?.as_f64()? })
+            "choice" => answer.choice = a.field("choice")?.as_str()?
+            "score" => answer.score = a.field("score")?.as_f64()?
+            other => fail broken("an answer has the unknown type `$other`")
+        }
+        if a.opt_field("probabilities")? is .Some(odds) && odds.kind()? is .Array {
+            while odds.next_elem()? is .Some(x) { answer.chances.push(Odds { value: label(x, "value")?, chance: x.field("probability")?.as_f64()? }) }
+        }
+        out.answers.push(answer)
+    }
+    out
+}

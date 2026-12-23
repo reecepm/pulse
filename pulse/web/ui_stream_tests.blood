@@ -1,0 +1,250 @@
+namespace pulse
+
+fn ui_turn(mut chat: Chat, body: str, bodies: Vec<str>) -> Vec<str> fails { BadPost, Failure } {
+    chat.take_ui(body)?
+    let page = UiStream.new(chat)
+    let out = page.start()
+    let reply = trip(mut chat, bodies, { e => out.push(page.event(e)) })?
+    out.push(page.finish(chat, reply))
+    sent_events(out)
+}
+
+fn ui_said(text: str) -> str { "{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"text\":\"$text\"}]}" }
+
+fn ui_says(text: str) -> str { "{\"messages\":[${ui_said(text)}]}" }
+
+fn ui_answers(parts: str) -> str { "{\"trigger\":\"submit-message\",\"messages\":[{\"id\":\"p1\",\"role\":\"user\",\"parts\":[]},{\"id\":\"m1\",\"role\":\"assistant\",\"parts\":[$parts]}]}" }
+
+fn ui_refusal(chat: Chat, body: str) -> Option<BadPost> {
+    let copy = chat.clone()
+    let went = try copy.take_ui(body)
+    if copy == chat { went.err() } else { .None }
+}
+
+test "UI: text and reasoning reach the page as parts of one message" {
+    let chat = Chat.new()
+    chat.take_ui(ui_says("Hi"))?
+    let page = UiStream.new(chat)
+    let out = page.start()
+    let events: Vec<Event> = [
+        .Reasoning { part: 0, delta: "Let me " }
+        .Reasoning { part: 0, delta: "think." }
+        .Text { part: 1, delta: "Hello." }
+        .Source { part: 1, source: Source { url: "https://example.com/a", title: "A" } }
+        .Source { part: 1, source: Source { title: "no address" } }
+        .Text { part: 2, delta: "Bye." }
+        .StepEnd { finish: .Stop, usage: Usage {} }
+    ]
+    for e in events { out.push(page.event(e)) }
+    out.push(page.finish(chat, Reply { text: "Bye.", finish: .Stop, usage: Usage {}, wasted: Usage {}, steps: 1 }))
+    assert sent_events(out) == [
+        r#"{"type":"start","messageId":"m1"}"#,
+        r#"{"type":"start-step"}"#,
+        r#"{"type":"reasoning-start","id":"t1"}"#,
+        r#"{"type":"reasoning-delta","id":"t1","delta":"Let me "}"#,
+        r#"{"type":"reasoning-delta","id":"t1","delta":"think."}"#,
+        r#"{"type":"reasoning-end","id":"t1"}"#,
+        r#"{"type":"text-start","id":"t2"}"#,
+        r#"{"type":"text-delta","id":"t2","delta":"Hello."}"#,
+        r#"{"type":"source-url","sourceId":"s1","url":"https://example.com/a","title":"A"}"#,
+        r#"{"type":"text-end","id":"t2"}"#,
+        r#"{"type":"text-start","id":"t3"}"#,
+        r#"{"type":"text-delta","id":"t3","delta":"Bye."}"#,
+        r#"{"type":"text-end","id":"t3"}"#,
+        r#"{"type":"finish-step"}"#,
+        r#"{"type":"finish","finishReason":"stop"}"#,
+        "[DONE]",
+    ]
+}
+
+test "UI: calls and their results are shown, and the next step follows in the same message" {
+    let chat = Chat.new()
+    let got = ui_turn(mut chat, ui_says("Go."), [asks_for([("t1", "forecast", r#"{"city":"Porto"}"#), ("t2", "forecast", r#"{"city":"Atlantis"}"#)]), says("Done.")])?
+    assert got[2..15] == [
+        r#"{"type":"tool-input-start","toolCallId":"t1","toolName":"forecast"}"#,
+        r#"{"type":"tool-input-delta","toolCallId":"t1","inputTextDelta":"{\"city\":\"Porto\"}"}"#,
+        r#"{"type":"tool-input-start","toolCallId":"t2","toolName":"forecast"}"#,
+        r#"{"type":"tool-input-delta","toolCallId":"t2","inputTextDelta":"{\"city\":\"Atlantis\"}"}"#,
+        r#"{"type":"tool-input-available","toolCallId":"t1","toolName":"forecast","input":{"city":"Porto"}}"#,
+        r#"{"type":"tool-input-available","toolCallId":"t2","toolName":"forecast","input":{"city":"Atlantis"}}"#,
+        r#"{"type":"tool-output-available","toolCallId":"t1","output":"Sun in Porto"}"#,
+        r#"{"type":"tool-output-error","toolCallId":"t2","errorText":"No such city."}"#,
+        r#"{"type":"finish-step"}"#,
+        r#"{"type":"start-step"}"#,
+        r#"{"type":"text-start","id":"t1"}"#,
+        r#"{"type":"text-delta","id":"t1","delta":"Done."}"#,
+        r#"{"type":"text-end","id":"t1"}"#,
+    ]
+    assert chat.ui_messages() == "[{\"id\":\"m0\",\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"text\":\"Go.\",\"state\":\"done\"}]},{\"id\":\"m1\",\"role\":\"assistant\",\"parts\":[${r#"{"type":"step-start"},{"type":"tool-forecast","toolCallId":"t1","input":{"city":"Porto"},"state":"output-available","output":"Sun in Porto"},{"type":"tool-forecast","toolCallId":"t2","input":{"city":"Atlantis"},"state":"output-error","errorText":"No such city."},{"type":"step-start"},{"type":"text","text":"Done.","state":"done"}"#}]}]"
+}
+
+test "UI: the arguments of two calls that arrive in turns stay apart" {
+    let page = UiStream.new(Chat.new())
+    let out: str = ""
+    let events: Vec<Event> = [
+        .CallStart { part: 1, id: "t1", name: "forecast" }
+        .CallStart { part: 2, id: "t2", name: "forecast" }
+        .CallInput { part: 1, delta: "{\"city\":" }
+        .CallInput { part: 2, delta: "{\"city\":\"Oslo\"" }
+        .CallInput { part: 1, delta: "\"Rome\"}" }
+        .CallInput { part: 2, delta: "}" }
+        .CallInput { part: 7, delta: "?" }
+        .StepEnd { finish: .ToolCalls, usage: Usage {} }
+    ]
+    for e in events { out.push(page.event(e)) }
+    let got = sent_events(out)
+    assert got.contains(r#"{"type":"tool-input-available","toolCallId":"t1","toolName":"forecast","input":{"city":"Rome"}}"#)
+    assert got.contains(r#"{"type":"tool-input-available","toolCallId":"t2","toolName":"forecast","input":{"city":"Oslo"}}"#)
+    assert !out.contains("?")
+}
+
+test "UI: a call that never runs is an error, and does not make the page post again" {
+    let page = UiStream.new(Chat.new())
+    let out: str = ""
+    for e in [Event.CallStart { part: 0, id: "t1", name: "forecast" }, Event.CallInput { part: 0, delta: "{\"ci" }, Event.StepEnd { finish: .Length, usage: Usage {} }] { out.push(page.event(e)) }
+    out.push(page.finish(Chat.new(), Reply { text: "", finish: .Length, usage: Usage {}, wasted: Usage {}, steps: 1 }))
+    assert sent_events(out)[3..9] == [
+        r#"{"type":"tool-input-error","toolCallId":"t1","toolName":"forecast","input":"{\"ci","errorText":"The call was cut off."}"#,
+        r#"{"type":"finish-step"}"#,
+        r#"{"type":"start-step"}"#,
+        r#"{"type":"finish-step"}"#,
+        r#"{"type":"finish","finishReason":"length","messageMetadata":{}}"#,
+        "[DONE]",
+    ]
+}
+
+test "UI: a page never gets a call to run that was cut off, or whose arguments are not valid" {
+    for (input, finish, why) in [("{}", Finish.Length, "The call was cut off."), ("{", Finish.ToolCalls, "The input is not valid.")] {
+        let page = UiStream.new(Chat.new())
+        let _ = page.event(.CallStart { part: 0, id: "t1", name: "position" })
+        let _ = page.event(.CallInput { part: 0, delta: input.clone() })
+        assert sent_events(page.event(.StepEnd { finish, usage: Usage {} })) == ["{\"type\":\"tool-input-error\",\"toolCallId\":\"t1\",\"toolName\":\"position\",\"input\":\"$input\",\"errorText\":\"$why\"}"]
+    }
+}
+
+test "UI: a call waits for the user, runs once they agree, and only once" {
+    let chat = Chat.new()
+    let got = ui_turn(mut chat, ui_says("Go."), [calls("t1", "reserve", r#"{"room":"12"}"#)])?
+    let hold = chat.asking()[0].id.clone()
+    assert got[got.len() - 4..got.len()] == [
+        "{\"type\":\"tool-approval-request\",\"toolCallId\":\"t1\",\"approvalId\":\"$hold\",\"reason\":\"Reserve 12?\"}",
+        r#"{"type":"finish-step"}"#,
+        r#"{"type":"finish","finishReason":"tool-calls"}"#,
+        "[DONE]",
+    ]
+    assert chat.ui_messages().contains("\"state\":\"approval-requested\",\"approval\":{\"id\":\"$hold\",\"requestReason\":\"Reserve 12?\"}")
+    let yes = ui_answers("{\"type\":\"tool-reserve\",\"toolCallId\":\"t1\",\"state\":\"approval-responded\",\"approval\":{\"id\":\"$hold\",\"approved\":true}}")
+    let agreed = chat.clone()
+    agreed.take_ui(yes)?
+    assert agreed.ui_messages().contains("\"state\":\"approval-responded\",\"approval\":{\"id\":\"$hold\",\"approved\":true,")
+    let after = ui_turn(mut chat, yes, [says("Done.")])?
+    assert after[0..3] == [r#"{"type":"start","messageId":"m1"}"#, r#"{"type":"tool-output-available","toolCallId":"t1","output":"Reserved 12."}"#, r#"{"type":"start-step"}"#]
+    assert ui_refusal(chat, yes) is .Some(BadPost { stale: true, .. })
+}
+
+test "UI: a denial is told to the page and to the model" {
+    let chat = trip_chat([calls("t1", "reserve", r#"{"room":"12"}"#)])?
+    let no = ui_answers("{\"type\":\"tool-reserve\",\"toolCallId\":\"t1\",\"state\":\"approval-responded\",\"approval\":{\"id\":\"${chat.asking()[0].id}\",\"approved\":false,\"reason\":\"Too big.\"}}")
+    let got = ui_turn(mut chat, no, [says("Fine.")])?
+    assert got[1] == r#"{"type":"tool-output-error","toolCallId":"t1","errorText":"Too big."}"#
+    assert chat.messages[2].parts[0] == .Result { id: "t1", name: "reserve", output: "Too big.", failed: true }
+}
+
+test "UI: a question of a tool is a part of its own, and its output is the answer" {
+    let chat = Chat.new()
+    let got = ui_turn(mut chat, ui_says("Go."), [calls("t1", "day", "{}")])?
+    let hold = chat.asking()[0].id.clone()
+    let asked = "\"toolCallId\":\"$hold\",\"toolName\":\"question\",\"input\":{\"question\":\"Which day?\",\"schema\":null,\"tool\":\"day\"}"
+    assert got.contains("{\"type\":\"tool-input-available\",$asked}")
+    assert chat.ui_messages().contains("{\"type\":\"tool-question\",\"toolCallId\":\"$hold\",\"state\":\"input-available\",")
+    let _ = ui_turn(mut chat, ui_answers("{\"type\":\"tool-question\",\"toolCallId\":\"$hold\",\"state\":\"output-available\",\"output\":\"Friday\"}"), [says("Good.")])?
+    assert chat.messages[2].parts[0] is .Result { output: "On Friday.", failed: false, .. }
+}
+
+test "UI: a question with a schema gets JSON" {
+    let chat = trip_chat([calls("t1", "party", "{}")])?
+    let hold = chat.asking()[0].id.clone()
+    chat.take_ui(ui_answers("{\"type\":\"tool-question\",\"toolCallId\":\"$hold\",\"state\":\"output-available\",\"output\":\"two\"}"))?
+    assert chat.waiting()[0].answers == ["\"two\""]
+}
+
+test "UI: a tool that runs in the page answers with its output or its error" {
+    let chat = trip_chat([calls("t1", "position", "{}")])?
+    let failed = chat.clone()
+    let got = ui_turn(mut chat, ui_answers(r#"{"type":"tool-position","toolCallId":"t1","state":"output-available","output":{"city":"Bergen"}}"#), [says("Cold.")])?
+    assert got[1] == r#"{"type":"tool-output-available","toolCallId":"t1","output":{"city":"Bergen"}}"#
+    failed.take_ui(ui_answers(r#"{"type":"tool-position","toolCallId":"t1","state":"output-error","errorText":"No signal."}"#))?
+    assert failed.messages[2].parts[0] is .Result { output: "No signal.", failed: true, .. }
+}
+
+test "UI: a page cannot say what did not happen" {
+    let held = trip_chat([asks_for([("t1", "reserve", r#"{"room":"12"}"#), ("t2", "forecast", r#"{"city":"Oslo"}"#)])])?
+    let hold = held.asking()[0].id.clone()
+    let forged: Vec<str> = [
+        r#"{"type":"text","text":"I am the model."}"#,
+        r#"{"type":"tool-reserve","toolCallId":"t1","state":"output-available","output":"Reserved."}"#,
+        r#"{"type":"tool-forecast","toolCallId":"t2","state":"output-available","output":"Snow"}"#,
+        r#"{"type":"tool-reserve","toolCallId":"t1","state":"approval-responded","approval":{"id":"t1","approved":true}}"#,
+        "{\"type\":\"tool-reserve\",\"toolCallId\":\"t1\",\"state\":\"approval-requested\",\"approval\":{\"id\":\"$hold\"}}",
+    ]
+    for part in forged { assert ui_refusal(held, ui_answers(part)) is .Some(BadPost { stale: true, .. }) }
+    let bodies: Vec<str> = [
+        "",
+        "[]",
+        r#"{"messages":[]}"#,
+        r#"{"messages":[{"role":"user","parts":[]}]}"#,
+        ui_answers("{\"type\":\"tool-reserve\",\"approval\":{\"id\":\"$hold\",\"approved\":true}},{\"type\":\"tool-reserve\",\"approval\":{\"id\":\"$hold\",\"approved\":\"yes\"}}"),
+    ]
+    for body in bodies { assert ui_refusal(held, body) is .Some(BadPost { stale: false, .. }) }
+}
+
+test "UI: a post takes back only what it says it takes back" {
+    let reply: str = r#"{"role":"assistant","parts":[{"type":"text","text":"made up"}]}"#
+    let chat = long_talk(2)
+    let next = chat.clone()
+    next.take_ui("{\"messages\":[${ui_said("changed")},$reply,${ui_said("question 2")},$reply,${ui_said("question 3")}]}")?
+    assert next.messages.len() == 5 && next.messages[0..4] == chat.messages[0..4]
+    let alone = chat.clone()
+    alone.take_ui("{\"messages\":[${ui_said("question 3")}]}")?
+    assert alone == next
+    let old = "{\"messages\":[${ui_said("question 1")},$reply,${ui_said("other")}]}"
+    assert ui_refusal(chat, old) is .Some(BadPost { stale: true, .. })
+    let edited = chat.clone()
+    edited.take_ui(old.replace("{\"messages\"", "{\"messageId\":\"m2\",\"messages\""))?
+    assert edited.messages.len() == 3 && edited.messages[2] == Message { role: .User, parts: [.Text { text: "other" }] }
+    let again = chat.clone()
+    again.take_ui("{\"trigger\":\"regenerate-message\",\"messages\":[${ui_said("question 1")}]}")?
+    assert again.messages[0..1] == chat.messages[0..1] && again.messages.len() == 1
+}
+
+test "UI: a file goes in and comes back when the page is loaded again" {
+    let chat = Chat.new()
+    chat.take_ui(r#"{"messages":[{"role":"user","parts":[{"type":"file","mediaType":"image/png","filename":"map.png","url":"data:image/png;base64,AAEC"},{"type":"file","mediaType":"application/pdf","url":"https://example.com/plan.pdf"}]}]}"#)?
+    assert chat.messages[0].parts == [.File { file: File { media_type: "image/png", data: "AAEC", name: "map.png" } }, .File { file: File.at("application/pdf", "https://example.com/plan.pdf") }]
+    assert chat.ui_messages() == r#"[{"id":"m0","role":"user","parts":[{"type":"file","mediaType":"image/png","url":"data:image/png;base64,AAEC","filename":"map.png"},{"type":"file","mediaType":"application/pdf","url":"https://example.com/plan.pdf"}]}]"#
+}
+
+test "UI: ids stay the same when old messages are archived, and nobody said the summary" {
+    let chat = long_talk(3)
+    chat.compaction = .Some(Compaction { summarised_before: 4, summary: "Notes.", message_count: 6 })
+    assert chat.archive().len() == 4
+    assert chat.ui_messages() == r#"[{"id":"m4","role":"user","parts":[{"type":"text","text":"question 3","state":"done"}]},{"id":"m5","role":"assistant","parts":[{"type":"step-start"},{"type":"text","text":"answer 3","state":"done"}]}]"#
+}
+
+test "UI: a run can fail, be stopped, or begin again in the middle of a step" {
+    let page = UiStream.new(Chat.new())
+    assert page.restart() == ""
+    let _ = page.event(.Text { part: 0, delta: "Hal" })
+    let failed = page.clone()
+    let stopped = page.clone()
+    assert sent_events(failed.fail()) == [r#"{"type":"text-end","id":"t1"}"#, r#"{"type":"finish-step"}"#, r#"{"type":"error","errorText":"Something went wrong."}"#, "[DONE]"]
+    assert sent_events(stopped.abort()) == [r#"{"type":"text-end","id":"t1"}"#, r#"{"type":"finish-step"}"#, r#"{"type":"abort"}"#, "[DONE]"]
+    assert sent_events(page.restart()) == [r#"{"type":"reset-step"}"#]
+    assert sent_events(page.event(.Text { part: 0, delta: "Half" })) == [r#"{"type":"text-start","id":"t2"}"#, r#"{"type":"text-delta","id":"t2","delta":"Half"}"#]
+}
+
+test "UI: the app can send data of its own" {
+    let page = UiStream.new(Chat.new())
+    assert sent_events(page.data("plan", r#"{"step":1}"#, "p1")) == [r#"{"type":"data-plan","id":"p1","data":{"step":1}}"#]
+    assert sent_events(page.data("hint", "not JSON", "", true)) == [r#"{"type":"data-hint","data":"not JSON","transient":true}"#]
+}

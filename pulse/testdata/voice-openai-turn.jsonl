@@ -1,0 +1,9 @@
+{"type":"input_audio_buffer.speech_started","audio_start_ms":120,"item_id":"item_user1"}
+{"type":"input_audio_buffer.speech_stopped","audio_end_ms":900,"item_id":"item_user1"}
+{"type":"conversation.item.added","item":{"id":"item_user1","type":"message","role":"user","content":[{"type":"input_audio"}]}}
+{"type":"response.created","response":{"id":"resp_test1","status":"in_progress"}}
+{"type":"response.output_audio_transcript.delta","response_id":"resp_test1","item_id":"item_model1","delta":"Good "}
+{"type":"response.output_audio.delta","response_id":"resp_test1","item_id":"item_model1","delta":"////////////////////////////////////////////////////////////////"}
+{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_user1","transcript":"Hello?"}
+{"type":"response.output_audio_transcript.delta","response_id":"resp_test1","item_id":"item_model1","delta":"morning."}
+{"type":"response.done","response":{"id":"resp_test1","status":"completed","status_details":null,"output":[],"usage":{"total_tokens":30,"input_tokens":21,"output_tokens":9,"input_token_details":{"cached_tokens":16}}}}

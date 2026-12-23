@@ -1,0 +1,29 @@
+namespace pulse
+
+test "a run stops for a sign-in and goes on after it, with the answers the call already had" {
+    provide { http.Client.Stub(mcp_stub([
+        mcp_turn("/mcp/1", 200, mcp_result(SHELF_TOOLS))?, mcp_turn("/mcp/2", 200, mcp_result(ASKS_DAY))?
+        mcp_turn("/mcp/3", 403, "", [("www-authenticate", "Bearer error=\"insufficient_scope\", scope=\"shelf:lend\"")])?
+        mcp_turn("/mcp/4", 200, mcp_result(ASKS_DAY))?, mcp_turn("/mcp/5", 200, mcp_said("Lent."))?
+        mcp_turn("/v1/messages/1", 200, calls("toolu_01test", "lend", "{}"))?, mcp_turn("/v1/messages/2", 200, says("Done."))?
+    ])), McpTurns, std.sys.Clock.Fixed } {
+        let s = mcp_connect(shelf(), .Some(shelf_login("old", "")))?
+        defer s.close()
+        let agent = Agent { model: anthropic("claude-opus-5-6", "k"), tools: s.tools.clone() }
+        let chat = Chat.new()
+        chat.user("Lend me Moss.")
+        let asked = run(agent, mut chat, { _ => () }, { call: AnyCall, i => try s.answer(call, i.key, i.answers) })?
+        assert asked.finish == .Waiting && chat.asking()[0].question is .Some(_) && chat.asking()[0].sign_in is .None
+        chat.respond(chat.asking()[0].id, r#"{"day":"Friday"}"#)?
+        let stopped = run(agent, mut chat, { _ => () }, { call: AnyCall, i => try s.answer(call, i.key, i.answers) })?
+        let hold = chat.asking()[0]
+        assert stopped.finish == .Waiting && hold.sign_in == .Some(["shelf:lend"]) && hold.question is .None && hold.why.contains("https://shelf.test")
+        s.use_login(shelf_login("new", ""))?
+        chat = std.json.decode<Chat>(std.json.encode(chat))?
+        chat.approve(hold.id)?
+        assert !chat.holds.any({ h => h.agreed })
+        assert run(agent, mut chat, { _ => () }, { call: AnyCall, i => try s.answer(call, i.key, i.answers) })?.text == "Done."
+        let last = mcp_sent("/mcp/5")[0]
+        assert mcp_body(last).contains("\"Friday\"") && last.headers.get("authorization") is .Some("Bearer new")
+    }
+}

@@ -1,0 +1,120 @@
+namespace pulse
+
+fn weather(city: str) -> str fails { ToolError } {
+    if city == "Atlantis" { fail ToolError { message: "No such city." } }
+    "18C in $city"
+}
+
+test "tools run until the model is done, and the model reads each result" {
+    provide { http.Client.Stub(replies([calls("t1", "get_weather", r#"{"city":"Lisbon"}"#), calls("t2", "get_weather", r#"{"city":"Atlantis"}"#), calls("t3", "get_weather", "{\"ci"), says("18C.")])), Steps.Counted, std.sys.Clock.Fixed } {
+        let chat = Chat.new()
+        chat.user("Weather?")
+        let seen: Vec<str> = []
+        let reply = run(claude(), mut chat, { _ => () }, { call: Kit, _ => match call {
+            .GetWeather { city, .. } => {
+                seen.push(city.clone())
+                try weather(city)
+            }
+            .RollDie => .Ok("4")
+        } })?
+        assert reply.text == "18C."
+        assert reply.finish == .Stop
+        assert reply.steps == 4
+        assert reply.usage == Usage { input: 370, cache_read: 300, output: 26 }
+        assert seen == ["Lisbon", "Atlantis"]
+        assert chat.messages.len() == 8
+        assert chat.messages[2].parts[0] == .Result { id: "t1", name: "get_weather", output: "18C in Lisbon", failed: false }
+        assert chat.messages[4].parts[0] == .Result { id: "t2", name: "get_weather", output: "No such city.", failed: true }
+        assert chat.messages[6].parts[0] is .Result { failed: true, .. }
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 4
+        assert sent[3].body is .Json(body) && body.contains(r#"{"type":"thinking","thinking":"","signature":"sig=="},{"type":"tool_use","id":"t1","name":"get_weather","input":{"city":"Lisbon"}}"#) && body.contains(r#"{"type":"tool_result","tool_use_id":"t2","content":"No such city.","is_error":true}"#) && body.contains(r#""input":{"INVALID_JSON":"{\"ci"}"#)
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "a chat stored with a call waiting goes on in a new run" {
+    let agent = claude()
+    let (_, chat) = replay(calls("t1", "roll_die", ""), 64)?
+    let later = std.json.decode<Chat>(std.json.encode(chat))?
+    assert later == chat
+    let run = Run.new<Kit>()
+    let step = run.next(agent, mut later)?
+    assert step is .Tools(waiting) && waiting.len() == 1 && waiting[0].decode<Kit>()? == Kit.RollDie
+    later.answer("t1", "4")
+    assert run.next(agent, mut later)? is .Emit(.CallResult { output: "4", .. })
+    assert run.next(agent, mut later)? is .Send(_)
+}
+
+test "a new question answers the calls that never ran" {
+    let (_, chat) = replay(calls("t1", "roll_die", ""), 64)?
+    chat.user("Never mind.")
+    assert chat.waiting().len() == 0
+    assert chat.messages[2].parts[0] is .Result { failed: true, .. }
+}
+
+test "a stream cut short after text was shown fails, and leaves the chat as it was" {
+    let body = says("Hello")
+    provide { http.Client.Stub(replies([body[0..body.len() - 40].clone(), says("Hello again")])), Steps.Counted, std.sys.Clock.Fixed } {
+        let chat = Chat.new()
+        chat.user("Hi")
+        let before = chat.clone()
+        let out = try run(claude(), mut chat, { _ => () }, { (_: Kit, _: ToolCall) -> Result<str, ToolError> => .Ok("") })
+        assert out is .Err(Failure { kind: .Network, retryable: true, .. })
+        assert http.ClientStubCtrl.request_count() == 1
+        assert chat == before
+    }
+}
+
+test "an overloaded provider is asked again, and a bad key is not" {
+    let overloaded = http.StubRoute.text(.Post, .Exact("/1"), 529, r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#)
+    let config = http.ClientStubConfig.empty().with_route(overloaded).with_route(http.StubRoute.text(.Post, .Exact("/2"), 200, says("Hi")))
+    provide { http.Client.Stub(config), Steps.Counted, std.sys.Clock.Fixed } {
+        assert text(anthropic("claude-opus-5-6", "k"), "Hi")? == "Hi"
+    }
+    let refused = http.ClientStubConfig.empty().with_route(http.StubRoute.text(.Post, .Exact("/1"), 401, r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#))
+    provide { http.Client.Stub(refused), Steps.Counted, std.sys.Clock.Fixed } {
+        let out = try text(anthropic("claude-opus-5-6", "k"), "Hi")
+        assert out == .Err(Failure { kind: .Auth, message: "invalid x-api-key", status: 401, code: "authentication_error" })
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+@derive(std.Json, Schema, Eq, Show)
+struct Recipe {
+    /// What to call it.
+    name: str
+    minutes: u64
+}
+
+test "an object comes back typed" {
+    provide { http.Client.Stub(replies([says(r#"{"name":"Soup","minutes":20}"#)])), Steps.Counted, std.sys.Clock.Fixed } {
+        let r: Recipe = object(anthropic("claude-opus-5-6", "k"), "Soup?")?
+        assert r == Recipe { name: "Soup", minutes: 20 }
+        assert http.ClientStubCtrl.requests()[0].body is .Json(body) && body.contains(r#""output_config":{"format":{"type":"json_schema","schema":{"type":"object""#)
+    }
+}
+
+test "warming up sends no key" {
+    let config = http.ClientStubConfig.empty().with_route(http.StubRoute.text(.Get, .Exact("/"), 404, ""))
+    provide { http.Client.Stub(config) } {
+        warm_up(anthropic("m", "secret"))
+        warm_up(gemini("m", "secret"))
+        warm_up(openrouter("m", "secret"))
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 3 && sent[0].url == "https://api.anthropic.com/"
+        for r in sent { assert r.headers.len() == 0 }
+    }
+}
+
+test "a run counts the tokens of a model that gave up as wasted" {
+    provide { std.sys.Host } {
+        let body = recording("anthropic-fallback")?
+        provide { http.Client.Stub(replies([body])), Steps.Counted, std.sys.Clock.Fixed } {
+            let chat = Chat.new()
+            chat.user("Go.")
+            let reply = run(claude(), mut chat, { _ => () }, { (_: NoTools, _: ToolCall) -> Result<str, ToolError> => .Ok("") })?
+            assert reply.wasted == Usage { input: 540, cache_read: 40, output: 70 } && reply.usage.output > 0
+        }
+    }
+}

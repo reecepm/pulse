@@ -1,0 +1,7 @@
+{"id":"chat_02test","object":"chat.completion.chunk","model":"fast-model","choices":[{"index":0,"delta":{"role":"assistant","content":null,"reasoning":"Seven is "},"finish_reason":null}]}
+{"id":"chat_02test","object":"chat.completion.chunk","model":"fast-model","choices":[{"index":0,"delta":{"reasoning":"prime."},"finish_reason":null}]}
+{"id":"chat_02test","object":"chat.completion.chunk","model":"fast-model","choices":[{"index":0,"delta":{"content":"Yes, "},"finish_reason":null}]}
+{"id":"chat_02test","object":"chat.completion.chunk","model":"fast-model","choices":[{"index":0,"delta":{"content":"7 is prime."},"finish_reason":null}]}
+{"id":"chat_02test","object":"chat.completion.chunk","model":"fast-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+{"id":"chat_02test","object":"chat.completion.chunk","model":"fast-model","choices":[],"usage":{"prompt_tokens":14,"completion_tokens":21,"total_tokens":35,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":12}}}
+[DONE]

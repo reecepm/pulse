@@ -1,0 +1,66 @@
+namespace pulse
+
+@derive(std.Json, pulse.Schema, Eq, Show)
+priv enum PetMood {
+    /// All is well.
+    Calm
+    Cross
+}
+
+@derive(std.Json, pulse.Schema, Eq, Show)
+priv struct PetCard {
+    /// What it hears to, such as "Rex".
+    name: str
+    mood: PetMood = .Calm
+    legs: Option<u8> = .None
+}
+
+@derive(std.Json, pulse.Schema, Eq, Show)
+priv struct PetHome {
+    /// The eldest first.
+    pets: Vec<PetCard>
+    /// The one on the sofa.
+    favourite: PetCard
+    rent: f64
+    garden: bool
+}
+
+test "the words of the source describe the fields" {
+    assert schema_of<PetCard>() == r#"{"type":"object","additionalProperties":false,"properties":{"name":{"type":"string","description":"What it hears to, such as \"Rex\"."},"mood":{"type":"string","enum":["Calm","Cross"]},"legs":{"type":"integer"}},"required":["name"]}"#
+}
+
+test "a type inside another keeps its own schema" {
+    let pet: str = schema_of<PetCard>()
+    let inner: str = pet[r#"{"type":"object""#.len()..pet.len()].clone()
+    assert schema_of<PetHome>() == "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"pets\":{\"type\":\"array\",\"description\":\"The eldest first.\",\"items\":$pet},\"favourite\":{\"type\":\"object\",\"description\":\"The one on the sofa.\"$inner,\"rent\":{\"type\":\"number\"},\"garden\":{\"type\":\"boolean\"}},\"required\":[\"pets\",\"favourite\",\"rent\",\"garden\"]}"
+}
+
+test "only an optional type or a default makes a field optional" {
+    assert Schema.optional<Option<str>>() && !Schema.optional<str>() && !Schema.optional<Vec<str>>() && !Schema.optional<PetCard>()
+}
+
+test "an enum lists its variants with their words" {
+    let all: Vec<Named> = []
+    Schema.options<Option<PetMood>>(mut all)
+    assert all == [Named { name: "Calm", about: "All is well." }, Named { name: "Cross" }]
+    let none: Vec<Named> = []
+    Schema.options<PetCard>(mut none)
+    assert none.len() == 0
+}
+
+test "an answer that is no object is asked for as the value of one" {
+    assert answer_schema<PetCard>() == schema_of<PetCard>()
+    assert answer_schema<PetMood>() == r#"{"type":"object","additionalProperties":false,"properties":{"value":{"type":"string","enum":["Calm","Cross"]}},"required":["value"]}"#
+    assert read_answer<PetCard>(r#"{"name":"Rex","legs":3}"#)? == PetCard { name: "Rex", legs: .Some(3) }
+    assert read_answer<PetMood>(r#"{"value":"Cross"}"#)? == PetMood.Cross
+    assert read_answer<Vec<u64>>(r#"{"value":[1,2]}"#)? == [1, 2]
+    assert (try read_answer<PetMood>(r#""Cross""#)) is .Err(_)
+}
+
+test "a question can ask for a list" {
+    provide { http.Client.Stub(replies([says(r#"{"value":["oak","elm"]}"#)])), Steps.Counted, std.sys.Clock.Fixed } {
+        let trees: Vec<str> = object(anthropic("claude-opus-5-6", "k"), "Two trees.")?
+        assert trees == ["oak", "elm"]
+        assert http.ClientStubCtrl.requests()[0].body is .Json(body) && body.contains(r#""properties":{"value":{"type":"array","items":{"type":"string"}}}"#)
+    }
+}

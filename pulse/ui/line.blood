@@ -1,0 +1,159 @@
+namespace pulse.ui
+
+/// The window calls `Line.fd` and `Line.sync`, which never wait. The other thread calls
+/// `Line.next`, `Line.answer` and `Line.tell`.
+pub struct Line {
+    priv bell: std.os.Fd
+    priv hammer: std.os.Fd
+    priv orders: std.sync.Channel<(u64, Order)>
+    priv shared: std.sync.Mutex<Shared>
+}
+
+priv struct Shared {
+    news: Vec<News> = []
+    turn: u64 = 0
+    active_turn: u64 = 0
+    running: Option<std.tasks.CancelSource> = .None
+}
+
+pub fn Line.open() -> Line needs { std.sys.Unix } fails { std.sys.IoError } {
+    let (bell, hammer) = std.sys.Unix.pair_nonblocking()?
+    Line { bell: move bell, hammer: move hammer, orders: std.sync.Channel.new<(u64, Order)>(0), shared: std.sync.Mutex.new<Shared>(Shared {}) }
+}
+
+/// Cancels what runs and lets `Line.next` return `false`. Call it when the window has closed.
+pub fn Line.close(line: Line) {
+    let _ = line.turn_over()
+    std.sync.Channel.close(line.orders)
+}
+
+/// Call it after both sides are done.
+pub fn Line.release(move line: Line) needs { std.sys.Net } {
+    let Line { bell, hammer, orders, shared } = move line
+    std.sys.Net.close_quiet(move bell)
+    std.sys.Net.close_quiet(move hammer)
+    std.sync.Channel.release(move orders)
+    let Shared { running, .. } = std.sync.Mutex.into_inner(move shared)
+    if move running is .Some(r) { r.close() }
+}
+
+/// For `ui.app.Shell.fd`. It is readable when there is news for `Line.sync`.
+pub fn Line.fd(line: Line) -> i32 { line.bell.borrow().raw_fd() }
+
+/// Call it after each change of `state` and when `Line.fd` is readable.
+pub fn Line.sync(line: Line, mut state: ChatState) needs { std.sys.Net } {
+    while state.next_order() is .Some(order) {
+        let turn = line.turn_over()
+        if !(order is .Stop) { let _ = line.orders.try_send((turn, move order)) }
+    }
+    let rung = std.bytes.Bytes.with_capacity(64)
+    let _ = try std.sys.Net.recv_upto(line.bell, mut rung, 64)
+    for n in line.shared.with({ mut s => std.mem.replace(mut s.news, []) }) { state.take(n) }
+}
+
+/// Returns `true` when the agent has to run, which `Line.answer` does, and `false` when the window
+/// has closed.
+pub fn Line.next(line: Line, mut chat: pulse.Chat) -> bool needs { std.sys.Net } {
+    while line.take_order() is .Some(order) {
+        match order {
+            .Load => {
+                line.push(.Chat { messages: shown(chat) })
+                line.push(.Over { asks: asks_of(chat) })
+                continue
+            }
+            .Say { text, files } => chat.user_with(text, files)
+            .Again => { rewind(mut chat); line.push(.Chat { messages: shown(chat) }) }
+            .Resume { answers } => {
+                for a in answers { decide(mut chat, a) }
+                line.tell_settled(chat, answers)
+            }
+            .Stop => continue
+        }
+        return true
+    }
+    false
+}
+
+fn Line.tell_settled(line: Line, chat: pulse.Chat, answers: [Answer]) needs { std.sys.Net } {
+    if chat.messages.len() == 0 { return }
+    for p in chat.messages[chat.messages.len() - 1].parts {
+        let .Result { id, name, output, failed, .. } = p else { continue }
+        if answers.any({ a => a.call == id }) { line.tell(.CallResult { id: id.clone(), name: name.clone(), output: output.clone(), failed }) }
+    }
+}
+
+/// `ChatState.stop` cancels it.
+pub fn Line.answer(line: Line, mut chat: pulse.Chat, run: |mut pulse.Chat| -> Result<pulse.Reply, pulse.Failure>) needs { std.sys.Net, std.tasks.Tasks } {
+    let went = line.stoppable({ => run(mut chat) })
+    line.push(match went {
+        .Err(e) => .Failed { why: e.message.clone() }
+        .Ok(r) => match r.finish {
+            .Stop | .Paused | .Waiting => .Over { asks: asks_of(chat) }
+            .Length => .Failed { why: cut_short("length") }
+            .Refusal => .Failed { why: if r.why.len() > 0 { r.why.clone() } else { cut_short("content-filter") } }
+            .ToolCalls => .Failed { why: cut_short("tool-calls") }
+            .Other => .Failed { why: cut_short("") }
+        }
+    })
+}
+
+fn Line.take_order(line: Line) -> Option<Order> {
+    let got = try line.orders.recv()
+    let .Ok((turn, order)) = move got else { return .None }
+    line.shared.with { mut s => s.active_turn = turn }
+    .Some(move order)
+}
+
+fn Line.stoppable<R>(line: Line, work: || -> R) -> R needs { std.tasks.Tasks } {
+    let stop = std.tasks.CancelSource.new()
+    let held = line.shared.with { mut s =>
+        if s.turn != s.active_turn { stop.cancel() }
+        std.mem.replace(mut s.running, .Some(stop.share()))
+    }
+    if move held is .Some(h) { h.close() }
+    let out = scope {
+        let here = std.tasks.scope_token()
+        let watch = fork { stop.token().wait(); here.cancel() }
+        let out = work()
+        stop.cancel()
+        watch.join_ok()
+        out
+    }
+    stop.close()
+    out
+}
+
+pub fn Line.tell(line: Line, e: pulse.Event) needs { std.sys.Net } { line.push(.Event(e.clone())) }
+
+fn Line.push(line: Line, move news: News) needs { std.sys.Net } {
+    let ring = line.shared.with { mut s =>
+        if s.turn == s.active_turn { s.news.push(move news); s.news.len() == 1 } else { false }
+    }
+    if ring { let _ = try std.sys.Net.send(line.hammer, [1u8]) }
+}
+
+fn Line.turn_over(line: Line) -> u64 {
+    line.shared.with { mut s =>
+        s.turn += 1
+        s.news = []
+        if s.running is .Some(r) { r.cancel() }
+        s.turn
+    }
+}
+
+priv fn rewind(mut chat: pulse.Chat) {
+    if chat.messages.len() == 0 || !(chat.messages[chat.messages.len() - 1].role is .Assistant) || chat.waiting().len() > 0 { return }
+    let at = chat.messages.len()
+    while at > 0 && !(chat.messages[at - 1].role is .User) { at -= 1 }
+    if at > 0 { chat.back_to(at) }
+}
+
+priv const NOT_ALLOWED: str = "The user did not allow this."
+
+priv fn decide(mut chat: pulse.Chat, a: Answer) {
+    let _ = match a.choice {
+        .Approve => try chat.approve(a.ask.id)
+        .Deny { why } => try chat.deny(a.ask.id, if why.len() > 0 { why } else { NOT_ALLOWED })
+        .Respond { answer } => try chat.respond(a.ask.id, answer)
+    }
+}

@@ -1,0 +1,135 @@
+namespace pulse
+
+impl VoiceProvider for Gemini {
+    fn endpoint(p: Self) -> Endpoint fails { Failure } {
+        if p.token.len() > 0 { fail Failure { kind: .Rejected, message: "A spoken conversation with Gemini needs an API key. It does not work through Vertex AI." } }
+        let host = if p.base_url.ends_with("/v1beta") { p.base_url[0..p.base_url.len() - 7] } else { p.base_url[..] }
+        Endpoint { url: "$host/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent", headers: with_pairs(("x-goog-api-key", p.key.clone()), p.headers) }
+    }
+
+    fn start(p: Self, v: Voice, past: bool) -> str fails { Failure } {
+        "{\"setup\":${try { live_setup(p, v, past)? } catch { std.json.Bad { expected, .. } => fail unwritable(expected), _ => ? }}}"
+    }
+
+    fn history(_p: Self, messages: [Message]) -> Vec<str> fails { Failure } {
+        let turns: Vec<str> = []
+        for m in messages {
+            let parts: Vec<str> = []
+            for part in m.parts { if live_part(part, m.role)? is .Some(x) { parts.push(x) } }
+            if parts.len() > 0 { turns.push("{\"role\":\"${if m.role is .Assistant { "model" } else { "user" }}\",\"parts\":[${std.text.join(parts, ",")}]}") }
+        }
+        if turns.len() == 0 { return [] }
+        ["{\"clientContent\":{\"turns\":[${std.text.join(turns, ",")}],\"turnComplete\":true}}"]
+    }
+
+    fn read(_p: Self, message: str) -> Vec<VoiceMessage> fails { Failure } {
+        try { live_message(std.json.Cursor.new(message))? } catch { std.json.Bad { expected, .. } => fail broken("expected $expected"), _ => ? }
+    }
+
+    fn write(_p: Self, command: VoiceCommand) -> Vec<str> fails { Failure } {
+        match command {
+            .Audio { data, format } => ["{\"realtimeInput\":{\"audio\":{\"mimeType\":\"audio/pcm;rate=${if format is .Pcm16k { "16000" } else { "24000" }}\",\"data\":\"$data\"}}}"]
+            .Picture { file } => {
+                if !file.media_type.starts_with("image/") || file.data.len() == 0 { fail cannot_send(file, "Gemini", "pictures in a spoken conversation, as data") }
+                ["{\"realtimeInput\":{\"video\":{\"mimeType\":${std.json.encode(file.media_type)},\"data\":${std.json.encode(file.data)}}}}"]
+            }
+            .Text { text } => ["{\"clientContent\":{\"turns\":[{\"role\":\"user\",\"parts\":[{\"text\":${std.json.encode(text)}}]}],\"turnComplete\":true}}"]
+            .Results { parts } => {
+                let all: Vec<str> = []
+                for p in parts { if live_result(p) is .Some(x) { all.push(x) } }
+                ["{\"toolResponse\":{\"functionResponses\":[${std.text.join(all, ",")}]}}"]
+            }
+            .Reply | .Stop | .Cut { .. } => []
+        }
+    }
+
+    fn secret(p: Self, v: Voice) -> (http.ClientRequest, str) fails { Failure } {
+        let setup = try { live_setup(p, v, false)? } catch { std.json.Bad { expected, .. } => fail unwritable(expected), _ => ? }
+        (with_headers(json_post("${p.base_url}/auth_tokens", "x-goog-api-key", p.key, "{\"uses\":1,\"bidiGenerateContentSetup\":$setup}")?, p.headers)?, "name")
+    }
+}
+
+priv fn live_setup(p: Gemini, v: Voice, past: bool) -> str fails { std.json.Bad, Failure } {
+    if !(v.input is .Pcm24k | .Pcm16k) || !(v.output is .Pcm24k) { fail Failure { kind: .Rejected, message: "Gemini takes `.Pcm24k` or `.Pcm16k` and gives `.Pcm24k`." } }
+    let w = std.json.Writer.with_capacity(1024)
+    w.begin_object()
+    w.field_str("model", "models/${p.model}")
+    let name: str = if v.name.len() > 0 { ",\"speechConfig\":{\"voiceConfig\":{\"prebuiltVoiceConfig\":{\"voiceName\":${std.json.encode(v.name)}}}}" } else { "" }
+    w.field_raw("generationConfig", "{\"responseModalities\":[\"AUDIO\"]$name}")?
+    if v.system.len() > 0 { w.field_raw("systemInstruction", "{\"parts\":[{\"text\":${std.json.encode(v.system)}}]}")? }
+    w.field_raw("inputAudioTranscription", "{}")?
+    w.field_raw("outputAudioTranscription", "{}")?
+    w.field_raw("contextWindowCompression", "{\"slidingWindow\":{}}")?
+    if past { w.field_raw("historyConfig", "{\"initialHistoryInClientContent\":true}")? }
+    if v.tools.len() > 0 {
+        let all: Vec<str> = []
+        for t in v.tools { all.push("{\"name\":${std.json.encode(t.name)},\"description\":${std.json.encode(t.description)},\"parametersJsonSchema\":${t.input_schema}}") }
+        w.field_raw("tools", "[{\"functionDeclarations\":[${std.text.join(all, ",")}]}]")?
+    }
+    w.end_object()
+    if v.extra.len() > 0 { overlaid(w.finish(), v.extra)? } else { w.finish() }
+}
+
+priv fn live_part(part: Part, role: Role) -> Option<str> fails { Failure } {
+    match part {
+        .Text { text, .. } => if text.len() == 0 { .None } else { .Some("{\"text\":${std.json.encode(if role is .System { reminder(text) } else { text.clone() })}}") }
+        .File { file } => {
+            if file.data.len() == 0 { fail cannot_send(file, "Gemini", "files in a spoken conversation only as data") }
+            .Some("{\"inlineData\":{\"mimeType\":${std.json.encode(file.media_type)},\"data\":${std.json.encode(file.data)}}}")
+        }
+        .Call { id, name, input, .. } => .Some("{\"functionCall\":{\"id\":${std.json.encode(id)},\"name\":${std.json.encode(name)},\"args\":${call_input(input)}}}")
+        .Result { .. } => if live_result(part) is .Some(x) { .Some("{\"functionResponse\":$x}") } else { .None }
+        .Reasoning { .. } | .Raw { .. } => .None
+    }
+}
+
+priv fn live_result(part: Part) -> Option<str> {
+    if part is .Result { id, name, output, failed, .. } {
+        return .Some("{\"id\":${std.json.encode(id)},\"name\":${std.json.encode(name)},\"response\":{\"${if failed { "error" } else { "output" }}\":${std.json.encode(output)}}}")
+    }
+    .None
+}
+
+priv fn live_message(c: std.json.Cursor) -> Vec<VoiceMessage> fails { std.json.Bad, Failure } {
+    let out: Vec<VoiceMessage> = []
+    if c.opt_field("setupComplete")? is .Some(_) { out.push(.Ready) }
+    let over = false
+    if c.opt_field("serverContent")? is .Some(s) {
+        if s.opt_field("inputTranscription")? is .Some(x) && label(x, "text")?.len() > 0 { out.push(.Words { item: "", role: .User, text: label(x, "text")? }) }
+        if s.opt_field("modelTurn")? is .Some(turn) && turn.opt_field("parts")? is .Some(list) {
+            while list.next_elem()? is .Some(part) {
+                let .Some(d) = part.opt_field("inlineData")? else { continue }
+                let bytes = try std.enc.base64_decode_vec(std.bytes.of_str(label(d, "data")?), .Standard)
+                match bytes {
+                    .Ok(b) => out.push(.Audio { item: "", bytes: b.clone() })
+                    .Err(_) => fail broken("the audio is not base64")
+                }
+            }
+        }
+        if s.opt_field("outputTranscription")? is .Some(x) && label(x, "text")?.len() > 0 { out.push(.Words { item: "", role: .Assistant, text: label(x, "text")? }) }
+        if s.opt_field("interrupted")? is .Some(b) && b.as_bool()? { out.push(.UserStarted) }
+        if s.opt_field("turnComplete")? is .Some(b) && b.as_bool()? { over = true }
+    }
+    if c.opt_field("toolCall")? is .Some(t) && t.opt_field("functionCalls")? is .Some(list) {
+        let calls: Vec<ToolCall> = []
+        while list.next_elem()? is .Some(f) {
+            let input: str = if f.opt_field("args")? is .Some(a) { std.text.from_utf8_lossy(a.raw()?) } else { "{}" }
+            calls.push(ToolCall { id: label(f, "id")?, name: label(f, "name")?, input })
+        }
+        if calls.len() > 0 { out.push(.Calls(calls)) }
+    }
+    if c.opt_field("goAway")? is .Some(g) {
+        out.push(.Trouble(Failure { kind: .Server, code: "goAway", retryable: true, message: "The provider ends this conversation in ${label(g, "timeLeft")?}." }))
+    }
+    if over {
+        let usage = Usage {}
+        if c.opt_field("usageMetadata")? is .Some(u) {
+            usage.input = u.u64_or("promptTokenCount", 0)? + u.u64_or("toolUsePromptTokenCount", 0)?
+            usage.cache_read = u.u64_or("cachedContentTokenCount", 0)?
+            usage.reasoning = u.u64_or("thoughtsTokenCount", 0)?
+            usage.output = u.u64_or("responseTokenCount", 0)? + usage.reasoning
+        }
+        out.push(.Ended { finish: .Stop, usage })
+    }
+    out
+}

@@ -1,0 +1,196 @@
+namespace pulse
+
+priv fn anthropic_event(data: [u8], mut reply: Draft) fails { std.json.Bad, Failure } {
+    let c = std.json.Cursor.new(data)
+    let kind = c.field("type")?.as_str()?
+    match kind {
+        "content_block_delta" => anthropic_delta(c.field("delta")?, c.field("index")?.as_u64()?, mut reply)?
+        "content_block_start" => anthropic_open(c.field("content_block")?, c.field("index")?.as_u64()?, mut reply)?
+        "content_block_stop" => {
+            let index = c.field("index")?.as_u64()?
+            let i = draft_at(reply, index)?
+            if reply.blocks[i].kind is .Raw && reply.blocks[i].text.len() > 0 {
+                let input = call_input(reply.blocks[i].text)
+                reply.merge_state(index, "{\"input\":$input}")?
+            }
+            reply.close(index)?
+        }
+        "message_start" => {
+            if reply.blocks.len() > 0 { fail broken("the reply began twice") }
+            let m = c.field("message")?
+            if m.opt_field("usage")? is .Some(u) { anthropic_count(u, mut reply)? }
+            anthropic_container(m, mut reply)?
+            if m.opt_field("content")? is .Some(list) && list.kind()? is .Array {
+                let index: u64 = 0
+                while list.next_elem()? is .Some(b) {
+                    anthropic_open(b, index, mut reply)?
+                    reply.close(index)?
+                    index += 1
+                }
+            }
+            anthropic_stop(m, mut reply)?
+        }
+        "message_delta" => {
+            if c.opt_field("usage")? is .Some(u) { anthropic_count(u, mut reply)? }
+            anthropic_container(c.field("delta")?, mut reply)?
+            anthropic_stop(c.field("delta")?, mut reply)?
+        }
+        "message_stop" => {
+            let .Some(finish) = reply.stop else { fail broken("it ended without a reason") }
+            reply.end(finish)
+        }
+        "error" => fail copied_error(c, 0)?
+        _ => ()
+    }
+}
+
+priv const CONTAINER: u64 = 1000000
+
+priv fn anthropic_container(c: std.json.Cursor, mut reply: Draft) fails { std.json.Bad, Failure } {
+    let .Some(box) = c.opt_field("container")? else { return }
+    let id = box.str_or("id", "")?
+    if id == "" || reply.has(CONTAINER) { return }
+    reply.raw(CONTAINER, "{\"pulse_container\":${std.json.encode(id)}}")
+    reply.close(CONTAINER)?
+}
+
+priv fn anthropic_stop(c: std.json.Cursor, mut reply: Draft) fails { std.json.Bad, Failure } {
+    let .Some(why) = c.opt_str("stop_reason")? else { return }
+    if why == "schema_enforcement_failed" {
+        fail Failure { kind: .Output, code: why, message: "The model could not keep to the schema.", retryable: true }
+    }
+    if c.opt_field("stop_details")? is .Some(d) { reply.why = d.str_or("explanation", "")? }
+    reply.stop = .Some(anthropic_finish(why))
+}
+
+priv fn anthropic_finish(why: str) -> Finish {
+    match why {
+        "end_turn" => .Stop
+        "stop_sequence" => .Stop
+        "tool_use" => .ToolCalls
+        "max_tokens" => .Length
+        "model_context_window_exceeded" => .Length
+        "refusal" => .Refusal
+        "pause_turn" => .Paused
+        _ => .Other
+    }
+}
+
+priv fn anthropic_open(b: std.json.Cursor, index: u64, mut reply: Draft) fails { std.json.Bad, Failure } {
+    match b.field("type")?.as_str()? {
+        "text" => {
+            reply.open_text(index)
+            reply.add(index, b.str_or("text", "")?)?
+            if b.opt_field("citations")? is .Some(list) && list.kind()? is .Array {
+                while list.next_elem()? is .Some(one) { anthropic_cite(one, index, mut reply)? }
+            }
+        }
+        "thinking" => {
+            reply.open_reasoning(index)
+            reply.add(index, b.str_or("thinking", "")?)?
+            reply.add_state(index, b.str_or("signature", "")?)?
+        }
+        "tool_use" => {
+            reply.open_call(index, b.field("id")?.as_str()?, b.field("name")?.as_str()?)
+            if b.opt_field("caller")? is .Some(who) && who.str_or("type", "direct")? != "direct" {
+                reply.add_state(index, std.text.from_utf8_lossy(who.raw()?))?
+            }
+            if b.opt_field("input")? is .Some(whole) && whole.kind()? is .Object {
+                let look = whole
+                if look.next_field()? is .Some(_) { reply.add(index, std.text.from_utf8_lossy(whole.raw()?))? }
+            }
+        }
+        "fallback" => {
+            anthropic_hand_over(mut reply)
+            reply.raw(index, std.text.from_utf8_lossy(b.raw()?))
+        }
+        _ => reply.raw(index, std.text.from_utf8_lossy(b.raw()?))
+    }
+}
+
+/// The API does not take everything back from a model that another one took over from.
+priv fn anthropic_hand_over(mut reply: Draft) {
+    reply.drop_reasoning_and_calls()
+    for i in 0..reply.blocks.len() {
+        if !(reply.blocks[i].kind is .Raw) { continue }
+        let kind = text_member(reply.blocks[i].state, "type")
+        let id = text_member(reply.blocks[i].state, "id")
+        let unfinished = kind.ends_with("_tool_use") && !reply.blocks.any({ b => b.kind is .Raw && text_member(b.state, "tool_use_id") == id })
+        if unfinished || kind == "redacted_thinking" || kind == "connector_text" { reply.blocks[i].kind = .Gone }
+    }
+}
+
+priv fn anthropic_delta(delta: std.json.Cursor, index: u64, mut reply: Draft) fails { std.json.Bad, Failure } {
+    let b = delta
+    if reply.blocks[draft_at(reply, index)?].kind is .Raw { return anthropic_raw_delta(b, index, mut reply)? }
+    while b.next_field()? is .Some(f) {
+        if f.key_raw.eq(b"text") || f.key_raw.eq(b"thinking") || f.key_raw.eq(b"partial_json") {
+            reply.add(index, f.value.as_str()?)?
+        } else if f.key_raw.eq(b"signature") {
+            reply.add_state(index, f.value.as_str()?)?
+        } else if f.key_raw.eq(b"citation") {
+            anthropic_cite(f.value, index, mut reply)?
+        }
+    }
+}
+
+priv fn anthropic_raw_delta(delta: std.json.Cursor, index: u64, mut reply: Draft) fails { std.json.Bad, Failure } {
+    let b = delta
+    while b.next_field()? is .Some(f) {
+        if f.key_eq("type") || !(f.value.kind()? is .Str) { continue }
+        if f.key_eq("partial_json") {
+            reply.add(index, f.value.as_str()?)?
+            continue
+        }
+        let name = f.key_str()?
+        let state = reply.state(index)?
+        if std.json.Cursor.new(state).get_field(name)? is .None { continue }
+        let whole: str = "${text_member(state, name)}${f.value.as_str()?}"
+        reply.merge_state(index, "{${std.json.encode(name)}:${std.json.encode(whole)}}")?
+    }
+}
+
+/// Claude cites for a whole block of text, and wants the citations back with it.
+priv fn anthropic_cite(c: std.json.Cursor, index: u64, mut reply: Draft) fails { std.json.Bad, Failure } {
+    if reply.has_state(index)? { reply.add_state(index, ",")? }
+    reply.add_state(index, std.text.from_utf8_lossy(c.raw()?))?
+    let title = c.opt_str("title")? ?? ""
+    reply.cite(index, Source {
+        url: c.opt_str("url")? ?? c.opt_str("source")? ?? ""
+        title: if title.len() > 0 { title } else { c.opt_str("document_title")? ?? "" }
+        quote: c.opt_str("cited_text")? ?? ""
+    })?
+}
+
+/// `usage` counts the model that answered. `iterations` also has those that declined before it, which
+/// Anthropic bills as well.
+priv fn anthropic_count(u: std.json.Cursor, mut reply: Draft) fails { std.json.Bad } {
+    anthropic_usage(u, mut reply.usage)?
+    let .Some(list) = u.opt_field("iterations")? else { return }
+    let tries: Vec<(str, Usage)> = []
+    let answered: str = ""
+    while list.next_elem()? is .Some(one) {
+        let kind = one.str_or("type", "")?
+        let model = one.str_or("model", "")?
+        if kind == "fallback_message" { answered = model.clone() }
+        if kind != "message" { continue }
+        let used = Usage {}
+        anthropic_usage(one, mut used)?
+        tries.push((model, used))
+    }
+    if answered == "" { return }
+    reply.wasted = Usage {}
+    for (model, used) in tries { if model != answered { reply.wasted = reply.wasted.plus(used) } }
+}
+
+/// Later counts replace earlier ones, and a count that is left out keeps its value.
+priv fn anthropic_usage(u: std.json.Cursor, mut out: Usage) fails { std.json.Bad } {
+    let fresh = u.opt_u64("input_tokens")? ?? (out.input - out.cache_read - out.cache_write)
+    out.cache_read = u.opt_u64("cache_read_input_tokens")? ?? out.cache_read
+    out.cache_write = u.opt_u64("cache_creation_input_tokens")? ?? out.cache_write
+    out.input = fresh + out.cache_read + out.cache_write
+    out.output = u.opt_u64("output_tokens")? ?? out.output
+    if u.opt_field("output_tokens_details")? is .Some(d) {
+        out.reasoning = d.opt_u64("thinking_tokens")? ?? out.reasoning
+    }
+}

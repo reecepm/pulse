@@ -1,0 +1,15 @@
+{"event_type":"interaction.created","interaction":{"id":"int_02test","object":"interaction","model":"gemini-test","status":"in_progress"}}
+{"event_type":"interaction.status_update","interaction_id":"int_02test","status":"in_progress"}
+{"event_type":"step.start","index":0,"step":{"type":"thought"}}
+{"event_type":"step.delta","index":0,"delta":{"type":"thought_summary","content":{"type":"text","text":"**Weather** "}}}
+{"event_type":"step.delta","index":0,"delta":{"type":"thought_summary","content":{"type":"text","text":"Ask the tool."}}}
+{"event_type":"step.delta","index":0,"delta":{"type":"thought_signature","signature":"signed-thought-02=="}}
+{"event_type":"step.stop","index":0}
+{"event_type":"step.start","index":1,"step":{"type":"function_call","id":"fn02a","name":"get_weather","arguments":{}}}
+{"event_type":"step.delta","index":1,"delta":{"type":"arguments_delta","arguments":"{\"city\":"}}
+{"event_type":"step.delta","index":1,"delta":{"type":"arguments_delta","arguments":"\"Lisbon\"}"}}
+{"event_type":"step.stop","index":1}
+{"event_type":"step.start","index":2,"step":{"type":"function_call","id":"fn02b","name":"roll_die","arguments":{},"signature":"signed-call-02=="}}
+{"event_type":"step.stop","index":2}
+{"event_type":"interaction.completed","interaction":{"id":"int_02test","object":"interaction","model":"gemini-test","status":"requires_action","usage":{"total_tokens":89,"total_input_tokens":33,"total_cached_tokens":0,"total_output_tokens":16,"total_tool_use_tokens":0,"total_thought_tokens":40}}}
+[DONE]

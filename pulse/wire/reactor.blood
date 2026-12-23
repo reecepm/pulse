@@ -1,0 +1,144 @@
+namespace pulse
+
+priv struct Line {
+    tag: u64 = 0
+    ticket: Option<http.ReactorTicket> = .None
+    body: Option<http.BodyHandle> = .None
+}
+
+priv struct ReactorWire {
+    config: http.ClientReactorConfig
+    core: http.ClientReactorCore
+    lines: Vec<Line>
+    early: Vec<(u64, WireEvent)>
+    roots: Option<tls.TrustStore>
+}
+
+/// Its TLS has had no outside audit.
+pub layer Wire.Reactor(config: http.ClientReactorConfig): Wire
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { std.sys.IoError }
+{
+    let state: std.sync.Mutex<ReactorWire> = reactor_wire(config)?
+    defer reactor_wire_close(move state)
+    fn send(tag: u64, move request: http.ClientRequest) {
+        let held: Option<http.ClientRequest> = .Some(move request)
+        state.with { mut w =>
+            let .Some(r) = std.mem.replace(mut held, .None) else { return }
+            let sent = try reactor_send(mut w, tag, r)
+            if sent is .Err(e) { w.early.push((tag, .Lost(e))) }
+        }
+    }
+    fn hear(within_ms: u64) -> Vec<(u64, WireEvent)> fails { Failure } {
+        let heard = state.with { mut w => try reactor_hear(mut w, within_ms) }
+        match heard {
+            .Ok(news) => news
+            .Err(f) => fail f
+        }
+    }
+    fn drop(tag: u64) { state.with { mut w => reactor_give_up(mut w, tag) } }
+}
+
+priv fn reactor_wire(config: http.ClientReactorConfig) -> std.sync.Mutex<ReactorWire> needs { std.sys.Poll } fails { std.sys.IoError } {
+    std.sync.Mutex.new(ReactorWire { config, core: http.ClientReactorCore.open(config)?, lines: Vec.new_linear<Line>(), early: [], roots: .None })
+}
+
+priv fn reactor_wire_close(move state: std.sync.Mutex<ReactorWire>) needs { std.sys.Net, std.sys.Poll } {
+    let ReactorWire { core, lines, .. } = std.sync.Mutex.into_inner(move state)
+    let stranger = http.next_client_issuer()
+    Vec.drain_with(move lines, { move line => forget(stranger, move line.body) })
+    core.shutdown()
+}
+
+priv fn forget(cap: http.BodyMintCap, move body: Option<http.BodyHandle>) {
+    match move body {
+        .Some(h) => { let _ = http.BodyHandle.unpack(cap, move h) }
+        .None => ()
+    }
+}
+
+priv fn reactor_send(mut w: ReactorWire, tag: u64, move request: http.ClientRequest) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { http.ClientError } {
+    let (method, url) = (request.method, request.url.clone())
+    if w.roots is .None && url.starts_with("https:") {
+        w.roots = .Some(try { tls.TrustStore.system()? } catch {
+            _ => fail http.ClientError.Request { method, url, kind: .Tls { kind: .UnknownCa, detail: "the system's certificates could not be read" } }
+        })
+    }
+    let ready = w.config.resolve_request(move request, w.roots.clone())?
+    let ticket = w.core.submit_open(move ready, std.sys.Clock.now())
+    let slot = ticket.slot.to_u64()
+    while w.lines.len_linear() <= slot { w.lines.push_linear(Line {}) }
+    w.lines[slot].tag = tag
+    w.lines[slot].ticket = .Some(ticket)
+    let early = std.mem.replace(mut w.early, [])
+    reactor_drain(mut w, mut early)
+    w.early = early
+}
+
+/// The reactor gives a slot whose request failed at once to the next request.
+priv fn reactor_drain(mut w: ReactorWire, mut out: Vec<(u64, WireEvent)>) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } {
+    while w.core.has_events() {
+        let events = w.core.take_events()
+        Vec.drain_with(move events, { move e => reactor_event(mut w, move e, mut out) })
+    }
+}
+
+priv fn reactor_give_up(mut w: ReactorWire, tag: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } {
+    for at in 0..w.lines.len_linear() {
+        if w.lines[at].tag == tag && w.lines[at].ticket is .Some(ticket) {
+            let _ = w.core.submit_cancel(ticket, std.sys.Clock.now())
+            w.lines[at].ticket = .None
+        }
+    }
+    let early = std.mem.replace(mut w.early, [])
+    reactor_drain(mut w, mut early)
+    early.retain({ e => e.0 != tag })
+    w.early = early
+}
+
+priv fn reactor_hear(mut w: ReactorWire, within_ms: u64) -> Vec<(u64, WireEvent)> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { Failure } {
+    let out = std.mem.replace(mut w.early, [])
+    try { let _ = w.core.poll_once(.Some(if out.len() == 0 { within_ms * 1000000 } else { 0 }))? } catch {
+        _ => fail Failure { kind: .Network, message: "The system stopped reporting on connections." }
+    }
+    reactor_drain(mut w, mut out)
+    out
+}
+
+priv fn reactor_event(mut w: ReactorWire, move e: http.ReactorEvent, mut out: Vec<(u64, WireEvent)>) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } {
+    match move e {
+        .Opened { slot, response, .. } => {
+            let at = slot.to_u64()
+            let (status, headers, body) = http.OpenedResponse.into_parts(move response)
+            out.push((w.lines[at].tag, .Began { status, headers }))
+            reactor_read(mut w, at, move body, mut out)
+        }
+        .OpenFailed { slot, err, .. } => out.push((w.lines[slot.to_u64()].tag, .Lost(err)))
+        .ReadDone { slot, chunk, .. } => {
+            let at = slot.to_u64()
+            let tag = w.lines[at].tag
+            let http.ClientBodyChunk { data, done } = chunk
+            if data.len() > 0 { out.push((tag, .Bytes(data))) }
+            let .Some(body) = std.mem.replace(mut w.lines[at].body, .None) else { return }
+            if done {
+                let _ = w.core.submit_close(move body, false, std.sys.Clock.now())
+                out.push((tag, .Ended))
+            } else {
+                reactor_read(mut w, at, move body, mut out)
+            }
+        }
+        .ReadFailed { slot, err, .. } => {
+            let at = slot.to_u64()
+            out.push((w.lines[at].tag, .Lost(err)))
+            let .Some(body) = std.mem.replace(mut w.lines[at].body, .None) else { return }
+            let _ = w.core.submit_close(move body, true, std.sys.Clock.now())
+        }
+        .Closed { .. } => ()
+    }
+}
+
+priv fn reactor_read(mut w: ReactorWire, at: u64, move body: http.BodyHandle, mut out: Vec<(u64, WireEvent)>) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } {
+    let asked = w.core.submit_read(body, http.CLIENT_READ_CHUNK_BYTES, std.sys.Clock.now())
+    let old = std.mem.replace(mut w.lines[at].body, .Some(move body))
+    forget(http.next_client_issuer(), move old)
+    if asked is .Err(e) { out.push((w.lines[at].tag, .Lost(e))) }
+}

@@ -1,0 +1,7 @@
+{"id":"chat_01test","object":"chat.completion.chunk","model":"small-model","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+{"id":"chat_01test","object":"chat.completion.chunk","model":"small-model","choices":[{"index":0,"delta":{"content":"Snails "},"finish_reason":null}]}
+{"id":"chat_01test","object":"chat.completion.chunk","model":"small-model","choices":[{"index":0,"delta":{"content":"can sleep "},"finish_reason":null}]}
+{"id":"chat_01test","object":"chat.completion.chunk","model":"small-model","choices":[{"index":0,"delta":{"content":"for three years."},"finish_reason":null}]}
+{"id":"chat_01test","object":"chat.completion.chunk","model":"small-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+{"id":"chat_01test","object":"chat.completion.chunk","model":"small-model","choices":[],"usage":{"prompt_tokens":11,"completion_tokens":8,"total_tokens":19,"prompt_tokens_details":{"cached_tokens":3},"completion_tokens_details":{"reasoning_tokens":0}}}
+[DONE]

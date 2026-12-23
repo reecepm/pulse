@@ -1,0 +1,71 @@
+namespace pulse
+
+pub struct Voyage {
+    pub model: str
+    pub key: str
+    pub base_url: str = "https://api.voyageai.com/v1"
+    /// A JSON object. Its members replace those that Pulse sends.
+    pub extra: str = ""
+    /// Each replaces the header of the same name that Pulse sends.
+    pub headers: Vec<(str, str)> = []
+}
+
+pub fn voyage(model: str, key: str) -> Voyage { Voyage { model: model.clone(), key: key.clone() } }
+
+impl Embedder for Voyage {
+    fn request_limits(_p: Self) -> (u64, u64) { (1000, 120000) }
+
+    fn request(p: Self, texts: [str], purpose: EmbedFor, size: u64) -> http.ClientRequest fails { Failure } {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("model", p.model)
+        put_strings(mut w, "input", texts)
+        match purpose {
+            .Anything => ()
+            .Query => w.field_str("input_type", "query")
+            .Document => w.field_str("input_type", "document")
+        }
+        if size > 0 { w.field_u64("output_dimension", size) }
+        w.field_str("output_dtype", "float")
+        with_headers(finished_post(move w, p.extra, "${p.base_url}/embeddings", p.key)?, p.headers)?
+    }
+
+    fn read(_p: Self, body: [u8]) -> Embedded fails { Failure } {
+        try {
+            let c = std.json.Cursor.new(body)
+            Embedded { vectors: indexed_vectors(c.field("data")?)?, usage: voyage_usage(c)? }
+        } catch { std.json.Bad { expected, .. } => fail broken("expected $expected"), _ => ? }
+    }
+
+    fn refused(_p: Self, status: u16, headers: http.ClientHeaders, body: [u8]) -> Failure { voyage_refusal(status, headers, body) }
+}
+
+impl Ranker for Voyage {
+    fn request(p: Self, query: str, documents: [str], most: u64) -> http.ClientRequest fails { Failure } {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("model", p.model)
+        w.field_str("query", query)
+        put_strings(mut w, "documents", documents)
+        w.field_u64("top_k", most)
+        with_headers(finished_post(move w, p.extra, "${p.base_url}/rerank", p.key)?, p.headers)?
+    }
+
+    fn read(_p: Self, body: [u8]) -> Ranking fails { Failure } {
+        try {
+            let c = std.json.Cursor.new(body)
+            Ranking { items: ranked(c.field("data")?, "relevance_score")?, usage: voyage_usage(c)? }
+        } catch { std.json.Bad { expected, .. } => fail broken("expected $expected") }
+    }
+
+    fn refused(_p: Self, status: u16, headers: http.ClientHeaders, body: [u8]) -> Failure { voyage_refusal(status, headers, body) }
+}
+
+priv fn voyage_usage(c: std.json.Cursor) -> Usage fails { std.json.Bad } {
+    if c.opt_field("usage")? is .Some(u) { Usage { input: u.u64_or("total_tokens", 0)? } } else { Usage {} }
+}
+
+priv fn voyage_refusal(status: u16, headers: http.ClientHeaders, body: [u8]) -> Failure {
+    let why: Option<str> = try { std.json.Cursor.new(body).opt_str("detail")? } catch { std.json.Bad { .. } => .None }
+    if why is .Some(text) { failure_of(status, "", text).with_retry_headers(headers) } else { copied_refusal("Voyage", status, headers, body) }
+}

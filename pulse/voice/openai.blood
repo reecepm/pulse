@@ -1,0 +1,170 @@
+namespace pulse
+
+impl VoiceProvider for OpenAI {
+    fn endpoint(p: Self) -> Endpoint fails { Failure } {
+        Endpoint { url: "${p.base_url}/realtime?model=${p.model}", headers: with_pairs(("Authorization", "Bearer ${p.key}"), p.headers) }
+    }
+
+    fn start(p: Self, v: Voice, _past: bool) -> str fails { Failure } {
+        "{\"type\":\"session.update\",\"session\":${try { realtime_session(p, v, false)? } catch { std.json.Bad { expected, .. } => fail unwritable(expected), _ => ? }}}"
+    }
+
+    fn history(_p: Self, messages: [Message]) -> Vec<str> fails { Failure } {
+        let out: Vec<str> = []
+        for m in messages {
+            let role: str = match m.role { .User => "user", .System => "system", _ => "assistant" }
+            for part in m.parts { if realtime_item(role, part)? is .Some(item) { out.push("{\"type\":\"conversation.item.create\",\"item\":$item}") } }
+        }
+        out
+    }
+
+    fn read(_p: Self, message: str) -> Vec<VoiceMessage> fails { Failure } {
+        try { realtime_message(std.json.Cursor.new(message))? } catch { std.json.Bad { expected, .. } => fail broken("expected $expected"), _ => ? }
+    }
+
+    fn write(_p: Self, command: VoiceCommand) -> Vec<str> fails { Failure } {
+        match command {
+            .Audio { data, .. } => ["{\"type\":\"input_audio_buffer.append\",\"audio\":\"$data\"}"]
+            .Picture { file } => realtime_put(.File { file: file.clone() })?
+            .Text { text } => realtime_put(.Text { text: text.clone() })?
+            .Results { parts } => {
+                let out: Vec<str> = []
+                for p in parts { for m in realtime_put(p)? { out.push(m.clone()) } }
+                out
+            }
+            .Reply => [r#"{"type":"response.create","event_id":"reply"}"#]
+            .Stop => [r#"{"type":"response.cancel","event_id":"cancel"}"#]
+            .Cut { item, ms } => ["{\"type\":\"conversation.item.truncate\",\"event_id\":\"cut\",\"item_id\":${std.json.encode(item)},\"content_index\":0,\"audio_end_ms\":$ms}"]
+        }
+    }
+
+    fn secret(p: Self, v: Voice) -> (http.ClientRequest, str) fails { Failure } {
+        let session = try { realtime_session(p, v, true)? } catch { std.json.Bad { expected, .. } => fail unwritable(expected), _ => ? }
+        let body = "{\"expires_after\":{\"anchor\":\"created_at\",\"seconds\":60},\"session\":$session}"
+        (with_headers(json_post("${p.base_url}/realtime/client_secrets", "authorization", "Bearer ${p.key}", body)?, p.headers)?, "value")
+    }
+}
+
+priv fn realtime_format(f: AudioFormat) -> str fails { Failure } {
+    match f {
+        .Pcm24k => r#"{"type":"audio/pcm","rate":24000}"#
+        .Pcmu => r#"{"type":"audio/pcmu"}"#
+        .Pcma => r#"{"type":"audio/pcma"}"#
+        .Pcm16k => fail Failure { kind: .Rejected, message: "OpenAI has no spoken conversation with 16,000 samples a second. Use `.Pcm24k`." }
+    }
+}
+
+priv fn realtime_session(p: OpenAI, v: Voice, page: bool) -> str fails { std.json.Bad, Failure } {
+    let w = std.json.Writer.with_capacity(1024)
+    w.begin_object()
+    w.field_str("type", "realtime")
+    if page { w.field_str("model", p.model) }
+    if v.system.len() > 0 { w.field_str("instructions", v.system) }
+    let name: str = if v.name.len() > 0 { ",\"voice\":${std.json.encode(v.name)}" } else { "" }
+    w.field_raw("output_modalities", "[\"audio\"]")?
+    w.field_raw("audio", "{\"input\":{\"format\":${realtime_format(v.input)?},\"transcription\":{\"model\":\"${if page { "gpt-realtime-whisper" } else { "gpt-transcribe" }}\"}},\"output\":{\"format\":${realtime_format(v.output)?}$name}}")?
+    if v.tools.len() > 0 {
+        w.key("tools")
+        w.begin_array()
+        for t in v.tools {
+            w.begin_object()
+            w.field_str("type", "function")
+            w.field_str("name", t.name)
+            w.field_str("description", t.description)
+            w.field_raw("parameters", t.input_schema)?
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.end_object()
+    if v.extra.len() > 0 { overlaid(w.finish(), v.extra)? } else { w.finish() }
+}
+
+priv fn realtime_put(part: Part) -> Vec<str> fails { Failure } {
+    match realtime_item("user", part)? {
+        .Some(item) => ["{\"type\":\"conversation.item.create\",\"item\":$item}"]
+        .None => []
+    }
+}
+
+priv fn realtime_item(role: str, part: Part) -> Option<str> fails { Failure } {
+    match part {
+        .Text { text, .. } => if text.len() == 0 { .None } else {
+            .Some("{\"type\":\"message\",\"role\":\"$role\",\"content\":[{\"type\":\"${if role == "assistant" { "output_text" } else { "input_text" }}\",\"text\":${std.json.encode(text)}}]}")
+        }
+        .File { file } => {
+            if !(file.media_type == "image/png" || file.media_type == "image/jpeg") || file.data.len() == 0 { fail cannot_send(file, "OpenAI", "PNG and JPEG pictures in a spoken conversation, as data") }
+            .Some("{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":${std.json.encode(data_url(file))}}]}")
+        }
+        .Call { id, name, input, .. } => .Some("{\"type\":\"function_call\",\"call_id\":${std.json.encode(id)},\"name\":${std.json.encode(name)},\"arguments\":${std.json.encode(call_input(input))}}")
+        .Result { id, output, failed, .. } => .Some("{\"type\":\"function_call_output\",\"call_id\":${std.json.encode(id)},\"output\":${std.json.encode(result_text(output, failed))}}")
+        .Reasoning { .. } | .Raw { .. } => .None
+    }
+}
+
+priv fn realtime_message(c: std.json.Cursor) -> Vec<VoiceMessage> fails { std.json.Bad, Failure } {
+    match label(c, "type")? {
+        "session.updated" => [.Ready]
+        "conversation.item.added" => {
+            let item = c.field("item")?
+            let kind = label(item, "type")?
+            if kind == "function_call_output" { return [.ResultReceived] }
+            if kind != "message" || label(item, "role")? != "user" { return [] }
+            let spoken = false
+            if item.opt_field("content")? is .Some(list) { while list.next_elem()? is .Some(x) { if label(x, "type")? == "input_audio" { spoken = true } } }
+            if spoken { [.WordsPending { item: label(item, "id")? }] } else { [] }
+        }
+        "conversation.item.input_audio_transcription.completed" => [.Words { item: label(c, "item_id")?, role: .User, text: label(c, "transcript")? }]
+        "conversation.item.input_audio_transcription.failed" => [.Trouble(copied_error(c, 0)?)]
+        "input_audio_buffer.speech_started" => [.UserStarted]
+        "response.created" => [.Began]
+        "response.output_audio.delta" => {
+            let bytes = try std.enc.base64_decode_vec(std.bytes.of_str(label(c, "delta")?), .Standard)
+            match bytes {
+                .Ok(b) => [.Audio { item: label(c, "item_id")?, bytes: b.clone() }]
+                .Err(_) => fail broken("the audio is not base64")
+            }
+        }
+        "response.output_audio_transcript.delta" | "response.output_text.delta" => [.Words { item: label(c, "item_id")?, role: .Assistant, text: label(c, "delta")? }]
+        "response.done" => realtime_done(c.field("response")?)?
+        "error" => {
+            let e = c.field("error")?
+            let why = copied_error(c, 0)?
+            let about = label(e, "event_id")?
+            if why.code == "session_expired" { return [.Fatal(Failure { retryable: true, ..why })] }
+            if why.code == "response_cancel_not_active" || about == "cut" { return [] }
+            if about == "reply" { return [.Late { again: why.code == "conversation_already_has_active_response", why }] }
+            [.Trouble(why)]
+        }
+        _ => []
+    }
+}
+
+priv fn realtime_done(r: std.json.Cursor) -> Vec<VoiceMessage> fails { std.json.Bad } {
+    let out: Vec<VoiceMessage> = []
+    let status = label(r, "status")?
+    let why: str = ""
+    if r.opt_field("status_details")? is .Some(d) && d.kind()? is .Object {
+        why = label(d, "reason")?
+        if status == "failed" { out.push(.Trouble(copied_error(d, 0)?)) }
+    }
+    let calls: Vec<ToolCall> = []
+    if r.opt_field("output")? is .Some(list) {
+        while list.next_elem()? is .Some(o) {
+            if label(o, "type")? == "function_call" { calls.push(ToolCall { id: label(o, "call_id")?, name: label(o, "name")?, input: label(o, "arguments")? }) }
+        }
+    }
+    let finish: Finish = if status == "completed" { if calls.len() > 0 { .ToolCalls } else { .Stop } } else {
+        match why { "max_output_tokens" => .Length, "content_filter" => .Refusal, _ => .Other }
+    }
+    if finish is .ToolCalls { out.push(.Calls(calls)) }
+    let usage = Usage {}
+    if r.opt_field("usage")? is .Some(u) && u.kind()? is .Object {
+        usage.input = u.u64_or("input_tokens", 0)?
+        usage.output = u.u64_or("output_tokens", 0)?
+        if u.opt_field("input_token_details")? is .Some(d) { usage.cache_read = d.u64_or("cached_tokens", 0)? }
+        if u.opt_field("output_token_details")? is .Some(d) { usage.reasoning = d.u64_or("reasoning_tokens", 0)? }
+    }
+    out.push(.Ended { finish, usage })
+    out
+}

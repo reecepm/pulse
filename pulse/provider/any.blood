@@ -1,0 +1,49 @@
+namespace pulse
+
+pub enum AnyModel { Anthropic(Anthropic), OpenAI(OpenAI), Gemini(Gemini), Compatible(Compatible) }
+
+/// `name` is written `provider/model`, such as `"anthropic/claude-opus-5-6"`. The providers are
+/// anthropic, openai, gemini, xai, openrouter, deepseek, groq, mistral, together, fireworks and
+/// cerebras.
+pub fn any_model(name: str, key: str, base_url: str = "") -> AnyModel fails { Failure } {
+    let at = name.find("/") ?? 0
+    let host: str = name[0..at].clone()
+    let model: str = name[at + (if at > 0 { 1 } else { 0 })..name.len()].clone()
+    let found: AnyModel = match host {
+        "anthropic" => .Anthropic(anthropic(model, key))
+        "openai" => .OpenAI(openai(model, key))
+        "xai" => .OpenAI(xai(model, key))
+        "gemini" => .Gemini(gemini(model, key))
+        "openrouter" => .Compatible(openrouter(model, key))
+        "deepseek" => .Compatible(deepseek(model, key))
+        "groq" => .Compatible(groq(model, key))
+        "mistral" => .Compatible(mistral(model, key))
+        "together" => .Compatible(together(model, key))
+        "cerebras" => .Compatible(cerebras(model, key))
+        "fireworks" => .Compatible(fireworks(model, key))
+        _ => fail Failure { kind: .Rejected, message: "`$name` does not begin with a provider that Pulse knows, such as `openai/`." }
+    }
+    if base_url == "" { return found }
+    let base_url = without_slash(base_url)
+    match move found {
+        .Anthropic(m) => .Anthropic(Anthropic { base_url, ..m })
+        .OpenAI(m) => .OpenAI(OpenAI { base_url, ..m })
+        .Gemini(m) => .Gemini(Gemini { base_url, ..m })
+        .Compatible(m) => .Compatible(Compatible { base_url, ..m })
+    }
+}
+
+impl Provider for AnyModel {
+    fn name(p: Self) -> str {
+        match p { .Anthropic(m) => Provider.name(m), .OpenAI(m) => Provider.name(m), .Gemini(m) => Provider.name(m), .Compatible(m) => Provider.name(m) }
+    }
+    fn request(p: Self, r: Request) -> http.ClientRequest fails { Failure } {
+        match p { .Anthropic(m) => Provider.request(m, r)?, .OpenAI(m) => Provider.request(m, r)?, .Gemini(m) => Provider.request(m, r)?, .Compatible(m) => Provider.request(m, r)? }
+    }
+    fn read(p: Self, data: [u8], mut reply: Draft) fails { Failure } {
+        match p { .Anthropic(m) => Provider.read(m, data, mut reply)?, .OpenAI(m) => Provider.read(m, data, mut reply)?, .Gemini(m) => Provider.read(m, data, mut reply)?, .Compatible(m) => Provider.read(m, data, mut reply)? }
+    }
+    fn refused(p: Self, status: u16, headers: http.ClientHeaders, body: [u8]) -> Failure {
+        match p { .Anthropic(m) => Provider.refused(m, status, headers, body), .OpenAI(m) => Provider.refused(m, status, headers, body), .Gemini(m) => Provider.refused(m, status, headers, body), .Compatible(m) => Provider.refused(m, status, headers, body) }
+    }
+}

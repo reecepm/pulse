@@ -1,0 +1,175 @@
+namespace pulse.ui
+
+layer Turns.Stuck: http.Client needs { http.Client, std.sys.Clock } {
+    let reads: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn read_body(mut handle: http.BodyHandle, max: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        if reads.fetch_add(1, .SeqCst) == 1 {
+            while !std.tasks.scope_cancelled() { std.sys.Clock.sleep(std.time.millis(1)) }
+            fail http.ClientError.Request { method: .Post, url: "", kind: .Cancelled }
+        }
+        http.Client.read_body(mut handle, max)?
+    }
+    ..
+}
+
+fn shop_clerk(line: Line) -> pulse.Chat needs { http.Client, std.sys.Clock, std.sys.Net, std.tasks.Tasks } {
+    let chat = pulse.Chat.named("shop")
+    while line.next(mut chat) {
+        line.answer(mut chat) { mut c =>
+            try pulse.run_checked(shop_agent(), mut c, { e => line.tell(e) }, { t: Shop => shop_check(t) }, { (c: Shop, i: pulse.ToolCall) -> Result<str, pulse.ToolError> => shop_call(c, i) })
+        }
+    }
+    chat
+}
+
+fn settle_until(line: Line, mut s: ChatState, done: |ChatState| -> bool) needs { std.sys.Clock, std.sys.Net } {
+    loop {
+        line.sync(mut s)
+        if done(s) { break }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+test "a local agent streams into the window, asks it and goes on" {
+    let bodies: Vec<str> = [model("Let me see.", [("c1", "buy", "{\"item\":\"hat\"}")]), model("Bought."), model("Yes.")]
+    provide { std.sys.Clock.Live, http.Client.Stub(answers(bodies)), Turns.Counted, std.sys.Unix.Live, std.sys.Net.Live, std.tasks.PoolTasks } {
+        let line = Line.open()?
+        defer line.release()
+        scope {
+            let other = fork { shop_clerk(line) }
+            let s = ChatState.new()
+            s.load()
+            settle_until(line, mut s, { s => !s.busy() })
+            assert s.status is .Ready && s.messages.len() == 0
+            let _ = s.send("Buy it.")
+            settle_until(line, mut s, { s => !s.busy() })
+            assert s.status is .Asking
+            if s.asking()[0].state is .Asking(a) { s.approve(a.id) }
+            settle_until(line, mut s, { s => !s.busy() })
+            assert s.status is .Ready
+            assert s.messages[1].parts == [.Text { text: "Let me see." }, call("c1", "buy", "{\"item\":\"hat\"}", .Done { output: "Bought hat." }), .Text { text: "Bought." }]
+            s.retry()
+            settle_until(line, mut s, { s => !s.busy() })
+            assert s.messages.len() == 2 && s.messages[1].parts == [.Text { text: "Yes." }]
+            line.close()
+            let chat = other.join_ok()
+            assert shown(chat) == s.messages
+        }
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "while the model is silent the window goes on, and a stop closes the connection" {
+    provide { std.sys.Clock.Live, http.Client.Stub(answers([model("One two three."), model("Hello again.")]).with_chunk_size(330)), Turns.Counted, Turns.Stuck, std.sys.Unix.Live, std.sys.Net.Live, std.tasks.PoolTasks } {
+        let line = Line.open()?
+        defer line.release()
+        scope {
+            let other = fork { shop_clerk(line) }
+            let s = ChatState.new()
+            let _ = s.send("Count.")
+            settle_until(line, mut s, { s => s.status is .Streaming })
+            assert http.ClientStubCtrl.open_body_count() == 1
+            for _ in 0u64..1000 { line.sync(mut s) }
+            assert s.status is .Streaming
+            s.stop()
+            line.sync(mut s)
+            assert s.status is .Ready
+            assert s.messages[1].parts == [.Text { text: "One two" }]
+            let _ = s.send("Again.")
+            settle_until(line, mut s, { s => !s.busy() })
+            assert s.status is .Ready && s.messages[3].parts == [.Text { text: "Hello again." }]
+            assert http.ClientStubCtrl.open_body_count() == 0
+            line.close()
+            let chat = other.join_ok()
+            assert chat.messages.len() == 3 && !chat.messages.any({ m => m.role is .Assistant && m.parts == [.Text { text: "One two" }] })
+        }
+    }
+}
+
+test "closing the window in the middle of a reply ends the other thread" {
+    provide { std.sys.Clock.Live, http.Client.Stub(answers([model("One two three.")]).with_chunk_size(330)), Turns.Counted, Turns.Stuck, std.sys.Unix.Live, std.sys.Net.Live, std.tasks.PoolTasks } {
+        let line = Line.open()?
+        defer line.release()
+        scope {
+            let other = fork { shop_clerk(line) }
+            let s = ChatState.new()
+            let _ = s.send("Count.")
+            settle_until(line, mut s, { s => s.status is .Streaming })
+            line.close()
+            assert other.join_ok().messages.len() == 1
+        }
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "a failed run says why, and a retry goes on without asking again" {
+    let config = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(.Post, .Exact("/1"), 200, model("", [("c1", "price", "{\"item\":\"hat\"}")])))
+        .with_route(http.StubRoute.text(.Post, .Exact("/2"), 500, "{}"))
+        .with_route(http.StubRoute.text(.Post, .Exact("/3"), 200, model("Four.")))
+    provide { std.sys.Clock.Live, http.Client.Stub(config), Turns.Counted, std.sys.Unix.Live, std.sys.Net.Live, std.tasks.PoolTasks } {
+        let line = Line.open()?
+        defer line.release()
+        scope {
+            let other = fork { shop_clerk(line) }
+            let s = ChatState.new()
+            let _ = s.send("How much?")
+            settle_until(line, mut s, { s => !s.busy() })
+            assert s.status is .Failed { .. }
+            s.retry()
+            settle_until(line, mut s, { s => !s.busy() })
+            assert s.status is .Ready
+            assert s.messages[1].parts == [call("c1", "price", "{\"item\":\"hat\"}", .Done { output: "The hat costs 4." }), .Text { text: "Four." }]
+            line.close()
+            let _ = other.join_ok()
+        }
+    }
+}
+
+test "a window on the desktop follows an agent on a server" {
+    let stream = "data: {\"type\":\"TEXT_MESSAGE_START\",\"messageId\":\"m1\",\"role\":\"assistant\"}\n\ndata: {\"type\":\"TEXT_MESSAGE_CONTENT\",\"messageId\":\"m1\",\"delta\":\"Hello.\"}\n\ndata: {\"type\":\"RUN_FINISHED\",\"threadId\":\"t\",\"runId\":\"r\",\"outcome\":{\"type\":\"success\"}}\n\n"
+    let config = answers([stream.clone(), stream]).with_chunk_size(150)
+    provide { std.sys.Clock.Live, http.Client.Stub(config), Turns.Counted, Turns.Stuck, std.sys.Unix.Live, std.sys.Net.Live, std.tasks.PoolTasks } {
+        let line = Line.open()?
+        defer line.release()
+        scope {
+            let other = fork { line.follow(Remote { url: "http://shop/chat", thread: "t", headers: [("x-shop", "1")] }) }
+            let s = ChatState.new()
+            let _ = s.send("Hi")
+            settle_until(line, mut s, { s => s.status is .Streaming })
+            assert http.ClientStubCtrl.open_body_count() == 1
+            s.stop()
+            let _ = s.send("Hi again")
+            settle_until(line, mut s, { s => !s.busy() })
+            assert s.status is .Ready && s.messages[3].parts == [.Text { text: "Hello." }]
+            assert http.ClientStubCtrl.open_body_count() == 0
+            let _ = s.send("And now?")
+            settle_until(line, mut s, { s => !s.busy() })
+            assert s.status is .Failed { .. }
+            line.close()
+            other.join_ok()
+        }
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[1].headers.get("x-shop") == .Some("1")
+        assert sent[1].body is .Json { data, .. } && data.contains("Hi again") && data.contains("\"threadId\":\"t\"")
+    }
+}
+
+test "the window shows a call that the user did not allow, and what the app answered" {
+    let bodies: Vec<str> = [model("", [("c1", "buy", "{\"item\":\"hat\"}"), ("c2", "where", "{}")]), model("Then not.")]
+    provide { std.sys.Clock.Live, http.Client.Stub(answers(bodies)), Turns.Counted, std.sys.Unix.Live, std.sys.Net.Live, std.tasks.PoolTasks } {
+        let line = Line.open()?
+        defer line.release()
+        scope {
+            let other = fork { shop_clerk(line) }
+            let s = ChatState.new()
+            let _ = s.send("Buy it here.")
+            settle_until(line, mut s, { s => !s.busy() })
+            for c in s.asking() { if c.state is .Asking(a) { if a.kind is .Approval { s.deny(a.id, "Too dear.") } else { s.respond(a.id, "Oslo") } } }
+            settle_until(line, mut s, { s => !s.busy() })
+            assert s.messages[1].parts == [call("c1", "buy", "{\"item\":\"hat\"}", .Failed { why: "Too dear." }), call("c2", "where", "{}", .Done { output: "Oslo" }), .Text { text: "Then not." }]
+            line.close()
+            assert shown(other.join_ok()) == s.messages
+        }
+    }
+}

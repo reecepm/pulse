@@ -1,0 +1,199 @@
+namespace pulse
+
+/// Give it a `metadata_url` if you can host a file, or a `client_id` if you registered by hand. With neither, Pulse
+/// registers the app itself, which many servers still allow.
+pub struct McpApp {
+    pub name: str
+    /// An address of yours with HTTPS, or one on this machine such as
+    /// `http://127.0.0.1:8765/callback`.
+    pub callback: str
+    /// The address of a public JSON file about the app, a "Client ID Metadata Document". Its
+    /// `client_id` is this same address, and its `redirect_uris` hold `callback`.
+    pub metadata_url: str = ""
+    pub client_id: str = ""
+    pub client_secret: str = ""
+    /// The sign-in service that `client_id` belongs to, such as `https://auth.example.com`. A
+    /// `client_secret` needs it, so that no other service can ask for the secret.
+    pub issuer: str = ""
+}
+
+/// Store it like a password.
+@derive(std.Json, Eq)
+pub struct McpLogin {
+    /// What the user was asked to allow.
+    pub scopes: Vec<str> = []
+    priv token: str = ""
+    priv server: str
+    priv resource: str
+    priv issuer: str
+    priv token_url: str
+    priv callback: str
+    priv id: str
+    priv secret: str = ""
+    priv in_body: bool = false
+    /// In seconds since 1970, or 0 for never.
+    priv secret_until: i64 = 0
+    priv until: i64 = 0
+    priv refresh: str = ""
+}
+
+/// It holds a secret. An app on the web keeps it in the session of the browser that began it, and
+/// finishes it only when the callback comes in that same session: whoever finishes a sign-in that
+/// somebody else began uses that other person's account from then on.
+@derive(std.Json)
+pub struct McpSignIn {
+    /// Open this in the user's browser. The MCP server had a say in it, so never make it part of a
+    /// shell command.
+    pub url: str
+    /// The callback has the same `state` in its query. It tells the sign-ins of one session apart,
+    /// and does not say whose they are.
+    pub state: str
+    priv verifier: str
+    priv names_issuer: bool
+    priv login: McpLogin
+}
+
+/// When a tool fails with `ToolError.sign_in`, call this again with those `scopes`, and with
+/// `McpClient.login` as `before`.
+pub fn mcp_sign_in(request: http.ClientRequest, app: McpApp, before: Option<McpLogin> = .None, scopes: Vec<str> = []) -> McpSignIn
+    needs { http.Client, std.sys.Clock, std.sys.Random } fails { Failure }
+{
+    let local = is_local(request.url)
+    let _ = safe_url(request.url, local)?
+    let _ = safe_url(app.callback, true)?
+    if app.metadata_url.len() > 0 { let _ = safe_url(app.metadata_url, false)? }
+    if app.client_secret.len() > 0 && app.issuer.len() == 0 { fail not_ready("`McpApp.secret` needs `McpApp.issuer`.") }
+    let asked = challenge_of(request)?
+    let guard = guard_of(request.url, asked, local)?
+    let old: Option<McpLogin> = match before { .Some(b) if b.server == request.url => .Some(b.clone()), _ => .None }
+    let service = service_of(choose_issuer(guard, app, old)?, local)?
+    let past: Option<McpLogin> = match old { .Some(b) if same_issuer(b.issuer, service.issuer) => .Some(b), _ => .None }
+    let wanted: Vec<str> = match past { .Some(b) => b.scopes.clone(), .None => [] }
+    for s in if asked.scopes.len() + scopes.len() > 0 { asked.scopes } else { guard.scopes } { add_new(mut wanted, s) }
+    for s in scopes { add_new(mut wanted, s) }
+    if service.scopes.contains("offline_access") { add_new(mut wanted, "offline_access") }
+    let known = McpLogin {
+        scopes: wanted.clone(), server: request.url.clone(), resource: guard.resource.clone(), issuer: service.issuer.clone()
+        token_url: service.token_url.clone(), callback: app.callback.clone(), id: ""
+    }
+    let login = introduce(app, service, past, known)?
+    let state = random_text()?
+    let verifier = random_text()?
+    let url = service.page.clone()
+    let fields: Vec<(str, str)> = [
+        ("response_type", "code"), ("client_id", login.id.clone()), ("redirect_uri", app.callback.clone()), ("state", state.clone())
+        ("code_challenge", std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(verifier)), .UrlNoPad)), ("code_challenge_method", "S256")
+        ("resource", login.resource.clone())
+    ]
+    if wanted.len() > 0 { fields.push(("scope", std.text.join(wanted, " "))) }
+    if wanted.contains("offline_access") { fields.push(("prompt", "consent")) }
+    for (name, value) in fields {
+        let longer: str = ""
+        std.url.push_with_query(mut longer, url, name, value)
+        url = longer
+    }
+    McpSignIn { url, state, verifier, names_issuer: service.names_issuer, login }
+}
+
+/// `callback` is the address the browser came back to, or what follows its `?`. It must have come
+/// in the browser session that began the sign-in: see `McpSignIn`. This works once.
+pub fn McpSignIn.finish(p: McpSignIn, callback: str) -> McpLogin needs { http.Client, std.sys.Clock } fails { Failure } {
+    let query: str = if callback.contains("?") { callback[(callback.find("?") ?? 0) + 1..callback.len()].clone() } else { callback.clone() }
+    if query.contains("#") { query = query[0..query.find("#") ?? 0].clone() }
+    if field_of(query, "state") != p.state { fail Failure { kind: .Auth, message: "This answer belongs to another sign-in." } }
+    let issuer = field_of(query, "iss")
+    if issuer != p.login.issuer && (issuer.len() > 0 || p.names_issuer) { fail Failure { kind: .Auth, message: "This answer came from another sign-in service than the one that was asked." } }
+    let wrong = field_of(query, "error")
+    if wrong.len() > 0 {
+        let why = field_of(query, "error_description")
+        fail Failure { kind: .Auth, code: wrong.clone(), message: if wrong == "access_denied" { "The user did not allow the sign-in." } else { "The sign-in failed: ${if why.len() > 0 { why } else { wrong }}" } }
+    }
+    let code = field_of(query, "code")
+    if code.len() == 0 { fail Failure { kind: .Auth, message: "The sign-in came back without a code." } }
+    let login = p.login.clone()
+    login.take_token([("grant_type", "authorization_code"), ("code", code), ("redirect_uri", login.callback.clone()), ("code_verifier", p.verifier.clone())])?
+    login
+}
+
+/// Does nothing while the token has more than a minute left, unless `anyway`. Store the login when
+/// this returns `true`, because most services take the old one back. Do this before
+/// `pulse.mcp_connect`, which renews its own copy: renewing two copies of one login can end it.
+///
+/// Fails with `.Auth` when the user has to sign in again.
+pub fn McpLogin.renew(mut l: McpLogin, anyway: bool = false) -> bool needs { http.Client, std.sys.Clock } fails { Failure } {
+    let left = l.until - seconds_now()
+    if !anyway && (l.until == 0 || left >= 60 || (l.refresh.len() == 0 && left > 0)) { return false }
+    if l.refresh.len() == 0 { fail Failure { kind: .Auth, message: "The sign-in has run out. The user has to sign in again." } }
+    l.take_token([("grant_type", "refresh_token"), ("refresh_token", l.refresh.clone())])?
+    true
+}
+
+priv fn McpLogin.take_token(mut l: McpLogin, move fields: Vec<(str, str)>) needs { http.Client, std.sys.Clock } fails { Failure } {
+    fields.push(("resource", l.resource.clone()))
+    let request = http.ClientRequest.post(l.token_url)
+    if l.secret.len() > 0 && !l.in_body {
+        let pair: str = ""
+        std.url.encode_form(mut pair, l.id)
+        pair.push(":")
+        std.url.encode_form(mut pair, l.secret)
+        request = with_valid_header(request, "authorization", "Basic ${std.enc.base64_str(std.bytes.of_str(pair), .Standard)}")
+    } else {
+        fields.push(("client_id", l.id.clone()))
+        if l.secret.len() > 0 { fields.push(("client_secret", l.secret.clone())) }
+    }
+    let body: str = ""
+    for (name, value) in fields {
+        if body.len() > 0 { body.push("&") }
+        std.url.push_query(mut body, name, value)
+    }
+    let asked_at = seconds_now()
+    let (status, reply) = send_small(with_valid_header(with_valid_header(request.with_text_body(body), "content-type", "application/x-www-form-urlencoded"), "accept", "application/json"))?
+    if status != 200 { fail token_refused(status, reply) }
+    try {
+        let c = std.json.Cursor.new(reply)
+        let token = label(c, "access_token")?
+        if token.len() == 0 || std.text.ascii_lower_str(label(c, "token_type")?) != "bearer" { fail strange_service(l.issuer) }
+        l.token = token
+        let lasts = seconds_in(c, "expires_in")?
+        l.until = if lasts > 0 { asked_at + lasts } else { 0 }
+        let refresh = label(c, "refresh_token")?
+        if refresh.len() > 0 { l.refresh = refresh }
+    } catch {
+        std.json.Bad { .. } => fail strange_service(l.issuer)
+        _ => ?
+    }
+}
+
+priv fn field_of(query: str, name: str) -> str { std.url.query_param(query, name) ?? "" }
+
+priv fn token_refused(status: u16, reply: str) -> Failure {
+    let (code, why) = try {
+        let c = std.json.Cursor.new(reply)
+        (label(c, "error")?, label(c, "error_description")?)
+    } catch { std.json.Bad { .. } => ("", "") }
+    if status >= 500 || status == 429 { return Failure { kind: if status == 429 { .RateLimited } else { .Server }, status, code, retryable: true, message: "The sign-in service answered with status $status." } }
+    if code == "invalid_grant" { return Failure { kind: .Auth, status, code, message: "The sign-in is over. The user has to sign in again." } }
+    Failure { kind: .Auth, status, message: "The sign-in service refused: ${if why.len() > 0 { why } else if code.len() > 0 { code.clone() } else { "status $status" }}", code }
+}
+
+priv fn random_text() -> str needs { std.sys.Random } fails { Failure } {
+    let bytes = try { std.sys.Random.bytes(32)? } catch { _ => fail not_ready("This machine gave no random numbers.") }
+    if bytes.len() != 32 { fail not_ready("This machine gave no random numbers.") }
+    std.enc.base64_str(bytes, .UrlNoPad)
+}
+
+priv fn seconds_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000000 }
+
+priv const A_CENTURY: f64 = 3155760000.0
+
+/// Some services write the number as text, and others leave it out, which counts as 0.
+priv fn seconds_in(c: std.json.Cursor, name: str) -> i64 fails { std.json.Bad } {
+    let .Some(v) = c.opt_field(name)? else { return 0 }
+    let text = if v.kind()? is .Str { v.as_str()? } else { std.text.from_utf8_lossy(v.raw()?) }
+    let seconds = (try std.num.parse_f64(text)).ok() ?? 0.0
+    if seconds > 0.0 { std.num.min<f64>(seconds, A_CENTURY).to_i64() } else { 0 }
+}
+
+priv fn not_ready(message: str) -> Failure { Failure { kind: .Rejected, message: message.clone() } }
+
+priv fn strange_service(issuer: str) -> Failure { Failure { kind: .Auth, message: "The answer of the sign-in service `$issuer` cannot be read." } }

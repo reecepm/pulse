@@ -1,0 +1,278 @@
+namespace pulse
+
+const KITE: str = "a2l0ZQ=="
+
+layer Batches.Counted: http.Client needs { http.Client } {
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } { http.Client.open(numbered(req, count.fetch_add(1, .SeqCst) + 1))? }
+    fn execute_all(reqs: [http.ClientRequest], _most: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
+        for r in reqs { out.push(try http.Client.execute(numbered(r, count.fetch_add(1, .SeqCst) + 1))) }
+        out
+    }
+    ..
+}
+
+fn numbered(r: http.ClientRequest, n: u64) -> http.ClientRequest { http.ClientRequest { url: "http://model/$n", ..r.clone() } }
+
+fn body_json(r: http.ClientRequest) -> str { if r.body is .Json { data, .. } { data.clone() } else { "" } }
+
+fn form_text(r: http.ClientRequest) -> str { if r.body is .Bytes { data } { std.text.from_utf8_lossy(data) } else { "" } }
+
+fn answered_in_turn(answers: Vec<(u16, str)>) -> http.ClientStubConfig {
+    let c = http.ClientStubConfig.empty()
+    for i in 0..answers.len() {
+        let n = i + 1
+        c = c.with_route(http.StubRoute.text(.Post, .Exact("/$n"), answers[i].0, answers[i].1))
+    }
+    c
+}
+
+fn gemini_drew(data: str) -> str { "{\"status\":\"completed\",\"steps\":[{\"type\":\"thought\"},{\"type\":\"model_output\",\"content\":[{\"type\":\"image\",\"mime_type\":\"image/png\",\"data\":\"$data\"}]}],\"usage\":{\"total_input_tokens\":5,\"total_output_tokens\":70}}" }
+
+fn gemini_blocked_with(code: str) -> str { "{\"status\":\"failed\",\"error\":{\"code\":\"$code\",\"message\":\"This kite cannot be shown.\"}}" }
+
+test "OpenAI draws from words, and edits when it gets pictures" {
+    let made = ImageProvider.request(openai("gpt-image-test", "k"), ImageRequest { prompt: "A red kite.", count: 2, ratio: "16:9", media_type: "image/webp" })?
+    assert made.url == "https://api.openai.com/v1/images/generations"
+    assert body_json(made) == r#"{"model":"gpt-image-test","prompt":"A red kite.","n":2,"size":"1360x768","output_format":"webp"}"#
+    let kite = File { media_type: "image/png", data: KITE.clone() }
+    let edited = ImageProvider.request(openai("gpt-image-test", "k"), ImageRequest { prompt: "Make it blue.", images: [kite.clone(), File { media_type: "image/png", url: "https://pictures.test/sky.png" }], mask: .Some(kite), size: "512x512", ratio: "1:1" })?
+    assert edited.url == "https://api.openai.com/v1/images/edits"
+    assert body_json(edited) == r#"{"model":"gpt-image-test","prompt":"Make it blue.","images":[{"image_url":"data:image/png;base64,a2l0ZQ=="},{"image_url":"https://pictures.test/sky.png"}],"mask":{"image_url":"data:image/png;base64,a2l0ZQ=="},"n":1,"size":"512x512"}"#
+}
+
+test "Gemini draws from words and pictures" {
+    let r = ImageProvider.request(gemini("gemini-image-test", "k"), ImageRequest { prompt: "Make it blue.", images: [File { media_type: "image/png", data: KITE.clone() }], ratio: "3:2", media_type: "image/jpeg" })?
+    assert r.url == "https://generativelanguage.googleapis.com/v1beta/interactions"
+    assert body_json(r) == r#"{"model":"gemini-image-test","stream":false,"store":false,"input":[{"type":"user_input","content":[{"type":"text","text":"Make it blue."},{"type":"image","mime_type":"image/png","data":"a2l0ZQ=="}]}],"response_format":{"type":"image","mime_type":"image/jpeg","aspect_ratio":"3:2"}}"#
+}
+
+test "a wish that the provider cannot fulfil fails before anything is sent" {
+    let model = gemini("gemini-image-test", "k")
+    for want in [
+        ImageRequest { prompt: "x", size: "512x512" }
+        ImageRequest { prompt: "x", media_type: "image/webp" }
+        ImageRequest { prompt: "x", mask: .Some(File { media_type: "image/png", data: KITE.clone() }) }
+    ] { assert (try ImageProvider.request(model, want)) is .Err(Failure { kind: .Rejected, .. }) }
+    for ratio in ["4:1", "1:4", "wide", "0:1", "1:2:3"] {
+        assert (try ImageProvider.request(openai("m", "k"), ImageRequest { prompt: "x", ratio: ratio.clone() })) is .Err(Failure { kind: .Rejected, .. })
+    }
+}
+
+test "pictures come back as files with their type and their tokens" {
+    provide { http.Client.Stub(answered_in_turn([(200, r#"{"created":1,"output_format":"jpeg","data":[{"b64_json":"a2l0ZQ=="},{"url":"https://pictures.test/1"}],"usage":{"input_tokens":4,"output_tokens":90}}"#)])), Batches.Counted, std.sys.Clock.Fixed } {
+        let got = image(openai("m", "k"), ImageRequest { prompt: "A kite.", count: 2 })?
+        assert got.files == [File { media_type: "image/jpeg", data: KITE.clone() }, File { media_type: "image/jpeg", url: "https://pictures.test/1" }]
+        assert got.usage == Usage { input: 4, output: 90 }
+        assert got.refused.len() == 0
+        assert got.files[0].bytes() is .Some(b) && b.eq(b"kite")
+    }
+}
+
+test "more pictures than one request makes are drawn with several" {
+    let one = "{\"b64_json\":\"$KITE\"}"
+    let ten: Vec<str> = [one.clone() for _ in 0..10]
+    provide { http.Client.Stub(answered_in_turn([(200, "{\"data\":[${std.text.join(ten, ",")}]}"), (200, "{\"data\":[$one,$one]}")])), Batches.Counted, std.sys.Clock.Fixed } {
+        assert image(openai("m", "k"), ImageRequest { prompt: "Kites.", count: 12 })?.files.len() == 12
+        let asked = [body_json(r) for r in http.ClientStubCtrl.requests()]
+        assert asked.len() == 2 && asked[0].contains("\"n\":10") && asked[1].contains("\"n\":2")
+    }
+}
+
+test "only the picture that failed is asked for again" {
+    provide { http.Client.Stub(answered_in_turn([(200, gemini_drew("b25l")), (503, "busy"), (200, gemini_drew("dHdv")), (200, gemini_drew("dGhyZWU="))])), Batches.Counted, std.sys.Clock.Fixed } {
+        let got = image(gemini("m", "k"), ImageRequest { prompt: "A kite.", count: 3 })?
+        assert [f.data.clone() for f in got.files] == ["b25l", "dHdv", "dGhyZWU="]
+        assert got.usage == Usage { input: 15, output: 210 }
+        assert http.ClientStubCtrl.request_count() == 4
+    }
+}
+
+test "a refused picture leaves the others, whether the refusal is a reply or a status" {
+    for (status, body) in [(200u16, gemini_blocked_with("safety")), (400u16, gemini_blocked_with("prohibited_content"))] {
+        provide { http.Client.Stub(answered_in_turn([(200, gemini_drew("b25l")), (status, body.clone()), (200, gemini_drew("dHdv"))])), Batches.Counted, std.sys.Clock.Fixed } {
+            let got = image(gemini("m", "k"), ImageRequest { prompt: "A kite.", count: 3 })?
+            assert [f.data.clone() for f in got.files] == ["b25l", "dHdv"]
+            assert got.refused == ["This kite cannot be shown."]
+            assert http.ClientStubCtrl.request_count() == 3
+        }
+    }
+    let one = r#"{"data":[{"b64_json":"a2l0ZQ=="}]}"#
+    provide { http.Client.Stub(answered_in_turn([(200, one.clone()), (400, r#"{"error":{"code":"moderation_blocked","message":"Not this kite."}}"#)])), Batches.Counted, std.sys.Clock.Fixed } {
+        let got = image(openai("m", "k"), ImageRequest { prompt: "A kite.", count: 11 })?
+        assert got.files.len() == 1 && got.refused == ["Not this kite."]
+    }
+}
+
+test "every reason for which Gemini blocks a picture is final" {
+    for code in ["safety", "image_safety", "image_prohibited_content", "image_recitation", "image_other"] {
+        provide { http.Client.Stub(answered_in_turn([(200, gemini_blocked_with(code))])), Batches.Counted, std.sys.Clock.Fixed } {
+            let got = try image(gemini("m", "k"), ImageRequest { prompt: "A kite." })
+            assert got == .Err(Failure { kind: .Output, message: "The provider did not draw this: This kite cannot be shown." })
+            assert http.ClientStubCtrl.request_count() == 1
+        }
+    }
+}
+
+test "a model that writes in place of drawing has refused" {
+    provide { http.Client.Stub(answered_in_turn([(200, r#"{"status":"completed","steps":[{"type":"model_output","content":[{"type":"text","text":"I would rather not."}]}]}"#)])), Batches.Counted, std.sys.Clock.Fixed } {
+        let got = try image(gemini("m", "k"), ImageRequest { prompt: "A kite." })
+        assert got is .Err(Failure { kind: .Output, retryable: false, message, .. }) && message == "The provider did not draw this: I would rather not."
+    }
+}
+
+test "a bad key fails all the pictures" {
+    provide { http.Client.Stub(answered_in_turn([(200, gemini_drew("b25l")), (401, r#"{"error":{"code":"authentication","message":"Unknown key."}}"#)])), Batches.Counted, std.sys.Clock.Fixed } {
+        assert (try image(gemini("m", "k"), ImageRequest { prompt: "A kite.", count: 2 })) is .Err(Failure { kind: .Auth, .. })
+    }
+}
+
+test "each provider is asked to speak in its own way" {
+    let want = SpeechRequest { text: "Mind the gap.", voice: "marin", media_type: "audio/mpeg", speed: 1.25, style: "Calm." }
+    assert body_json(SpeechProvider.request(openai("tts-test", "k"), want)?) == r#"{"model":"tts-test","input":"Mind the gap.","voice":"marin","response_format":"mp3","speed":1.25,"instructions":"Calm."}"#
+    assert body_json(SpeechProvider.request(openai("tts-test", "k"), SpeechRequest { text: "Hi.", voice: "voice_test1" })?) == r#"{"model":"tts-test","input":"Hi.","voice":{"id":"voice_test1"}}"#
+    assert body_json(SpeechProvider.request(gemini("tts-test", "k"), SpeechRequest { text: "Mind the gap.", voice: "Puck", style: "Calm." })?) == r#"{"model":"tts-test","stream":true,"store":false,"input":[{"type":"user_input","content":[{"type":"text","text":"Mind the gap.","annotations":[{"type":"speech_metadata","style":"Calm."}]}]}],"response_format":{"type":"audio","mime_type":"audio/l16"},"generation_config":{"speech_config":[{"voice":"Puck"}]}}"#
+    assert (try SpeechProvider.request(gemini("tts-test", "k"), want)) is .Err(Failure { kind: .Rejected, .. })
+    assert (try SpeechProvider.request(openai("tts-test", "k"), SpeechRequest { text: "Hi." })) is .Err(Failure { kind: .Rejected, .. })
+}
+
+test "speech that streams as bare samples becomes a whole WAV" {
+    provide { std.sys.Host } {
+        let body = recording("media-speech-gemini")?
+        for size in [1u64, 0u64] {
+            provide { http.Client.Stub(answered_in_turn([(200, body.clone())]).with_chunk_size(size)), Batches.Counted, std.sys.Clock.Fixed } {
+                let got = speak(gemini("tts-test", "k"), SpeechRequest { text: "Hi." })?
+                assert got.media_type == "audio/wav" && got.usage == Usage { input: 6, output: 31 }
+                assert got.audio.len() == 50
+                assert got.audio[0..4].eq(b"RIFF") && got.audio[4..8].eq(b"\x2a\x00\x00\x00")
+                assert got.audio[24..28].eq(b"\x80\x3e\x00\x00")
+                assert got.audio[40..44].eq(b"\x06\x00\x00\x00") && got.audio[44..50].eq(b"\x10\x20\x30\x40\x50\x60")
+            }
+        }
+        provide { http.Client.Stub(answered_in_turn([(200, body)])), Batches.Counted, std.sys.Clock.Fixed } {
+            let got = speak(gemini("tts-test", "k"), SpeechRequest { text: "Hi.", media_type: "audio/pcm" })?
+            assert got.media_type == "audio/pcm;rate=16000" && got.audio == b"\x10\x20\x30\x40\x50\x60".to_vec()
+        }
+    }
+}
+
+test "speech from OpenAI is the body of its response" {
+    provide { http.Client.Stub(answered_in_turn([(200, "sound")])), Batches.Counted, std.sys.Clock.Fixed } {
+        let got = speak(openai("tts-test", "k"), SpeechRequest { text: "Hi.", voice: "marin" })?
+        assert got == Speech { audio: b"sound".to_vec(), media_type: "audio/mpeg" }
+    }
+    provide { http.Client.Stub(answered_in_turn([(200, "")])), Batches.Counted, std.sys.Clock.Fixed } {
+        assert (try speak(openai("tts-test", "k"), SpeechRequest { text: "Hi.", voice: "marin" })) is .Err(Failure { kind: .Output, .. })
+    }
+}
+
+test "speech that is cut off after some of it played is not asked for again" {
+    provide { std.sys.Host } {
+        let whole = recording("media-speech-gemini")?
+        let half: str = whole[0..whole.find("{\"event_type\":\"step.stop\"") ?? 0].clone()
+        provide { http.Client.Stub(answered_in_turn([(200, half), (200, whole)])), Batches.Counted, std.sys.Clock.Fixed } {
+            let played: u64 = 0
+            let got = try speak_live(gemini("tts-test", "k"), SpeechRequest { text: "Hi.", media_type: "audio/pcm" }, { b => played += b.len() })
+            assert got is .Err(Failure { kind: .Network, .. })
+            assert played == 6 && http.ClientStubCtrl.request_count() == 1
+        }
+    }
+}
+
+test "speech that is cut off before any of it played is asked for again" {
+    provide { std.sys.Host } {
+        let whole = recording("media-speech-gemini")?
+        let start: str = whole[0..whole.find("{\"event_type\":\"step.delta\"") ?? 0].clone()
+        provide { http.Client.Stub(answered_in_turn([(200, start), (200, whole)])), Batches.Counted, std.sys.Clock.Fixed } {
+            assert speak(gemini("tts-test", "k"), SpeechRequest { text: "Hi.", media_type: "audio/pcm" })?.audio.len() == 6
+            assert http.ClientStubCtrl.request_count() == 2
+        }
+    }
+}
+
+test "speech that Gemini blocks is a refusal" {
+    let body = events_of([r#"{"event_type":"error","error":{"code":"safety","message":"This cannot be said."}}"#])
+    provide { http.Client.Stub(answered_in_turn([(200, body)])), Batches.Counted, std.sys.Clock.Fixed } {
+        assert (try speak(gemini("tts-test", "k"), SpeechRequest { text: "Hi." })) is .Err(Failure { kind: .Output, message, .. }) && message == "This cannot be said."
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "OpenAI gets a recording as a form" {
+    let audio = File { media_type: "audio/x-wav", data: KITE.clone() }
+    let r = TranscriptProvider.request(openai("gpt-4o-transcribe-diarize", "k"), TranscriptRequest { audio: audio.clone(), languages: ["en"], speakers: true }, true)?
+    assert r.url == "https://api.openai.com/v1/audio/transcriptions"
+    let mark: str = (r.headers.get("content-type") ?? "").replace("multipart/form-data; boundary=", "")
+    let field = "content-disposition: form-data; name="
+    assert mark.starts_with("pulse-")
+    assert form_text(r) == "--$mark\r\n$field\"model\"\r\n\r\ngpt-4o-transcribe-diarize\r\n--$mark\r\n$field\"language\"\r\n\r\nen\r\n--$mark\r\n$field\"response_format\"\r\n\r\ndiarized_json\r\n--$mark\r\n$field\"chunking_strategy\"\r\n\r\nauto\r\n--$mark\r\n$field\"stream\"\r\n\r\ntrue\r\n--$mark\r\n$field\"file\"; filename=\"audio.wav\"\r\ncontent-type: audio/x-wav\r\n\r\nkite\r\n--$mark--\r\n"
+    let timed = form_text(TranscriptProvider.request(OpenAI { extra: r#"{"temperature":0.2,"prompt":"Ferries"}"#, ..openai("whisper-1", "k") }, TranscriptRequest { audio, timestamps: true }, true)?)
+    assert timed.contains("\"response_format\"\r\n\r\nverbose_json") && !timed.contains("\"stream\"")
+    assert timed.contains("\"temperature\"\r\n\r\n0.2") && timed.contains("\"prompt\"\r\n\r\nFerries")
+}
+
+test "a recording that OpenAI cannot take fails before it is sent" {
+    let audio = File { media_type: "audio/wav", data: KITE.clone() }
+    let wrong = [
+        ("gpt-transcribe", TranscriptRequest { audio: audio.clone(), speakers: true })
+        ("gpt-transcribe", TranscriptRequest { audio: audio.clone(), timestamps: true })
+        ("whisper-1", TranscriptRequest { audio: audio.clone(), keywords: ["Oslo"] })
+        ("whisper-1", TranscriptRequest { audio: File { media_type: "audio/midi", data: KITE.clone() } })
+        ("whisper-1", TranscriptRequest { audio: File { media_type: "audio/wav", url: "https://sounds.test/1" } })
+    ]
+    for (model, want) in wrong { assert (try TranscriptProvider.request(openai(model, "k"), want, false)) is .Err(Failure { kind: .Rejected, .. }) }
+}
+
+test "Gemini is told what to listen for" {
+    let r = TranscriptProvider.request(gemini("hear-test", "k"), TranscriptRequest { audio: File { media_type: "audio/wav", data: KITE.clone() }, languages: ["en"], keywords: ["Oslo"], timestamps: true, speakers: true }, false)?
+    assert body_json(r) == r#"{"model":"hear-test","stream":false,"store":false,"input":[{"type":"user_input","content":[{"type":"audio","mime_type":"audio/wav","data":"a2l0ZQ=="}]}],"generation_config":{"transcription_config":{"language_codes":["en"],"custom_vocabulary":["Oslo"],"mode":{"type":"verbatim","timestamp_granularities":["word"],"diarization_mode":"speaker"}}}}"#
+}
+
+test "a transcript arrives piece by piece with its speakers" {
+    provide { std.sys.Host } {
+        let body = recording("media-transcript-openai")?
+        provide { http.Client.Stub(answered_in_turn([(200, body)])), Batches.Counted, std.sys.Clock.Fixed } {
+            let seen: Vec<str> = []
+            let got = transcribe_live(openai("gpt-4o-transcribe-diarize", "k"), TranscriptRequest { audio: File { media_type: "audio/wav", data: KITE.clone() }, speakers: true }, { t => seen.push(t.clone()) })?
+            assert std.text.join(seen, "") == got.text && got.text == "The ferry leaves at nine. From which pier?"
+            assert got.pieces == [Utterance { text: "The ferry leaves at nine.", start_ms: 250, end_ms: 1750, speaker: "A" }, Utterance { text: "From which pier?", start_ms: 2000, end_ms: 3100, speaker: "B" }]
+            assert got.usage == Usage { input: 44, output: 12 }
+        }
+    }
+}
+
+test "text that arrives together with an error is not shown twice" {
+    provide { std.sys.Host } {
+        let audio = File { media_type: "audio/wav", data: KITE.clone() }
+        let failed = events_of([r#"{"type":"transcript.text.delta","delta":"The ferry "}"#, r#"{"type":"error","error":{"code":"server_error","message":"Lost."}}"#])
+        let whole = recording("media-transcript-openai")?
+        provide { http.Client.Stub(answered_in_turn([(200, failed), (200, whole)])), Batches.Counted, std.sys.Clock.Fixed } {
+            let seen: str = ""
+            let got = transcribe_live(openai("gpt-4o-transcribe-diarize", "k"), TranscriptRequest { audio }, { t => seen.push(t) })?
+            assert seen == got.text && http.ClientStubCtrl.request_count() == 2
+        }
+    }
+}
+
+test "a transcript that comes whole keeps its times" {
+    let audio = File { media_type: "audio/wav", data: KITE.clone() }
+    provide { http.Client.Stub(answered_in_turn([(200, r#"{"text":"Nine o'clock.","language":"english","duration":1.25,"words":[{"word":"Nine","start":0.1,"end":0.4},{"word":"o'clock","start":0.4,"end":1.2}]}"#)])), Batches.Counted, std.sys.Clock.Fixed } {
+        let got = transcribe(openai("whisper-1", "k"), TranscriptRequest { audio: audio.clone(), timestamps: true })?
+        assert got == Transcript { text: "Nine o'clock.", languages: ["english"], length_ms: 1250, pieces: [Utterance { text: "Nine", start_ms: 100, end_ms: 400 }, Utterance { text: "o'clock", start_ms: 400, end_ms: 1200 }] }
+    }
+    let words = r#"{"status":"completed","steps":[{"type":"model_output","content":[{"type":"text","text":"Nine o'clock.","annotations":[{"type":"word_info","text":"Nine","start_offset":"0.1s","end_offset":"0.4s","speaker":"1","language_code":"en"},{"type":"word_info","text":"o'clock","start_offset":"0.4s","end_offset":"1.2s","speaker":"1","language_code":"en"}]}]}],"usage":{"total_input_tokens":40,"total_output_tokens":4}}"#
+    provide { http.Client.Stub(answered_in_turn([(200, words)])), Batches.Counted, std.sys.Clock.Fixed } {
+        let got = transcribe(gemini("hear-test", "k"), TranscriptRequest { audio, timestamps: true })?
+        assert got.text == "Nine o'clock." && got.languages == ["en"] && got.usage == Usage { input: 40, output: 4 }
+        assert got.pieces[1] == Utterance { text: "o'clock", start_ms: 400, end_ms: 1200, speaker: "1" }
+    }
+}
+
+test "nothing to say and nothing to hear fail without a request" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        assert (try speak(openai("m", "k"), SpeechRequest { text: "  ", voice: "marin" })) is .Err(Failure { kind: .Rejected, .. })
+        assert (try transcribe(openai("m", "k"), TranscriptRequest { audio: File { media_type: "audio/wav" } })) is .Err(Failure { kind: .Rejected, .. })
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}

@@ -1,0 +1,158 @@
+namespace pulse.curl
+
+struct Fate { status: u16 = 0, body: str = "", end: str = "" }
+
+fn fates(count: u64) -> Vec<Fate> needs { pulse.Wire } fails { pulse.Failure } {
+    let out = [Fate {} for _ in 0..count]
+    let open = count
+    while open > 0 {
+        for (tag, heard) in pulse.Wire.hear(1000)? {
+            match heard {
+                .Began { status, .. } => out[tag].status = status
+                .Bytes(data) => out[tag].body.push(std.text.from_utf8_lossy(data))
+                .Ended => { out[tag].end = "done"; open -= 1 }
+                .Lost(e) => { out[tag].end = e.describe(); open -= 1 }
+            }
+        }
+    }
+    out
+}
+
+fn serve_together(at: std.os.Fd, count: u64) needs { std.sys.Net } {
+    let open = Vec.new_linear<std.os.Fd>()
+    for _ in 0..count {
+        let came = try std.sys.Net.accept(at)
+        if move came is .Ok(fd) { open.push_linear(move fd) }
+    }
+    Vec.drain_with(move open, { move fd =>
+        let path = hear_request(fd).split(" ")[1].clone()
+        let _ = try std.sys.Net.send(fd, reply(path))
+        std.sys.Net.close_quiet(move fd)
+    })
+}
+
+test "many requests are open at once on one thread, each with its own answer" {
+    provide { Curl, Wire.Curl(Config {}), std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let l = listener()?
+        defer std.sys.Net.close_quiet(move l)
+        let base = url_of(l, "")?
+        for i in 0..50 { pulse.Wire.send(i, http.ClientRequest.get("$base/$i")) }
+        let (got, _) = all { fates(50)?, serve_together(l, 50) }
+        for i in 0..50 { assert got[i].status == 200 && got[i].body == "/$i" && got[i].end == "done" }
+    }
+}
+
+test "a request that falls silent does not hold up the others" {
+    provide { Curl, Wire.Curl(Config {}), std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let quiet = listener()?
+        defer std.sys.Net.close_quiet(move quiet)
+        let busy = listener()?
+        defer std.sys.Net.close_quiet(move busy)
+        let url = url_of(quiet, "/")?
+        pulse.Wire.send(0, http.ClientRequest.get(url).with_timeout(within(300, 5000)))
+        pulse.Wire.send(1, http.ClientRequest.get(url_of(busy, "/")?).with_timeout(within(5000, 300)))
+        let (got, _, _) = all {
+            fates(2)?,
+            serve(quiet, [.Hear, .Gone]),
+            serve(busy, [.Hear, .Say(STREAM), .Say("a"), .Wait { ms: 200 }, .Say("b"), .Wait { ms: 200 }, .Say("c")]),
+        }
+        assert got[0].end == "GET $url: timed out during headers" && got[0].status == 0
+        assert got[1].end == "done" && got[1].body == "abc"
+    }
+}
+
+test "a request that cannot be sent is lost under its own tag" {
+    provide { Curl, Wire.Curl(Config {}) } {
+        pulse.Wire.send(0, http.ClientRequest.get("http://127.0.0.1:1/a?key=sk_invented"))
+        pulse.Wire.send(1, http.ClientRequest.post("http://example.invalid/b"))
+        pulse.Wire.send(2, http.ClientRequest.get("http://127.0.0.1:port/"))
+        let got = fates(3)?
+        assert got[0].end.starts_with("GET http://127.0.0.1:1/a: connect: ")
+        assert got[1].end == "POST http://example.invalid/b: http is not allowed"
+        assert got[2].end.starts_with("GET : invalid url: ")
+    }
+}
+
+test "plain HTTP reaches this machine and no other, unless the setting allows it" {
+    let here = ["http://127.0.0.1:1/", "http://127.1.2.3:1/", "http://localhost:1/", "http://LOCALHOST:1/", "http://[::1]:1/"]
+    let away = ["http://192.0.2.1/", "http://[2001:db8::1]/", "http://localhost.example.invalid/", "http://127.0.0.1.example.invalid/", "http://127.0.0.1@192.0.2.1/", "http://[::]/"]
+    provide { Curl, Wire.Curl(Config {}) } {
+        for i in 0..here.len() { pulse.Wire.send(i, http.ClientRequest.get(here[i]).with_timeout(http.ClientTimeout { connect_ms: 500, ..within(500, 500) })) }
+        for f in fates(here.len())? { assert !f.end.ends_with("http is not allowed") }
+        for i in 0..away.len() { pulse.Wire.send(i, http.ClientRequest.get(away[i])) }
+        for f in fates(away.len())? { assert f.end.ends_with("http is not allowed") }
+    }
+    provide { Curl, Wire.Curl(Config { allow_http: true }) } {
+        pulse.Wire.send(0, http.ClientRequest.get("http://192.0.2.1/").with_timeout(http.ClientTimeout { connect_ms: 100, ..within(500, 500) }))
+        assert std.text.contains(fates(1)?[0].end, "connect")
+    }
+}
+
+test "a wait for news is short enough to look for cancellation" {
+    provide { Curl, Wire.Curl(Config {}), std.sys.Clock.Live } {
+        let from = std.sys.Clock.now()
+        assert pulse.Wire.hear(5000)?.len() == 0
+        assert std.sys.Clock.now() - from < 1000000000
+    }
+}
+
+test "a failure names its method, URL and phase, and no secret" {
+    let said = "POST https://ada:pw@api.example:8443/v1/say?key=sk_invented#part\nno luck"
+    for (kind, number, want) in [
+        (4u32, 6u32, "dns api.example: no luck"),
+        (4, 7, "connect: no luck"),
+        (4, 35, "tls handshake: no luck"),
+        (4, 60, "tls bad certificate: no luck"),
+        (4, 56, "transport: no luck"),
+        (5, 56, "body read: no luck"),
+        (6, 0, "timed out during connect"),
+        (6, 1, "timed out during headers"),
+        (6, 2, "timed out during idle"),
+        (6, 3, "timed out during total"),
+    ] {
+        assert lost(kind, number, said).describe() == "POST https://api.example:8443/v1/say: $want"
+    }
+}
+
+fn everyone(url: str, question: str) -> str needs { pulse.Wire, std.sys.Clock } fails { pulse.Failure } {
+    let chat = pulse.Chat.new()
+    chat.user(question)
+    let chats: Vec<pulse.Chat> = [chat]
+    let agent = pulse.Agent { model: pulse.Anthropic { base_url: url.clone(), ..pulse.anthropic("m", "k") } }
+    let out = pulse.run_all(agent, mut chats, 8, { _, _ => () }, { (_: u64, _: pulse.NoTools, _: pulse.ToolCall) -> Result<str, pulse.ToolError> => .Ok("") })?
+    match out[0] { .Ok(r) => r.text.clone(), .Err(f) => f.message.clone() }
+}
+
+fn says(text: str) -> str {
+    let out: str = STREAM.clone()
+    for line in [
+        r#"{"type":"message_start","message":{"usage":{"input_tokens":1,"output_tokens":1}}}"#,
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+        "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"$text\"}}",
+        r#"{"type":"content_block_stop","index":0}"#,
+        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}"#,
+        r#"{"type":"message_stop"}"#,
+    ] { out.push("data: $line\n\n") }
+    out
+}
+
+test "chats that ran out of time leave nothing for the next ones to hear" {
+    provide { Curl, Wire.Curl(Config {}), std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let slow = listener()?
+        defer std.sys.Net.close_quiet(move slow)
+        let fast = listener()?
+        defer std.sys.Net.close_quiet(move fast)
+        let slow_url = url_of(slow, "")?
+        let fast_url = url_of(fast, "")?
+        let (got, _, _) = all {
+            {
+                let first: Option<str> = try { with_timeout(std.time.millis(200)) { everyone(slow_url, "What did Ada earn?")? } }
+                assert first is .None
+                everyone(fast_url, "What did Bob earn?")?
+            },
+            serve(slow, [.Hear, .Wait { ms: 400 }, .Say(says("Ada: 10")), .Wait { ms: 50 }]),
+            serve(fast, [.Hear, .Wait { ms: 700 }, .Say(says("Bob: 20"))]),
+        }
+        assert got == "Bob: 20"
+    }
+}

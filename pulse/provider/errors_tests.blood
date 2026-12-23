@@ -1,0 +1,61 @@
+namespace pulse
+
+fn stream_error(json: str) -> Failure {
+    try { copied_error(std.json.Cursor.new(json), 0)? } catch { std.json.Bad { .. } => Failure { kind: .Output, message: "not JSON" } }
+}
+
+test "inside a stream only an error that can pass is worth another try" {
+    for code in ["server_error", "vector_store_timeout", "rate_limit_exceeded", "rate_limit_error", "too_many_requests", "api_error", "overloaded_error", "service_unavailable", "deadline_exceeded", "gateway_timeout", "malformed_function_call", "429", "500", "503"] {
+        assert stream_error("{\"error\":{\"code\":\"$code\",\"message\":\"m\"}}").retryable
+    }
+    for code in ["invalid_prompt", "context_length_exceeded", "insufficient_quota", "api_key_spend_limit_exceeded", "image_parse_error", "400", "77", ""] {
+        let f = stream_error("{\"error\":{\"code\":\"$code\",\"message\":\"m\"}}")
+        assert !f.retryable && f.kind == .Rejected && f.message == "m"
+    }
+}
+
+test "a number for a code counts like a status" {
+    assert stream_error(r#"{"error":{"code":429,"message":"Slow down."}}"#) == Failure { kind: .RateLimited, message: "Slow down.", retryable: true, status: 429, code: "429" }
+}
+
+test "of the two names of an error the known one decides, and the exact one is reported" {
+    let by_type = stream_error(r#"{"error":{"type":"server_error","code":"weird_thing","message":"m"}}"#)
+    assert by_type.retryable && by_type.code == "weird_thing"
+    let by_code = stream_error(r#"{"error":{"type":"weird_thing","code":"rate_limit_exceeded","message":"m"}}"#)
+    assert by_code.kind == .RateLimited && by_code.code == "rate_limit_exceeded"
+    let neither = stream_error(r#"{"error":{"type":"weird_kind","code":"weird_thing","message":"m"}}"#)
+    assert neither == Failure { kind: .Rejected, message: "m", code: "weird_thing" }
+    let spent = stream_error(r#"{"error":{"type":"insufficient_quota","code":"rate_limit_exceeded","message":"m"}}"#)
+    assert spent.kind == .Rejected && !spent.retryable && spent.code == "insufficient_quota"
+}
+
+test "an empty budget is final under any status" {
+    let f = copied_refusal("Host", 429, http.ClientHeaders.new(), b"{\"error\":{\"code\":\"api_key_spend_limit_exceeded\",\"message\":\"Limit.\"}}")
+    assert f == Failure { kind: .Rejected, message: "Limit.", status: 429, code: "api_key_spend_limit_exceeded" }
+}
+
+test "an error without words still says something" {
+    assert stream_error("{\"error\":{}}").message == "The provider reported an error and gave no reason."
+    assert stream_error(r#"{"error":"No such model."}"#) == Failure { kind: .Rejected, message: "No such model." }
+}
+
+test "a refusal that is not JSON is shown as it is" {
+    let f = copied_refusal("Host", 404, http.ClientHeaders.new(), b"nothing here\n")
+    assert f.message == "Host answered with status 404: nothing here" && f.kind == .Rejected
+    assert copied_refusal("Host", 503, http.ClientHeaders.new(), b"").retryable
+}
+
+test "the headers decide whether and when to try again" {
+    let headers = http.ClientHeaders.new()
+    headers.set("retry-after", "7")?
+    assert failure_of(429, "", "").with_retry_headers(headers) == Failure { kind: .RateLimited, message: "The provider answered with status 429.", retryable: true, status: 429, retry_after_ms: .Some(7000) }
+    headers.set("retry-after-ms", "250")?
+    headers.set("x-should-retry", "false")?
+    let f = failure_of(500, "", "").with_retry_headers(headers)
+    assert !f.retryable && f.retry_after_ms == .Some(250)
+}
+
+test "a file that a host cannot read is named" {
+    let f = cannot_send(File { media_type: "audio/wav", url: "https://a.example/b.wav", name: "b.wav" }, "Host", "images")
+    assert f == Failure { kind: .Rejected, message: "Host cannot read the file b.wav (audio/wav) from a URL. It takes images." }
+}

@@ -1,0 +1,79 @@
+///     sox question.wav -t raw -r 24000 -e signed -b 16 -c 1 question.pcm
+///     OPENAI_API_KEY=... blood run voice.main -- openai gpt-realtime-2.1 question.pcm answer.pcm
+///     play -t raw -r 24000 -e signed -b 16 -c 1 answer.pcm
+///
+/// The providers are openai and gemini. A fifth argument replaces the provider's `base_url`.
+namespace voice
+
+@derive(std.Json, pulse.Tools)
+enum Kit {
+    /// The opening hours of the shop on one day.
+    Hours {
+        /// Such as `Monday`.
+        day: str
+    }
+}
+
+fn hours(call: Kit) -> str { match call { .Hours { day } => if day == "Sunday" { "Closed." } else { "9 to 17." } } }
+
+const VOICE_BYTES: u64 = 960
+
+fn converse<M: pulse.VoiceProvider + std.Clone>(model: M, recording: [u8]) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio } fails { pulse.Failure }
+{
+    let chat = pulse.Chat.new()
+    let talk = pulse.talk(model, pulse.Voice { system: "You answer the phone of a shop. Be brief.", tools: pulse.specs_of<Kit>() }, mut chat)?
+    defer talk.hang_up()
+    let answer: Vec<u8> = []
+    let silence: Vec<u8> = []
+    for _ in 0..VOICE_BYTES { silence.push(0) }
+    let at: u64 = 0
+    let quiet: u64 = 0
+    while quiet < 500 {
+        if at < recording.len() {
+            let to = std.num.min<u64>(at + VOICE_BYTES, recording.len())
+            talk.hear(recording[at..to])?
+            at = to
+        } else { talk.hear(silence)? }
+        let until = std.sys.Clock.now() + 20000000
+        while std.sys.Clock.now() < until {
+            match talk.next(mut chat, 20)? {
+                .Quiet => quiet += 1
+                .Audio(sound) => { answer.push_bytes(sound); quiet = 0 }
+                .Words { role, text } => std.sys.Stdio.eprintln("${if role is .User { "you" } else { "model" }}: $text")
+                .Interrupted => std.sys.Stdio.eprintln("(interrupted)")
+                .Calls(calls) => for call in calls { pulse.answer_call(mut chat, call, { (c: Kit, _: pulse.ToolCall) -> Result<str, pulse.ToolError> => .Ok(hours(c)) }) }
+                .Said { usage, .. } => {
+                    std.sys.Stdio.eprintln("(${usage.input} tokens in, ${usage.output} out)")
+                    if at == recording.len() { quiet = 500; break }
+                }
+                .Trouble(f) => std.sys.Stdio.eprintln("(${f.message})")
+                .Over => { quiet = 500; break }
+            }
+        }
+    }
+    answer
+}
+
+fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() < 4 {
+        std.sys.Stdio.eprintln("voice openai|gemini MODEL IN.pcm OUT.pcm [URL]")
+        return 2
+    }
+    let url: str = if args.len() > 4 { args[4].clone() } else { "" }
+    let recording = try { std.sys.Fs.read(args[2])? } catch { e => { std.sys.Stdio.eprintln("$e"); return 1 } }
+    let done: Result<Vec<u8>, pulse.Failure> = provide { http.DnsLookup } {
+        if args[0] == "gemini" {
+            let m = pulse.gemini(args[1], std.sys.Env.var("GEMINI_API_KEY") ?? "")
+            try converse(if url.len() > 0 { pulse.Gemini { base_url: url, ..m } } else { m }, recording)
+        } else {
+            let m = pulse.openai(args[1], std.sys.Env.var("OPENAI_API_KEY") ?? "")
+            try converse(if url.len() > 0 { pulse.OpenAI { base_url: url, ..m } } else { m }, recording)
+        }
+    }
+    match done {
+        .Ok(sound) => try { std.sys.Fs.write(args[3], sound)?; 0 } catch { e => { std.sys.Stdio.eprintln("$e"); 1 } }
+        .Err(f) => { std.sys.Stdio.eprintln(f.message); 1 }
+    }
+}

@@ -1,0 +1,31 @@
+namespace garden
+
+@derive(std.Json, pulse.Tools)
+pub enum Kit {
+    /// How wet the soil of a bed is.
+    ReadSoil {
+        /// The name of the bed, such as `tomatoes`.
+        bed: str
+    }
+    /// Opens the tap of a bed. The user has to agree first.
+    OpenTap { bed: str, minutes: u64 }
+}
+
+pub fn agent(key: str) -> pulse.Agent<pulse.Anthropic> {
+    pulse.Agent { model: pulse.anthropic("claude-opus-5-6", key), system: "You look after a small garden. Read the soil before you water. Be brief." }
+}
+
+pub fn check(call: Kit) -> pulse.Verdict {
+    if call is .OpenTap { bed, minutes } { .Ask { why: "Open the tap of the $bed for $minutes minutes?" } } else { .Go }
+}
+
+pub fn do_it(call: Kit) -> str {
+    match call {
+        .ReadSoil { bed } => "The $bed are at 18 % water. They want 35 %."
+        .OpenTap { bed, minutes } => "The tap of the $bed ran for $minutes minutes."
+    }
+}
+
+pub fn answer(agent: pulse.Agent<pulse.Anthropic>, mut chat: pulse.Chat, on_event: pulse.Event -> ()) -> pulse.Reply needs { http.Client, std.sys.Clock } fails { pulse.Failure } {
+    pulse.run_checked(agent, mut chat, on_event, { k: Kit => check(k) }, { (k: Kit, _: pulse.ToolCall) -> Result<str, pulse.ToolError> => .Ok(do_it(k)) })?
+}

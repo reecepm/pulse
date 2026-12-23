@@ -1,0 +1,5 @@
+{"type":"response.created","sequence_number":0,"response":{"id":"resp_10test","object":"response","status":"in_progress","model":"gpt-6.3-astra"}}
+{"type":"response.in_progress","sequence_number":1,"response":{"id":"resp_10test","object":"response","status":"in_progress","model":"gpt-6.3-astra"}}
+{"type":"response.output_item.added","sequence_number":2,"output_index":0,"item":{"id":"msg_10test","type":"message","status":"in_progress","role":"assistant","content":[]}}
+{"type":"response.output_text.delta","sequence_number":3,"item_id":"msg_10test","output_index":0,"content_index":0,"delta":"The first "}
+{"type":"response.failed","sequence_number":4,"response":{"id":"resp_10test","object":"response","status":"failed","model":"gpt-6.3-astra","error":{"code":"server_error","message":"The model stopped working."}}}

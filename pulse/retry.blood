@@ -1,0 +1,70 @@
+namespace pulse
+
+/// A status of 0 is for an error that has none.
+pub fn failure_of(status: u16, code: str, message: str) -> Failure {
+    let kind: FailureKind = if status == 401 || status == 403 { .Auth }
+        else if status == 429 { .RateLimited }
+        else if status >= 500 || status == 408 || status == 409 { .Server }
+        else { .Rejected }
+    Failure {
+        kind
+        message: if message.len() > 0 { message.clone() } else if status == 0 { "The provider reported an error and gave no reason." } else { "The provider answered with status $status." }
+        retryable: kind is .RateLimited | .Server
+        status
+        code: code.clone()
+    }
+}
+
+/// Follows what the response's headers say about trying again.
+pub fn Failure.with_retry_headers(move f: Failure, headers: http.ClientHeaders) -> Failure {
+    let retryable = match headers.get("x-should-retry") {
+        .Some(v) if v == "true" => true
+        .Some(v) if v == "false" => false
+        _ => f.retryable
+    }
+    let wait: Option<u64> = if headers.get("retry-after-ms") is .Some(v) {
+        (try std.text.parse_u64(v.trim())).ok()
+    } else if headers.get("retry-after") is .Some(v) && http.parse_retry_after_secs(v) is .Some(s) {
+        .Some(std.u64.saturating_mul(s, 1000))
+    } else { .None }
+    Failure { retryable, retry_after_ms: wait, ..f }
+}
+
+priv fn cancelled() -> Failure { Failure { kind: .Cancelled, message: "The run was cancelled." } }
+
+priv fn network_failure(e: http.ClientError) -> Failure {
+    if e is .Request { kind: .Cancelled, .. } { return cancelled() }
+    Failure { kind: .Network, message: "The connection to the provider failed: ${what_broke(e)}.", retryable: match e {
+        .Request { kind, .. } => match kind {
+            .Connect { .. } | .Dns { .. } | .Timeout { .. } | .Transport { .. } | .BodyRead { .. } => true
+            _ => false
+        }
+        .Response { .. } => false
+    } }
+}
+
+priv fn what_broke(e: http.ClientError) -> str {
+    match e {
+        .Request { kind, .. } => match kind {
+            .Tls { detail, .. } => "its certificate or TLS was not accepted ($detail)"
+            .Dns { detail, .. } => "its address was not found ($detail)"
+            .Timeout { .. } => "it took too long"
+            .Insecure => "plain HTTP is not allowed"
+            .Connect { detail } | .Transport { detail } | .BodyRead { detail } => detail.clone()
+            _ => e.describe()
+        }
+        .Response { .. } => e.describe()
+    }
+}
+
+priv const LONGEST_WAIT_MS: u64 = 60000
+
+priv fn retry_wait(f: Failure, tried: u64, mut seed: u64) -> Option<u64> {
+    if !f.retryable { return .None }
+    if f.retry_after_ms is .Some(asked) {
+        return if asked <= LONGEST_WAIT_MS { .Some(asked) } else { .None }
+    }
+    seed = std.u64.wrapping_add(std.u64.wrapping_mul(seed, 6364136223846793005), 1442695040888963407)
+    let base: u64 = 500 << std.num.min<u64>(tried, 6)
+    .Some(base * (75 + (seed >> 33) % 50) / 100)
+}

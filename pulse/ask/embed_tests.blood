@@ -1,0 +1,144 @@
+namespace pulse
+
+struct TwoAtOnce { bytes: u64 = 0 }
+
+impl Embedder for TwoAtOnce {
+    fn request_limits(p: Self) -> (u64, u64) { (2, p.bytes) }
+    fn request(_p: Self, texts: [str], _purpose: EmbedFor, _size: u64) -> http.ClientRequest fails { Failure } { json_post("http://vectors.test/embed", "x-key", "k", std.json.encode(texts.to_vec()))? }
+    fn read(_p: Self, body: [u8]) -> Embedded fails { Failure } { try { std.json.decode<Embedded>(std.text.from_utf8_lossy(body))? } catch { _ => fail broken("no vectors") } }
+    fn refused(_p: Self, status: u16, _headers: http.ClientHeaders, _body: [u8]) -> Failure { failure_of(status, "", "") }
+}
+
+fn vectors_of(numbers: Vec<Vec<f32>>) -> str { std.json.encode(Embedded { vectors: numbers.clone(), usage: Usage { input: 1 } }) }
+
+test "each provider is asked for vectors in its own way" {
+    assert body_json(Embedder.request(openai("vec-test", "k"), ["tea", "rain"], .Query, 64)?) == r#"{"model":"vec-test","input":["tea","rain"],"encoding_format":"base64","dimensions":64}"#
+    assert body_json(Embedder.request(cohere("vec-test", "k"), ["tea"], .Query, 64)?) == r#"{"model":"vec-test","input_type":"search_query","texts":["tea"],"embedding_types":["float"],"output_dimension":64}"#
+    assert body_json(Embedder.request(cohere("vec-test", "k"), ["tea"], .Anything, 0)?).contains(r#""input_type":"search_document""#)
+    assert body_json(Embedder.request(voyage("vec-test", "k"), ["tea"], .Document, 64)?) == r#"{"model":"vec-test","input":["tea"],"input_type":"document","output_dimension":64,"output_dtype":"float"}"#
+    assert !body_json(Embedder.request(voyage("vec-test", "k"), ["tea"], .Anything, 0)?).contains("input_type")
+}
+
+test "vectors are read from numbers and from base64" {
+    let same = Embedded { vectors: [[0.5, -3.0]], usage: Usage { input: 2 } }
+    assert Embedder.read(openai("m", "k"), std.bytes.of_str(r#"{"data":[{"index":0,"embedding":"AAAAPwAAQMA="}],"usage":{"prompt_tokens":2}}"#))? == same
+    assert Embedder.read(voyage("m", "k"), std.bytes.of_str(r#"{"data":[{"index":0,"embedding":[0.5,-3]}],"usage":{"total_tokens":2}}"#))? == same
+    assert Embedder.read(cohere("m", "k"), std.bytes.of_str(r#"{"embeddings":{"float":[[0.5,-3]]},"meta":{"billed_units":{"input_tokens":2}}}"#))? == same
+}
+
+test "vectors that are out of order or broken are not taken" {
+    for data in [r#"{"index":1,"embedding":[1]}"#, r#"{"index":0,"embedding":"AAAAPwA="}"#, r#"{"index":0,"embedding":"?"}"#, r#"{"index":0}"#] {
+        assert (try Embedder.read(voyage("m", "k"), std.bytes.of_str("{\"data\":[$data]}"))) is .Err(Failure { kind: .Network, retryable: true, .. })
+    }
+}
+
+test "many texts go out in several requests, and the vectors keep their order" {
+    provide { http.Client.Stub(answered_in_turn([(200, vectors_of([[1.0], [2.0]])), (200, vectors_of([[3.0], [4.0]])), (200, vectors_of([[5.0]]))])), Batches.Counted, std.sys.Clock.Fixed } {
+        let got = embed(TwoAtOnce {}, ["a", "b", "c", "d", "e"])?
+        assert got.vectors == [[1.0], [2.0], [3.0], [4.0], [5.0]] && got.usage.input == 3
+        assert [body_json(r) for r in http.ClientStubCtrl.requests()] == [r#"["a","b"]"#, r#"["c","d"]"#, r#"["e"]"#]
+    }
+}
+
+test "a request holds no more bytes than the provider takes, except for one long text" {
+    provide { http.Client.Stub(answered_in_turn([(200, vectors_of([[1.0]])), (200, vectors_of([[2.0], [3.0]]))])), Batches.Counted, std.sys.Clock.Fixed } {
+        assert embed(TwoAtOnce { bytes: 4 }, ["a long text", "ab", "cd"])?.vectors.len() == 3
+        assert [body_json(r) for r in http.ClientStubCtrl.requests()] == [r#"["a long text"]"#, r#"["ab","cd"]"#]
+    }
+}
+
+test "only the request that failed is sent again" {
+    provide { http.Client.Stub(answered_in_turn([(503, "busy"), (200, vectors_of([[3.0]])), (200, vectors_of([[1.0], [2.0]]))])), Batches.Counted, std.sys.Clock.Fixed } {
+        assert embed(TwoAtOnce {}, ["a", "b", "c"])?.vectors == [[1.0], [2.0], [3.0]]
+        assert [body_json(r) for r in http.ClientStubCtrl.requests()] == [r#"["a","b"]"#, r#"["c"]"#, r#"["a","b"]"#]
+    }
+}
+
+test "a reply with too few or too many vectors is asked for again" {
+    for wrong in [vectors_of([[1.0]]), vectors_of([[1.0], [2.0], [3.0]]), vectors_of([])] {
+        provide { http.Client.Stub(answered_in_turn([(200, wrong.clone()), (200, vectors_of([[1.0], [2.0]]))])), Batches.Counted, std.sys.Clock.Fixed } {
+            assert embed(TwoAtOnce {}, ["a", "b"])?.vectors == [[1.0], [2.0]]
+        }
+        provide { http.Client.Stub(http.ClientStubConfig.empty().with_route(http.StubRoute.text(.Post, .Any, 200, wrong))), std.sys.Clock.Fixed } {
+            assert (try embed(TwoAtOnce {}, ["a", "b"])) is .Err(Failure { kind: .Network, .. })
+            assert http.ClientStubCtrl.request_count() == 3
+        }
+    }
+}
+
+test "vectors of different lengths are an error" {
+    for wrong in [vectors_of([[1.0], [1.0, 2.0]]), vectors_of([[], []])] {
+        provide { http.Client.Stub(answered_in_turn([(200, wrong.clone())])), Batches.Counted, std.sys.Clock.Fixed } {
+            assert (try embed(TwoAtOnce {}, ["a", "b"])) is .Err(Failure { kind: .Output, .. })
+        }
+    }
+}
+
+test "no text needs no request" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        assert embed(TwoAtOnce {}, [])? == Embedded { vectors: [] }
+        assert rerank(voyage("m", "k"), "q", [])? == Ranking { items: [] }
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "vectors are compared by their direction" {
+    assert cosine([3.0, 4.0], [6.0, 8.0]) == 1.0
+    assert cosine([3.0, 4.0], [-4.0, 3.0]) == 0.0
+    assert cosine([3.0, 4.0], [-3.0, -4.0]) == -1.0
+    assert cosine([0.0, 0.0], [3.0, 4.0]) == 0.0
+    assert cosine([3.0], [3.0, 4.0]) == 0.0
+}
+
+test "documents come back best first" {
+    provide { http.Client.Stub(answered_in_turn([(200, r#"{"results":[{"index":1,"relevance_score":0.31},{"index":2,"relevance_score":0.87}],"meta":{"billed_units":{"search_units":1}}}"#), (200, r#"{"data":[{"index":0,"relevance_score":0.5}],"usage":{"total_tokens":8}}"#)])), Batches.Counted, std.sys.Clock.Fixed } {
+        assert rerank(cohere("rank-test", "k"), "Warm drinks?", ["snow", "milk", "tea"], 2)?.items == [Ranked { index: 2, score: 0.87 }, Ranked { index: 1, score: 0.31 }]
+        assert rerank(voyage("rank-test", "k"), "Warm drinks?", ["tea"], 9)? == Ranking { items: [Ranked { index: 0, score: 0.5 }], usage: Usage { input: 8 } }
+        assert [body_json(r) for r in http.ClientStubCtrl.requests()] == [
+            r#"{"model":"rank-test","query":"Warm drinks?","documents":["snow","milk","tea"],"top_n":2}"#
+            r#"{"model":"rank-test","query":"Warm drinks?","documents":["tea"],"top_k":1}"#
+        ]
+    }
+}
+
+test "a ranking that names a document twice, or an unknown one, is an error" {
+    for index in ["0", "3"] {
+        let body = "{\"results\":[{\"index\":0,\"relevance_score\":0.4},{\"index\":$index,\"relevance_score\":0.3}]}"
+        provide { http.Client.Stub(answered_in_turn([(200, body)])), Batches.Counted, std.sys.Clock.Fixed } {
+            assert (try rerank(cohere("m", "k"), "q", ["a", "b", "c"])) is .Err(Failure { kind: .Output, .. })
+        }
+    }
+}
+
+fn each_request(headers: Vec<(str, str)>, extra: str) -> Vec<http.ClientRequest> fails { Failure } {
+    let c = Cohere { headers: headers.clone(), extra: extra.clone(), ..cohere("m", "k") }
+    let v = Voyage { headers: headers.clone(), extra: extra.clone(), ..voyage("m", "k") }
+    let t = TypeSafe { headers: headers.clone(), extra: extra.clone(), ..typesafe("m", "k") }
+    [
+        Embedder.request(c, ["a"], .Anything, 0)?
+        Ranker.request(c, "q", ["a"], 1)?
+        Embedder.request(v, ["a"], .Anything, 0)?
+        Ranker.request(v, "q", ["a"], 1)?
+        Decider.request(t, .Text("x"), [Ask { name: "a", about: "?" }])?
+    ]
+}
+
+test "the user's headers go with every request and win over those of Pulse" {
+    for r in each_request([("x-team", "blue"), ("authorization", "Bearer gateway")], "")? {
+        assert r.headers.get("x-team") is .Some("blue") && r.headers.get("authorization") is .Some("Bearer gateway")
+    }
+    assert (try each_request([("x-team", "blue\n")], "")) is .Err(Failure { kind: .Rejected, .. })
+}
+
+test "the user's members take the place of those of Pulse" {
+    for r in each_request([], r#"{"model":"other","truncate":true}"#)? {
+        assert body_json(r).split("\"model\"").len() == 2
+        assert body_json(r).contains(r#""model":"other""#) && body_json(r).contains(r#""truncate":true"#)
+    }
+}
+
+test "Voyage explains a refusal in its own field" {
+    provide { http.Client.Stub(answered_in_turn([(400, r#"{"detail":"The batch is too large."}"#)])), Batches.Counted, std.sys.Clock.Fixed } {
+        assert (try embed(voyage("m", "k"), ["a"])) == .Err(Failure { kind: .Rejected, status: 400, message: "The batch is too large." })
+    }
+}

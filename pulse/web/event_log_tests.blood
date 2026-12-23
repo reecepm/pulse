@@ -1,0 +1,48 @@
+namespace pulse
+
+test "a reader gets the events of a run as they were, and learns when it ends" {
+    let log = EventLog {}
+    let reader = EventReader {}
+    let chat = Chat.new()
+    chat.user("Go.")
+    let seen: Vec<LogEntry> = []
+    let sent: Vec<LogEntry> = []
+    let _ = trip(mut chat, [calls("t1", "forecast", r#"{"city":"Porto"}"#), says("Two\nlines.")], { e => {
+        sent.push(.Event(e.clone()))
+        let got = try reader.take(log.event(e))
+        if got is .Ok(entries) { for x in entries { seen.push(x.clone()) } }
+    } })?
+    assert sent.len() > 5 && seen == sent
+    assert reader.take(log.end())? == [LogEntry.End]
+}
+
+test "a record that comes twice counts once" {
+    let log = EventLog {}
+    let first = log.event(.Text { part: 0, delta: "a" })
+    let second = log.event(.Text { part: 0, delta: "a" })
+    let reader = EventReader {}
+    assert reader.take(first)?.len() == 1 && reader.take(second)?.len() == 1
+    assert reader.take(first)?.len() == 0 && reader.take(second)?.len() == 0
+}
+
+test "a second try starts over, and late records of the first one are dropped" {
+    let first = EventLog {}
+    let second = EventLog { attempt: 2 }
+    let reader = EventReader {}
+    let _ = reader.take(first.event(.Text { part: 0, delta: "Hal" }))?
+    let late = first.event(.Text { part: 0, delta: "f" })
+    assert reader.take(second.event(.Text { part: 0, delta: "Half" }))? == [LogEntry.Restart, LogEntry.Event(.Text { part: 0, delta: "Half" })]
+    assert reader.take(late)?.len() == 0 && reader.take(first.end())?.len() == 0
+    assert reader.take(second.end())? == [LogEntry.End]
+}
+
+test "somebody who comes after the second try began sees no restart" {
+    let log = EventLog { attempt: 2 }
+    let reader = EventReader {}
+    assert reader.take(log.event(.Text { part: 0, delta: "Half" }))? == [LogEntry.Event(.Text { part: 0, delta: "Half" })]
+}
+
+test "a record that is not one is refused" {
+    let reader = EventReader {}
+    assert (try reader.take("nonsense")) is .Err(_)
+}

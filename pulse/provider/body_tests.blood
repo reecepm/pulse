@@ -1,0 +1,94 @@
+namespace pulse
+
+fn stream_of(name: str) -> str needs { std.sys.Fs } {
+    let text: Option<str> = try recording(name)
+    assert text is .Some(_)
+    text ?? ""
+}
+
+fn both_ways<M: Provider + std.Clone>(move model: M, name: str) -> (Vec<Event>, Chat) needs { std.sys.Fs } fails { Failure } {
+    let body = stream_of(name)
+    let (events, chat) = replay_as(model.clone(), body, body.len())?
+    let (bytewise, same) = replay_as(move model, body, 1)?
+    assert events.len() > 0
+    assert events == bytewise
+    assert chat == same
+    (events, chat)
+}
+
+fn draft_of<M: Provider>(move model: M, stream: str) -> Draft fails { Failure } {
+    let d = Draft.new()
+    for event in stream.split("\n\n") {
+        if event.len() == 0 || d.finish is .Some(_) { continue }
+        Provider.read(model, std.bytes.of_str(event.replace("data: ", "")), mut d)?
+    }
+    d
+}
+
+fn ending(finish: Finish, usage: Usage) -> Event { .StepEnd { finish, usage } }
+
+fn written(events: Vec<Event>) -> str {
+    let out: str = ""
+    for e in events { if e is .Text { delta, .. } { out.push(delta) } }
+    out
+}
+
+fn asking_for<M: Provider>(move model: M, tool: str, output: str) -> http.ClientRequest fails { Failure } {
+    let tools: Vec<ToolSpec> = if tool == "" { [] } else { [ToolSpec { name: "look", description: "Looks.", input_schema: tool.clone() }] }
+    let messages: Vec<Message> = [Message { role: .User, parts: [.Text { text: "Go." }] }]
+    Provider.request(model, Request { system: "", messages, tools, choice: .Auto, output })?
+}
+
+fn json_of(r: http.ClientRequest) -> str { if r.body is .Json { data, .. } { data.clone() } else { "" } }
+
+fn count_of(text: str, part: str) -> u64 { text.split(part).len() - 1 }
+
+test "what the user adds takes the place of what Pulse sends" {
+    assert overlaid(r#"{"a":1,"b":{"c":2}}"#, r#"{"b":3,"d":4}"#)? == r#"{"a":1,"b":3,"d":4}"#
+    assert overlaid(r#"{"a":1}"#, r#"{"a":null}"#)? == r#"{"a":null}"#
+    assert overlaid(r#"{"a":1}"#, "")? == r#"{"a":1}"#
+}
+
+test "`extra` never leaves a member twice, whichever provider sends it" {
+    let extra: str = r#"{"model":"other","stream":true,"seed":7}"#
+    for body in [
+        json_of(asking_for(OpenAI { extra: extra.clone(), ..openai("o", "k") }, "", "")?),
+        json_of(asking_for(Compatible { extra: extra.clone(), ..compatible("c", "k", "http://host/v1") }, "", "")?),
+        json_of(asking_for(Gemini { extra: extra.clone(), ..gemini("g", "k") }, "", "")?),
+    ] {
+        assert count_of(body, r#""model":"#) == 1 && count_of(body, r#""stream":"#) == 1
+        assert body.ends_with(r#""model":"other","stream":true,"seed":7}"#)
+    }
+    let bad = try asking_for(OpenAI { extra: "{", ..openai("o", "k") }, "", "")
+    assert bad is .Err(Failure { kind: .Rejected, .. })
+}
+
+test "`extra` takes the place of a member in a request that is answered in one piece" {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", "m")
+    w.field_u64("size", 8)
+    let r = finished_post(move w, r#"{"size":16}"#, "http://host/v1/embeddings", "k")?
+    assert json_of(r) == r#"{"model":"m","size":16}"#
+    assert r.headers.get("authorization") is .Some(key) && key == "Bearer k"
+}
+
+test "the user's headers go along, in place of one with the same name" {
+    let headers: Vec<(str, str)> = [("X-Team", "blue"), ("Authorization", "Token t")]
+    for r in [
+        asking_for(OpenAI { headers: headers.clone(), ..openai("o", "k") }, "", "")?,
+        asking_for(Compatible { headers: headers.clone(), ..mistral("m", "k") }, "", "")?,
+        asking_for(Gemini { headers: headers.clone(), ..vertex("g", "k", "p") }, "", "")?,
+    ] {
+        assert r.headers.get("x-team") is .Some(team) && team == "blue"
+        assert r.headers.get("authorization") is .Some(key) && key == "Token t"
+    }
+    let bad = try asking_for(OpenAI { headers: [("x-team", "a\nb")], ..openai("o", "k") }, "", "")
+    assert bad is .Err(f) && f.kind == .Rejected && f.message.contains("x-team")
+}
+
+test "arguments that are not an object are sent as one" {
+    assert call_input(" ") == "{}"
+    assert call_input(r#"{"a":1}"#) == r#"{"a":1}"#
+    assert call_input("[1]") == r#"{"INVALID_JSON":"[1]"}"#
+}

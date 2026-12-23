@@ -1,0 +1,6 @@
+{"id":"chat_03test","object":"chat.completion.chunk","model":"open-model","choices":[{"index":0,"delta":{"role":"assistant","content":null,"reasoning_content":"Count "},"finish_reason":null}]}
+{"id":"chat_03test","object":"chat.completion.chunk","model":"open-model","choices":[{"index":0,"delta":{"content":null,"reasoning_content":"the legs."},"finish_reason":null}]}
+{"id":"chat_03test","object":"chat.completion.chunk","model":"open-model","choices":[{"index":0,"delta":{"content":"Eight.","reasoning_content":null},"finish_reason":null}]}
+{"id":"chat_03test","object":"chat.completion.chunk","model":"open-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+{"id":"chat_03test","object":"chat.completion.chunk","model":"open-model","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":9,"total_tokens":19,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":6}}}
+[DONE]

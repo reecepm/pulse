@@ -1,0 +1,6 @@
+{"id":"chat_05test","object":"chat.completion.chunk","model":"local-model","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+{"id":"chat_05test","object":"chat.completion.chunk","model":"local-model","choices":[{"index":0,"delta":{"tool_calls":[{"function":{"name":"get_weather","arguments":"{\"city\":\"Oslo\"}"}}]},"finish_reason":null}]}
+{"id":"chat_05test","object":"chat.completion.chunk","model":"local-model","choices":[{"index":0,"delta":{"tool_calls":[{"function":{"name":"roll_die","arguments":"{}"}}]},"finish_reason":null}]}
+{"id":"chat_05test","object":"chat.completion.chunk","model":"local-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+{"id":"chat_05test","object":"chat.completion.chunk","model":"local-model","choices":[],"usage":{"prompt_tokens":22,"completion_tokens":18,"total_tokens":40,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":0}}}
+[DONE]

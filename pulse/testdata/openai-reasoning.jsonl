@@ -1,0 +1,29 @@
+{"type":"response.created","sequence_number":0,"response":{"id":"resp_02test","object":"response","status":"in_progress","model":"gpt-6.3-astra"}}
+{"type":"response.in_progress","sequence_number":1,"response":{"id":"resp_02test","object":"response","status":"in_progress","model":"gpt-6.3-astra"}}
+{"type":"response.output_item.added","sequence_number":2,"output_index":0,"item":{"id":"rs_02test","type":"reasoning","summary":[],"encrypted_content":"sealed"}}
+{"type":"response.reasoning_summary_part.added","sequence_number":3,"item_id":"rs_02test","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":""}}
+{"type":"response.reasoning_summary_text.delta","sequence_number":4,"item_id":"rs_02test","output_index":0,"summary_index":0,"delta":"**Reading the tide**"}
+{"type":"response.reasoning_summary_text.delta","sequence_number":5,"item_id":"rs_02test","output_index":0,"summary_index":0,"delta":" Low water is at six."}
+{"type":"response.reasoning_summary_text.done","sequence_number":6,"item_id":"rs_02test","output_index":0,"summary_index":0,"text":"**Reading the tide** Low water is at six."}
+{"type":"response.reasoning_summary_part.done","sequence_number":7,"item_id":"rs_02test","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":"**Reading the tide** Low water is at six."}}
+{"type":"response.reasoning_summary_part.added","sequence_number":8,"item_id":"rs_02test","output_index":0,"summary_index":1,"part":{"type":"summary_text","text":""}}
+{"type":"response.reasoning_summary_text.delta","sequence_number":9,"item_id":"rs_02test","output_index":0,"summary_index":1,"delta":"**Planning** "}
+{"type":"response.reasoning_summary_text.delta","sequence_number":10,"item_id":"rs_02test","output_index":0,"summary_index":1,"delta":"Leave by five."}
+{"type":"response.reasoning_summary_text.done","sequence_number":11,"item_id":"rs_02test","output_index":0,"summary_index":1,"text":"**Planning** Leave by five."}
+{"type":"response.reasoning_summary_part.done","sequence_number":12,"item_id":"rs_02test","output_index":0,"summary_index":1,"part":{"type":"summary_text","text":"**Planning** Leave by five."}}
+{"type":"response.output_item.done","sequence_number":13,"output_index":0,"item":{"id":"rs_02test","type":"reasoning","summary":[{"type":"summary_text","text":"**Reading the tide** Low water is at six."},{"type":"summary_text","text":"**Planning** Leave by five."}],"encrypted_content":"sealed-thought-02=="}}
+{"type":"response.output_item.added","sequence_number":14,"output_index":1,"item":{"id":"msg_02a","type":"message","role":"assistant","phase":"commentary","status":"in_progress","content":[]}}
+{"type":"response.content_part.added","sequence_number":15,"item_id":"msg_02a","output_index":1,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}
+{"type":"response.output_text.delta","sequence_number":16,"item_id":"msg_02a","output_index":1,"content_index":0,"delta":"Checking "}
+{"type":"response.output_text.delta","sequence_number":17,"item_id":"msg_02a","output_index":1,"content_index":0,"delta":"the tide table."}
+{"type":"response.output_text.done","sequence_number":18,"item_id":"msg_02a","output_index":1,"content_index":0,"text":"Checking the tide table."}
+{"type":"response.content_part.done","sequence_number":19,"item_id":"msg_02a","output_index":1,"content_index":0,"part":{"type":"output_text","text":"Checking the tide table.","annotations":[]}}
+{"type":"response.output_item.done","sequence_number":20,"output_index":1,"item":{"id":"msg_02a","type":"message","role":"assistant","phase":"commentary","status":"completed","content":[{"type":"output_text","text":"Checking the tide table.","annotations":[]}]}}
+{"type":"response.output_item.added","sequence_number":21,"output_index":2,"item":{"id":"msg_02b","type":"message","role":"assistant","phase":"final_answer","status":"in_progress","content":[]}}
+{"type":"response.content_part.added","sequence_number":22,"item_id":"msg_02b","output_index":2,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}
+{"type":"response.output_text.delta","sequence_number":23,"item_id":"msg_02b","output_index":2,"content_index":0,"delta":"Leave the harbour "}
+{"type":"response.output_text.delta","sequence_number":24,"item_id":"msg_02b","output_index":2,"content_index":0,"delta":"by five."}
+{"type":"response.output_text.done","sequence_number":25,"item_id":"msg_02b","output_index":2,"content_index":0,"text":"Leave the harbour by five."}
+{"type":"response.content_part.done","sequence_number":26,"item_id":"msg_02b","output_index":2,"content_index":0,"part":{"type":"output_text","text":"Leave the harbour by five.","annotations":[]}}
+{"type":"response.output_item.done","sequence_number":27,"output_index":2,"item":{"id":"msg_02b","type":"message","role":"assistant","phase":"final_answer","status":"completed","content":[{"type":"output_text","text":"Leave the harbour by five.","annotations":[]}]}}
+{"type":"response.completed","sequence_number":28,"response":{"id":"resp_02test","object":"response","status":"completed","model":"gpt-6.3-astra","usage":{"input_tokens":40,"input_tokens_details":{"cached_tokens":0},"output_tokens":55,"output_tokens_details":{"reasoning_tokens":30},"total_tokens":95}}}

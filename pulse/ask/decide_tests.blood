@@ -1,0 +1,144 @@
+namespace pulse
+
+@derive(std.Json, pulse.Schema, Eq, Show)
+enum Depot {
+    North
+    /// Everything that goes by ship.
+    Harbour
+}
+
+@derive(std.Json, pulse.Schema, Eq, Show)
+enum Damage {
+    /// Not a scratch.
+    Whole
+    Dented
+    /// Nothing can be saved.
+    Crushed
+}
+
+@derive(pulse.Questions, std.Json, Eq, Show)
+struct ParcelReport {
+    /// Which depot has to look at it?
+    depot: Pick<Depot>
+    /// How bad is the damage?
+    damage: Rate<Damage>
+    /// Does the sender want it back?
+    back: Likely
+    /// Was it opened?
+    opened: Option<Likely>
+}
+
+const OPENAI_REPORT: str = r#"{"model":"decide-test-2","answers":[{"type":"predicate","name":"back","probability":0.35},{"type":"score","name":"damage","score":1.25,"probabilities":[{"value":"0","probability":0.05},{"value":1,"probability":0.65},{"value":"2","probability":0.3}]},{"type":"choice","name":"depot","choice":"Harbour","probabilities":[{"value":"North","probability":0.2},{"value":"Harbour","probability":0.8}]},{"type":"refusal","name":"opened"}],"usage":{"input_tokens":61,"output_tokens":4}}"#
+
+const TYPESAFE_REPORT: str = r#"{"model":"jev-test","answers":{"depot":{"type":"choice","choice":"North","probabilities":{"North":0.7,"Harbour":0.3}},"damage":{"type":"score","score":2.0,"probabilities":{"0":0,"1":0,"2":1}},"back":{"type":"noul","noul":0.99},"opened":{"type":"noul","noul":0.1}},"usage":{"input_tokens":33,"output_tokens":5}}"#
+
+fn answered(body: str) -> http.ClientStubConfig { http.ClientStubConfig.empty().with_route(http.StubRoute.text(.Post, .Exact("/1"), 200, body)) }
+
+fn odds(chances: Vec<(str, f64)>) -> Vec<Odds<str>> { [Odds { value: c.0.clone(), chance: c.1 } for c in chances] }
+
+test "a struct of questions comes back with its probabilities" {
+    provide { http.Client.Stub(answered(OPENAI_REPORT)), Steps.Counted, std.sys.Clock.Fixed } {
+        let got: ParcelReport = decide(openai("decide-test", "k"), "The box fell into the sea.")?
+        assert got.depot.value == .Harbour && got.depot.chance(.North) == 0.2
+        assert got.damage.value == .Dented && got.damage.score == 1.25
+        assert got.damage.chances == [Odds { value: Damage.Whole, chance: 0.05 }, Odds { value: Damage.Dented, chance: 0.65 }, Odds { value: Damage.Crushed, chance: 0.3 }]
+        assert got.back.chance == 0.35 && got.opened is .None
+    }
+}
+
+test "OpenAI gets the questions in their order with what each answer means" {
+    let r = Decider.request(openai("decide-test", "k"), .Text("The box fell."), asks_of<ParcelReport>())?
+    assert r.url == "https://api.openai.com/v1/decisions"
+    assert body_json(r) == r#"{"model":"decide-test","input":[{"role":"user","content":[{"type":"input_text","text":"The box fell."}]}],"questions":[{"type":"choice","name":"depot","instructions":"Which depot has to look at it?","choices":[{"value":"North"},{"value":"Harbour","description":"Everything that goes by ship."}]},{"type":"score","name":"damage","instructions":"How bad is the damage?","levels":[{"label":"0","description":"Not a scratch."},{"label":"1","description":"Dented"},{"label":"2","description":"Nothing can be saved."}]},{"type":"predicate","name":"back","instructions":"Does the sender want it back?"},{"type":"predicate","name":"opened","instructions":"Was it opened?"}]}"#
+}
+
+test "TypeSafe gets the questions by name" {
+    let r = Decider.request(typesafe("jev-test", "k"), .Text("The box fell."), asks_of<ParcelReport>())?
+    assert r.headers.get("typesafe-danger-zone-images") is .None
+    assert body_json(r) == r#"{"model":"jev-test","state":"The box fell.","questions":{"depot":{"type":"choice","instructions":"Which depot has to look at it?","criteria":{"North":null,"Harbour":"Everything that goes by ship."}},"damage":{"type":"score","instructions":"How bad is the damage?","criteria":["Not a scratch.","Dented","Nothing can be saved."]},"back":{"type":"noul","instructions":"Does the sender want it back?"},"opened":{"type":"noul","instructions":"Was it opened?"}}}"#
+}
+
+test "a conversation with a picture can be asked about" {
+    let photo = File { media_type: "image/png", data: "Ym94" }
+    let chat = Chat.new()
+    chat.user("My box is wet.")
+    chat.messages.push(Message { role: .Assistant, parts: [.Text { text: "Show me." }, .Call { id: "call_box1", name: "find_box", input: r#"{"n":7}"# }] })
+    chat.answer("call_box1", "Box 7")
+    chat.user_with("Here.", [photo])
+    let asks = [Ask { name: "wet", about: "Is it wet?" }]
+    provide { http.Client.Stub(answered(r#"{"model":"jev-test","answers":{"wet":{"type":"noul","noul":0.9}}}"#)), Steps.Counted, std.sys.Clock.Fixed } {
+        let got = decide_these(typesafe("jev-test", "k"), chat, asks)?
+        assert got.answers == [RawAnswer { name: "wet", chances: odds([("true", 0.9)]) }] && got.model == "jev-test"
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].headers.get("typesafe-danger-zone-images") is .Some("true")
+        let assets = std.json.Cursor.new(body_json(sent[0])).field("assets")?
+        assert assets.next_field()? is .Some(f) && f.key_str()?.starts_with("image-") && f.value.field("data_base64")?.as_str()? == "Ym94"
+        assert body_json(sent[0]).contains(r#"{"messages":[{"from":"user","text":"My box is wet."},{"from":"assistant","text":"Show me.","calls":[{"id":"call_box1","tool":"find_box","input":{"n":7}}]},{"from":"tool","text":"","results":[{"call":"call_box1","output":"Box 7"}]},{"from":"user","text":"image-"#)
+    }
+    let r = Decider.request(openai("decide-test", "k"), AsSubject.subject(chat), asks)?
+    assert body_json(r).contains(r#"{"role":"assistant","content":[{"type":"output_text","text":"Show me."}]}"#)
+    assert body_json(r).contains("find_box") && body_json(r).contains("data:image/png;base64,Ym94")
+}
+
+test "only objects go to OpenAI as JSON" {
+    for (json, kind) in [(r#"{"a":1}"#, "input_json"), ("[{}]", "input_json"), ("[1]", "input_text"), ("[]", "input_text"), ("7", "input_text")] {
+        let r = Decider.request(openai("m", "k"), .Data(json.clone()), [Ask { name: "a", about: "?" }])?
+        assert body_json(r).contains("\"type\":\"$kind\"")
+    }
+    assert body_json(Decider.request(typesafe("m", "k"), data<Vec<u64>>([1, 2]), [Ask { name: "a", about: "?" }])?).contains(r#""state":[1,2]"#)
+}
+
+test "TypeSafe answers become the same struct" {
+    let got = Decider.read(typesafe("jev-test", "k"), std.bytes.of_str(TYPESAFE_REPORT))?
+    assert got.usage == Usage { input: 33, output: 5 }
+    let report = got.read<ParcelReport>()?
+    assert report.depot.value == .North && report.damage.value == .Crushed
+    assert report.opened == .Some(Likely { chance: 0.1 })
+}
+
+test "a refused question fails unless its field is optional" {
+    let body = OPENAI_REPORT.replace(r#"{"type":"predicate","name":"back","probability":0.35}"#, r#"{"type":"refusal","name":"back"}"#)
+    provide { http.Client.Stub(answered(body)), Steps.Counted, std.sys.Clock.Fixed } {
+        let got: Result<ParcelReport, Failure> = try decide(openai("decide-test", "k"), "x")
+        assert got == .Err(Failure { kind: .Output, message: "The model refused to answer `back`." })
+    }
+}
+
+test "answers that are missing, doubled or not asked for are an error" {
+    let one = r#"{"type":"predicate","name":"a","probability":0.5}"#
+    let other = r#"{"type":"predicate","name":"b","probability":0.5}"#
+    for list in ["", "$one,$one", "$one,$other", "$other"] {
+        provide { http.Client.Stub(answered("{\"answers\":[$list]}")), Steps.Counted, std.sys.Clock.Fixed } {
+            assert (try decide_these(openai("m", "k"), "x", [Ask { name: "a", about: "?" }])) is .Err(Failure { kind: .Output, .. })
+        }
+    }
+}
+
+test "questions that make no sense fail before anything is sent" {
+    let twice = Ask { name: "a", about: "?" }
+    let narrow = Ask { name: "a", about: "?", kind: .Choice, options: [Named { name: "only", about: "" }] }
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        let cases: Vec<Vec<Ask>> = [[], [twice.clone(), twice.clone()], [narrow]]
+        for asks in cases {
+            assert (try decide_these(openai("m", "k"), "x", asks)) is .Err(Failure { kind: .Rejected, .. })
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "a choice has to agree with its probabilities, give or take the rounding" {
+    let depot = asks_of<ParcelReport>()[0].clone()
+    let cases: Vec<(str, f64, f64, bool)> = [("North", 0.51, 0.5, true), ("Harbour", 0.5, 0.49, true), ("North", 0.3, 0.7, false), ("North", 0.7, 0.7, false), ("South", 0.5, 0.5, false), ("North", 1.1, -0.1, false)]
+    for (choice, north, harbour, fine) in cases {
+        assert (try fits(depot, RawAnswer { name: "depot", choice: choice.clone(), chances: odds([("North", north), ("Harbour", harbour)]) })) is .Ok(_) == fine
+    }
+    assert (try fits(depot, RawAnswer { name: "depot", choice: "North", chances: odds([("North", 1.0)]) })) is .Err(_)
+}
+
+test "a score has to agree with its probabilities, give or take the rounding" {
+    let damage = asks_of<ParcelReport>()[1].clone()
+    let cases: Vec<(f64, bool)> = [(0.8, true), (0.81, true), (1.2, false), (2.4, false), (-0.5, false)]
+    for (score, fine) in cases {
+        assert (try fits(damage, RawAnswer { name: "damage", score, chances: odds([("0", 0.4), ("1", 0.4), ("2", 0.2)]) })) is .Ok(_) == fine
+    }
+}

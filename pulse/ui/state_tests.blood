@@ -1,0 +1,158 @@
+namespace pulse.ui
+
+fn heard(mut s: ChatState, events: Vec<pulse.Event>) { for e in events { s.take(.Event(e.clone())) } }
+
+fn step() -> pulse.Event { .StepEnd { finish: .Stop, usage: pulse.Usage {} } }
+
+fn asking(kind: AskKind) -> ChatState {
+    let s = ChatState.new()
+    let _ = s.send("Go.")
+    heard(mut s, [.CallStart { part: 0, id: "c1", name: "buy" }, .CallStart { part: 1, id: "c2", name: "buy" }, step()])
+    s.take(.Over { asks: [("c1", Ask { id: "h1", kind: kind.clone(), why: "Sure?" }), ("c2", Ask { id: "h2", kind: .Approval })] })
+    while s.next_order() is .Some(_) {}
+    s
+}
+
+test "text goes from waiting to streaming to ready" {
+    let s = ChatState.new()
+    assert s.status is .Ready && !s.busy()
+    assert s.send("Hi")
+    assert s.status is .Waiting && s.busy()
+    assert s.next_order() == .Some(Order.Say { text: "Hi", files: [] })
+    assert s.next_order() is .None
+    assert !s.send("More")
+    heard(mut s, [.Reasoning { part: 0, delta: "Hm" }, .Reasoning { part: 0, delta: "m." }, .Text { part: 1, delta: "Hel" }])
+    assert s.status is .Streaming
+    let source = pulse.Source { url: "https://example.com/a" }
+    heard(mut s, [.Text { part: 1, delta: "lo." }, .Source { part: 1, source: source.clone() }, .Source { part: 1, source: source.clone() }, step()])
+    assert s.status is .Waiting
+    s.take(.Over { asks: [] })
+    assert s.status is .Ready
+    assert s.messages == [said("Hi"), Message { role: .Assistant, parts: [.Reasoning { text: "Hmm." }, .Text { text: "Hello.", sources: [source] }] }]
+}
+
+test "two calls of one reply keep apart, and the next step goes on in the same message" {
+    let s = ChatState.new()
+    let _ = s.send("Go.")
+    heard(mut s, [
+        .Text { part: 0, delta: "Look." }
+        .CallStart { part: 1, id: "c1", name: "price" }
+        .CallStart { part: 2, id: "c2", name: "price" }
+        .CallInput { part: 2, delta: "{\"b\"" }
+        .CallInput { part: 1, delta: "{\"a\":1}" }
+        .CallInput { part: 2, delta: ":2}" }
+    ])
+    assert s.messages[1].parts[2] == call("c2", "price", "{\"b\":2}", .Writing)
+    heard(mut s, [step()])
+    assert s.messages[1].parts[1] == call("c1", "price", "{\"a\":1}", .Pending)
+    heard(mut s, [.CallResult { id: "c2", name: "price", output: "no", failed: true }, .CallResult { id: "c1", name: "price", output: "4", failed: false }])
+    assert s.status is .Waiting
+    heard(mut s, [.Text { part: 0, delta: "Four." }, step()])
+    s.take(.Over { asks: [] })
+    assert s.messages.len() == 2
+    assert s.messages[1].parts == [
+        .Text { text: "Look." }
+        call("c1", "price", "{\"a\":1}", .Done { output: "4" })
+        call("c2", "price", "{\"b\":2}", .Failed { why: "no" })
+        .Text { text: "Four." }
+    ]
+}
+
+test "the answers go out together when nothing waits any more" {
+    let s = asking(.Approval)
+    assert s.status is .Asking && !s.busy()
+    assert s.asking().len() == 2
+    s.approve("old")
+    s.respond("h1", "This is no question.")
+    assert s.asking().len() == 2
+    s.approve("h1")
+    s.approve("h1")
+    assert s.next_order() is .None
+    assert s.asking().len() == 1
+    s.deny("h2", "Too dear.")
+    assert s.status is .Waiting
+    assert s.next_order() == .Some(Order.Resume { answers: [
+        Answer { ask: Ask { id: "h1", kind: .Approval, why: "Sure?" }, call: "c1", choice: .Approve }
+        Answer { ask: Ask { id: "h2", kind: .Approval }, call: "c2", choice: .Deny { why: "Too dear." } }
+    ] })
+}
+
+test "a question takes an answer and no approval" {
+    let s = asking(.Question { schema: "" })
+    s.deny("h2")
+    s.approve("h1")
+    assert s.next_order() is .None
+    s.respond("h1", "Large")
+    assert s.next_order() is .Some(.Resume { answers }) && answers.len() == 2 && answers[1].choice == .Respond { answer: "Large" }
+}
+
+test "a new message drops the calls that wait" {
+    let s = asking(.Approval)
+    assert s.send("Never mind.")
+    assert s.messages[1].parts == [call("c1", "buy", "", .Dropped), call("c2", "buy", "", .Dropped)]
+    assert s.next_order() is .Some(.Say { .. })
+}
+
+test "a failure keeps what came, and a retry makes the reply again" {
+    let s = ChatState.new()
+    let _ = s.send("Go.")
+    heard(mut s, [.Text { part: 0, delta: "Hal" }, .CallStart { part: 1, id: "c1", name: "price" }])
+    s.take(.Failed { why: "The line broke." })
+    assert s.status == .Failed { why: "The line broke." }
+    assert s.messages[1].parts == [.Text { text: "Hal" }, call("c1", "price", "", .Dropped)]
+    let _ = s.next_order()
+    s.retry()
+    assert s.messages == [said("Go.")]
+    assert s.status is .Waiting && s.next_order() is .Some(.Again)
+    heard(mut s, [.Text { part: 0, delta: "Half." }])
+    assert s.messages[1].parts == [.Text { text: "Half." }]
+}
+
+test "a retry repeats a load and an answer, and loads when the chat has changed" {
+    let s = ChatState.new()
+    s.load()
+    let _ = s.next_order()
+    s.take(.Failed { why: "Down." })
+    s.retry()
+    assert s.next_order() is .Some(.Load)
+    let s = asking(.Approval)
+    s.approve("h1")
+    s.approve("h2")
+    let _ = s.next_order()
+    s.take(.Failed { why: "Down." })
+    s.retry()
+    assert s.next_order() is .Some(.Resume { answers }) && answers.len() == 2
+    s.take(.Failed { why: "Old.", stale: true })
+    s.retry()
+    assert s.next_order() is .Some(.Load)
+}
+
+test "after a stop the text stays and late news change nothing" {
+    let s = ChatState.new()
+    let _ = s.send("Go.")
+    heard(mut s, [.Text { part: 0, delta: "One" }, .CallStart { part: 1, id: "c1", name: "price" }])
+    let _ = s.next_order()
+    s.stop()
+    s.stop()
+    assert s.status is .Ready
+    assert s.next_order() is .Some(.Stop) && s.next_order() is .None
+    heard(mut s, [.Text { part: 0, delta: " two" }])
+    s.take(.Failed { why: "Cancelled." })
+    assert s.status is .Ready
+    assert s.messages[1].parts == [.Text { text: "One" }, call("c1", "price", "", .Dropped)]
+}
+
+test "a loaded chat shows what it waits for" {
+    let chat = pulse.Chat.named("shop")
+    chat.user_with("Buy it.", [pulse.File.of("image/png", [1u8, 2u8])])
+    let _ = shop(mut chat, [model("Let me see.", [("c1", "price", "{\"item\":\"hat\"}")]), model("", [("c2", "buy", "{\"item\":\"hat\"}")])], { _ => () })?
+    let s = ChatState.new()
+    s.load()
+    s.take(.Chat { messages: shown(chat) })
+    s.take(.Over { asks: asks_of(chat) })
+    assert s.status is .Asking
+    assert s.messages.len() == 2
+    assert s.messages[0].parts == [.File { file: pulse.File.of("image/png", [1u8, 2u8]) }, .Text { text: "Buy it." }]
+    assert s.messages[1].parts[1] == call("c1", "price", "{\"item\":\"hat\"}", .Done { output: "The hat costs 4." })
+    assert s.asking()[0].id == "c2" && s.asking()[0].state is .Asking(a) && a.why == "Buy hat?"
+}

@@ -1,0 +1,19 @@
+{
+  "name": "pulse-signin-check",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "start": "node server.mjs",
+    "precheck": "npm ci --no-audit --no-fund && cd ../.. && blood build signin.main -o bench/bin/signin",
+    "check": "node check.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "express": "5.3.0",
+    "jose": "6.3.1",
+    "oidc-provider": "9.16.2",
+    "selfsigned": "5.5.0",
+    "zod": "4.6.7"
+  }
+}

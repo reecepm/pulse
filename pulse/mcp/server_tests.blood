@@ -1,0 +1,127 @@
+namespace pulse
+
+@derive(std.Json, pulse.Tools, Eq, Show)
+enum Pantry {
+    /// Counts what is there.
+    Count { item: str }
+    /// Draws the pantry.
+    Draw
+    /// Orders more, when somebody says how much.
+    Order
+}
+
+fn pantry(call: Pantry, key: str) -> Result<Output, ToolError> {
+    match call {
+        .Count { item } => if item == "salt" { .Ok(Output { text: "3 salt $key" }) } else { .Err(ToolError { message: "There is no $item." }) }
+        .Draw => .Ok(Output { files: [File { media_type: "image/png", data: "aW1n" }, File { media_type: "application/pdf", data: "cGRm", name: "plan.pdf" }, File { media_type: "text/html", url: "https://pantry.test/", name: "Pantry" }] })
+        .Order => .Err(ask("How much?"))
+    }
+}
+
+fn pantry_server() -> McpServer { McpServer { name: "pantry", tools: [ToolSpec { name: "smell", description: "Smells.", input_schema: "{\n  \"type\": \"object\"\r\n}" }], origins: ["https://pantry.test"] } }
+
+fn asks_pantry(message: str) -> str { mcp_reply(pantry_server(), message, { (c: Pantry, k: str) -> Result<Output, ToolError> => pantry(c, k) }) }
+
+fn now_asks(method: str, more: str, version: str = "2026-07-28") -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"$method\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"$version\",\"pulse/call-key\":\"k-1\"}$more}}"
+}
+
+fn over_http(headers: Vec<(str, str)>, body: str) -> McpHttp {
+    mcp_http(pantry_server(), { name => {
+        for (n, v) in headers { if n == name { return v.clone() } }
+        ""
+    } }, body, { (c: Pantry, k: str) -> Result<Output, ToolError> => pantry(c, k) })
+}
+
+test "a client of today learns the server and its tools in single requests" {
+    let about = asks_pantry(now_asks("server/discover", ""))
+    assert about.contains(r#""supportedVersions":["2026-07-28","2025-11-25"]"#) && about.contains(r#""_meta":{"io.modelcontextprotocol/serverInfo":{"name":"pantry","version":"1.0.0"}}"#)
+    let list = std.json.Cursor.new(asks_pantry(now_asks("tools/list", ""))).field("result")?
+    assert list.str_or("resultType", "")? == "complete"
+    let names: Vec<str> = []
+    let tools = list.field("tools")?
+    while tools.next_elem()? is .Some(t) { names.push(label(t, "name")?) }
+    assert names == ["count", "draw", "order", "smell"]
+    assert asks_pantry(now_asks("tools/call", r#","name":"count","arguments":{"item":"salt"}"#)) == r#"{"jsonrpc":"2.0","id":4,"result":{"resultType":"complete","content":[{"type":"text","text":"3 salt k-1"}],"isError":false}}"#
+}
+
+test "an old client gets the version it asks for, or the newest old one" {
+    for (wants, gets) in [("2025-03-26", "2025-03-26"), ("2099-01-01", "2025-11-25")] {
+        let hello = asks_pantry("{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"$wants\"}}")
+        assert hello.contains("\"id\":\"a\"") && hello.contains("\"protocolVersion\":\"$gets\",\"serverInfo\":{\"name\":\"pantry\"")
+    }
+    assert asks_pantry(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#) == r#"{"jsonrpc":"2.0","id":1,"result":{}}"#
+    assert !asks_pantry(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).contains("resultType")
+}
+
+test "a message that cannot be served gets the error for it" {
+    let cases: Vec<(str, i64)> = [
+        ("{", -32700), ("[]", -32700), (now_asks("tools/drop", ""), -32601), (now_asks("tools/call", ",\"name\":\"eat\""), -32602), (now_asks("tools/list", "", "2031-01-01"), -32022)
+    ]
+    for (message, code) in cases { assert asks_pantry(message).contains("\"error\":{\"code\":$code,") }
+    assert asks_pantry(now_asks("tools/list", "", "2031-01-01")).contains(r#""data":{"supported":["2026-07-28","2025-11-25"],"requested":"2031-01-01"}"#)
+    assert asks_pantry(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":4}}"#) == ""
+}
+
+test "a tool that fails tells the model of the client, and nobody is there for a question" {
+    let cases: Vec<(str, str)> = [
+        (r#","name":"count","arguments":{"item":"gold"}"#, "There is no gold.")
+        (r#","name":"count","arguments":{}"#, "Missing required argument in `item`.")
+        (",\"name\":\"order\"", "needs an answer from a person")
+    ]
+    for (call, text) in cases {
+        let said = asks_pantry(now_asks("tools/call", call))
+        assert said.contains(text) && said.contains("\"isError\":true")
+    }
+}
+
+test "files go out as a picture, a resource and a link" {
+    assert asks_pantry(now_asks("tools/call", ",\"name\":\"draw\"")).contains(r#""content":[{"type":"image","data":"aW1n","mimeType":"image/png"},{"type":"resource","resource":{"uri":"attachment:plan.pdf","mimeType":"application/pdf","blob":"cGRm"}},{"type":"resource_link","uri":"https://pantry.test/","name":"Pantry","mimeType":"text/html"}]"#)
+}
+
+test "over HTTP the headers have to say what the body says" {
+    let count = now_asks("tools/call", r#","name":"count","arguments":{"item":"salt"}"#)
+    let old = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"count","arguments":{"item":"salt"}}}"#
+    let cases: Vec<(str, str, str, bool, u16)> = [
+        ("2026-07-28", "tools/call", "count", true, 200)
+        ("2026-07-28", "tools/call", "=?base64?Y291bnQ=?=", true, 200)
+        ("2026-07-28", "tools/list", "count", true, 400)
+        ("2026-07-28", "tools/call", "order", true, 400)
+        ("2026-07-28", "tools/call", "", true, 400)
+        ("", "tools/call", "count", true, 400)
+        ("2025-11-25", "tools/call", "count", true, 400)
+        ("2026-07-28", "tools/list", "", false, 400)
+        ("2026-07-28", "tools/call", "count", false, 400)
+        ("2031-01-01", "", "", false, 400)
+        ("2025-11-25", "", "", false, 200)
+        ("", "", "", false, 200)
+    ]
+    for (version, method, name, modern, status) in cases {
+        let got = over_http(called(version, method, name), if modern { count.clone() } else { old.clone() })
+        assert got.status == status && got.body.contains("\"code\":-32020") == (status == 400)
+    }
+    let unknown = over_http(called("2031-01-01", "", ""), now_asks("tools/list", "", "2031-01-01"))
+    assert unknown.status == 400 && unknown.body.contains("\"code\":-32022")
+}
+
+fn called(version: str, method: str, name: str) -> Vec<(str, str)> { [("mcp-protocol-version", version.clone()), ("mcp-method", method.clone()), ("mcp-name", name.clone())] }
+
+test "over HTTP the status fits the answer" {
+    assert over_http(called("2026-07-28", "tools/drop", ""), now_asks("tools/drop", "")).status == 404
+    assert over_http([], r#"{"jsonrpc":"2.0","id":4,"method":"tools/drop"}"#).status == 200
+    assert over_http([], "{").status == 400
+    assert over_http([], r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#) == McpHttp { status: 202, body: "" }
+    let list = r#"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#
+    assert over_http([("origin", "https://pantry.test")], list).status == 200 && over_http([("origin", "https://thief.test")], list).status == 403
+}
+
+test "over standard output every answer is one line" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\r\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n")
+        mcp_serve(pantry_server(), { (c: Pantry, k: str) -> Result<Output, ToolError> => pantry(c, k) })?
+        let lines = std.sys.Stdio.Capture.stdout_text()?.split("\n")
+        assert lines.len() == 3 && lines[2] == "" && !lines[0].contains("\r")
+        assert lines[0].contains("\"name\":\"smell\"") && std.json.Cursor.new(lines[0]).field("result")?.opt_field("tools")? is .Some(_)
+        assert lines[1] == r#"{"jsonrpc":"2.0","id":2,"result":{}}"#
+    }
+}

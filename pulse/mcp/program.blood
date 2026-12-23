@@ -1,0 +1,164 @@
+namespace pulse
+
+pub linear struct McpProgram {
+    /// Put these in `Agent.tools`. A tool that you take out cannot be called.
+    pub tools: Vec<ToolSpec>
+    /// The tools that no model can be offered, and why.
+    pub unusable_tools: Vec<str>
+    /// How long one answer may take.
+    pub wait_ms: u64
+    priv child: std.sys.IoChild
+    priv inbox: std.bytes.Bytes
+    priv scanned: u64
+    priv modern: bool
+    priv name: str
+    priv sent: u64
+    priv remotes: Vec<Remote>
+}
+
+/// What the program writes to its error output is dropped, unless `command.stderr` names a file or
+/// is `.Inherit`. `prefix` and `_` go before each tool's name.
+pub fn mcp_start(command: std.sys.Command, prefix: str = "") -> McpProgram needs { std.sys.Process, std.sys.Clock } fails { Failure } {
+    let options = std.sys.SpawnOptions { stderr: if command.stderr is .Capture { .Null } else { command.stderr.clone() }, ..std.sys.SpawnOptions.piped() }
+    let started = try std.sys.spawn_io(command, options)
+    let child = match move started {
+        .Ok(c) => move c
+        .Err(e) => fail Failure { kind: .Rejected, message: "The MCP server `${command.program}` did not start: ${e.kind}." }
+    }
+    let p = McpProgram { tools: [], unusable_tools: [], wait_ms: 600000, child: move child, inbox: std.bytes.Bytes.new(), scanned: 0, modern: true, name: command.program.clone(), sent: 0, remotes: [] }
+    let went = try p.listed(prefix)
+    if went is .Err(f) {
+        let why = f.clone()
+        p.close()
+        fail why
+    }
+    p
+}
+
+priv fn McpProgram.listed(mut p: McpProgram, prefix: str) needs { std.sys.Clock } fails { Failure } {
+    p.meet()?
+    let offer = Offer {}
+    let ask = RpcCall { method: "tools/list" }
+    loop {
+        let page = match p.exchange(ask)? {
+            .Done(r) => r
+            .Wrong { message, .. } => fail mcp_refused(message)
+            .SignIn(_) => fail mcp_unfit("it wants the user to sign in")
+        }
+        let next = read_offer(page, prefix, false, mut offer)?
+        if next.len() == 0 { break }
+        ask.members = "\"cursor\":${std.json.encode(next)}"
+    }
+    p.tools = offer.tools
+    p.remotes = offer.remotes
+    p.unusable_tools = offer.left_out
+}
+
+priv const MEET_MS: u64 = 10000
+
+/// An old server may never answer `server/discover`, and one of today that starts slowly answers it
+/// late, so after a while both questions are open.
+priv fn McpProgram.meet(mut p: McpProgram) needs { std.sys.Clock } fails { Failure } {
+    p.write(rpc_request("discover", RpcCall { method: "server/discover" }, true))?
+    let first = p.wait_for(["discover"], MEET_MS)?
+    if first is .Some((_, .Done(about))) { p.call_it(about); return }
+    if first is .Some((_, .Wrong { code, message, versions })) && !may_be_old(code, versions) { fail mcp_refused(message) }
+    p.write(rpc_request("hello", initialize(), false))?
+    let limit = p.wait_ms
+    loop {
+        let .Some((id, rpc)) = p.wait_for(["discover", "hello"], limit)? else { fail mcp_silent() }
+        if id == "discover" {
+            if rpc is .Done(about) { p.call_it(about); return }
+            continue
+        }
+        let _ = version_agreed(rpc)?
+        if rpc is .Done(about) { p.call_it(about) }
+        p.modern = false
+        p.write(MCP_READY)?
+        return
+    }
+}
+
+priv fn McpProgram.call_it(mut p: McpProgram, about: str) {
+    let name = server_name(about)
+    if name.len() > 0 { p.name = name }
+}
+
+priv fn mcp_silent() -> Failure { Failure { kind: .Network, message: "The MCP server took too long to answer." } }
+
+priv fn mcp_gone() -> Failure { Failure { kind: .Network, message: "The MCP server has ended." } }
+
+priv fn McpProgram.write(mut p: McpProgram, message: str) fails { Failure } {
+    try { p.child.write_all(std.bytes.of_str("${one_line(message)}\n"))? } catch { _ => fail mcp_gone() }
+}
+
+priv fn McpProgram.exchange(mut p: McpProgram, call: RpcCall) -> Rpc needs { std.sys.Clock } fails { Failure } {
+    p.sent += 1
+    let id = "${p.sent}"
+    p.write(rpc_request(id, call, p.modern))?
+    let limit = p.wait_ms
+    let got = p.wait_for([id.clone()], limit)?
+    if got is .Some((_, rpc)) { return rpc.clone() }
+    p.write("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":\"$id\"}}")?
+    fail mcp_silent()
+}
+
+priv fn McpProgram.wait_for(mut p: McpProgram, ids: Vec<str>, limit_ms: u64) -> Option<(str, Rpc)> needs { std.sys.Clock } fails { Failure } {
+    let from = std.sys.Clock.now()
+    loop {
+        while p.take_line() is .Some(line) {
+            for id in ids { if rpc_reply(line, id) is .Some(r) { return .Some((id.clone(), r)) } }
+            p.reply_to(line)?
+        }
+        let spent = (std.sys.Clock.now() - from) / 1000000
+        if spent >= limit_ms { return .None }
+        let got = try p.child.read_stdout_within(mut p.inbox, (limit_ms - spent) * 1000000)
+        match got {
+            .Ok(n) => if n == 0 { fail mcp_gone() }
+            .Err(e) => if e.kind is .TimedOut { return .None } else { fail mcp_gone() }
+        }
+    }
+}
+
+priv fn McpProgram.take_line(mut p: McpProgram) -> Option<str> {
+    let end = std.bytes.find_byte(p.inbox.view_of(), p.scanned, p.inbox.len(), 10)
+    if end == p.inbox.len() {
+        p.scanned = end
+        return .None
+    }
+    let line = std.text.from_utf8_lossy(p.inbox.view_range(0, end))
+    p.inbox.consume(end + 1)
+    p.scanned = 0
+    .Some(line)
+}
+
+/// A server of the old protocol may ask things too.
+priv fn McpProgram.reply_to(mut p: McpProgram, line: str) fails { Failure } {
+    let answer: str = try {
+        let c = std.json.Cursor.new(line)
+        let .Some(id) = c.opt_field("id")? else { return }
+        let id = std.text.from_utf8_lossy(id.raw()?)
+        match label(c, "method")? {
+            "" => return
+            "ping" => "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}"
+            _ => "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"This client cannot do that.\"}}"
+        }
+    } catch { std.json.Bad { .. } => return }
+    p.write(answer)?
+}
+
+pub fn McpProgram.has(p: McpProgram, call: AnyCall) -> bool { remote_of(p.tools, p.remotes, call.name) is .Some(_) }
+
+/// See `McpClient.answer` for `key` and `answers`.
+pub fn McpProgram.answer(mut p: McpProgram, call: AnyCall, key: str = "", answers: Vec<str> = []) -> Output needs { std.sys.Clock } fails { ToolError } {
+    let asker = p.name.clone()
+    settle(remote_of(p.tools, p.remotes, call.name), call, key, asker, answers, { ask => try p.exchange(ask) })?
+}
+
+/// Stops the program when it has not ended after two seconds.
+pub fn McpProgram.close(move p: McpProgram) needs { std.sys.Process } {
+    let McpProgram { child, .. } = move p
+    child.close_stdin()
+    let ended = try child.wait_within(2000000000)
+    if ended is .Ok(.Some(_)) { let _ = try std.sys.IoChild.close_exit(move child) } else { std.sys.IoChild.abort(move child) }
+}

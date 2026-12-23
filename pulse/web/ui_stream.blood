@@ -1,0 +1,237 @@
+namespace pulse
+
+/// Beside `content-type: text/event-stream`.
+pub const UI_STREAM_HEADERS: Vec<(str, str)> = [("cache-control", "no-cache"), ("x-accel-buffering", "no")]
+
+/// Each function returns the text to write to the response, which can be `""`.
+pub struct UiStream {
+    priv id: str
+    priv step: bool = false
+    priv model_done: bool = false
+    priv settled_last: bool = false
+    priv open: UiPart = .Nothing
+    priv calls: Vec<OpenCall> = []
+    priv parts: u64 = 0
+    priv sources: u64 = 0
+    priv settled: str = ""
+}
+
+priv enum UiPart { Nothing, Open { kind: str, part: u64, id: str } }
+
+/// Call `Chat.take_ui` first.
+pub fn UiStream.new(chat: Chat) -> UiStream {
+    let settled: str = ""
+    let n = chat.messages.len()
+    if n > 0 && chat.messages[n - 1].role is .Tool {
+        for p in chat.messages[n - 1].parts { if p is .Result { id, output, failed, .. } { settled.push(ui_result(id, output, failed)) } }
+    }
+    UiStream { id: page_id(chat, turn_start(chat)), settled }
+}
+
+/// Write this first.
+pub fn UiStream.start(s: UiStream) -> str { "${sse_event("start", { mut w => w.field_str("messageId", s.id) })}${s.settled}" }
+
+pub fn UiStream.event(mut s: UiStream, e: Event) -> str {
+    match e {
+        .Text { part, delta } => s.write("text", part, delta)
+        .Reasoning { part, delta } => s.write("reasoning", part, delta)
+        .CallStart { part, id, name } => {
+            let out = s.speak()
+            out.push(s.close_part())
+            out.push(sse_event("tool-input-start", { mut w => {
+                w.field_str("toolCallId", id)
+                w.field_str("toolName", name)
+            } }))
+            s.calls.push(OpenCall { part, id: id.clone(), name: name.clone() })
+            out
+        }
+        .CallInput { part, delta } => {
+            let .Some(i) = s.calls.find_index({ c => c.part == part }) else { return "" }
+            s.calls[i].input.push(delta)
+            sse_event("tool-input-delta", { mut w => {
+                w.field_str("toolCallId", s.calls[i].id)
+                w.field_str("inputTextDelta", delta)
+            } })
+        }
+        .Source { source, .. } => {
+            if source.url.len() == 0 { return "" }
+            let out = s.speak()
+            s.sources += 1
+            out.push(sse_event("source-url", { mut w => put_ui_source(mut w, "s${s.sources}", source) }))
+            out
+        }
+        .StepEnd { finish, .. } => {
+            let out = s.close(finish is .ToolCalls)
+            s.model_done = true
+            out
+        }
+        .CallResult { id, output, failed, .. } => {
+            s.settled_last = true
+            ui_result(id, output, failed)
+        }
+        .Retry { .. } => ""
+    }
+}
+
+/// Takes back what the model wrote in the step that is open. See `LogEntry.Restart`.
+pub fn UiStream.restart(mut s: UiStream) -> str {
+    if !s.step || s.model_done { return "" }
+    s.open = .Nothing
+    s.calls = []
+    sse_event("reset-step", { mut _w => () })
+}
+
+/// The page finds it as a part of type `data-NAME`. `json` is any JSON. A second one with the same
+/// `id` replaces the first. One that `passes` is handed to the page once and is not kept in the
+/// message.
+pub fn UiStream.data(s: UiStream, name: str, json: str, id: str = "", passes: bool = false) -> str {
+    sse_event("data-$name", { mut w => {
+        if id.len() > 0 { w.field_str("id", id) }
+        put_json(mut w, "data", json)
+        if passes { w.field_bool("transient", true) }
+    } })
+}
+
+/// For a run that did not fail. When it waits, an approval is asked for on its tool part, and a
+/// question becomes a part of the tool `question`, with `{question, schema, tool}` as its input,
+/// whose output is the answer.
+pub fn UiStream.finish(mut s: UiStream, chat: Chat, reply: Reply) -> str {
+    let asks = chat.asking()
+    let out = s.close(false)
+    for h in asks {
+        if h.external || h.question is .Some(_) { continue }
+        out.push(sse_event("tool-approval-request", { mut w => {
+            w.field_str("toolCallId", h.call.id)
+            w.field_str("approvalId", h.id)
+            if h.why.len() > 0 { w.field_str("reason", h.why) }
+        } }))
+    }
+    let settled_last = s.settled_last && asks.len() == 0
+    out.push(s.end_step())
+    for h in asks {
+        let .Some(q) = h.question else { continue }
+        out.push(sse_event("start-step", { mut _w => () }))
+        out.push(sse_event("tool-input-available", { mut w => {
+            w.field_str("toolCallId", h.id)
+            w.field_str("toolName", "question")
+            put_ui_question(mut w, h, q)
+        } }))
+        out.push(sse_event("finish-step", { mut _w => () }))
+    }
+    if settled_last {
+        out.push(sse_event("start-step", { mut _w => () }))
+        out.push(sse_event("finish-step", { mut _w => () }))
+    }
+    out.push(sse_event("finish", { mut w => {
+        w.field_str("finishReason", finish_word(reply.finish))
+        // The page does not see an empty last step until metadata arrives.
+        if settled_last {
+            w.key("messageMetadata")
+            w.begin_object()
+            w.end_object()
+        }
+    } }))
+    out.push(UI_DONE)
+    out
+}
+
+/// `text` is what the user reads, so keep `Failure.message` for your own log.
+pub fn UiStream.fail(mut s: UiStream, text: str = "Something went wrong.") -> str {
+    let out = s.end_step()
+    out.push(sse_event("error", { mut w => w.field_str("errorText", text) }))
+    out.push(UI_DONE)
+    out
+}
+
+pub fn UiStream.abort(mut s: UiStream) -> str {
+    let out = s.end_step()
+    out.push(sse_event("abort", { mut _w => () }))
+    out.push(UI_DONE)
+    out
+}
+
+priv const UI_DONE: str = "data: [DONE]\n\n"
+
+priv fn ui_result(id: str, output: str, failed: bool) -> str {
+    sse_event(if failed { "tool-output-error" } else { "tool-output-available" }, { mut w => {
+        w.field_str("toolCallId", id)
+        put_ui_output(mut w, output, failed)
+    } })
+}
+
+priv fn put_ui_output(mut w: std.json.Writer, output: str, failed: bool) {
+    if failed { w.field_str("errorText", output) } else if is_object(output) { put_json(mut w, "output", output) } else { w.field_str("output", output) }
+}
+
+priv fn put_ui_source(mut w: std.json.Writer, id: str, source: Source) {
+    w.field_str("sourceId", id)
+    w.field_str("url", source.url)
+    w.field_str("title", source.title)
+}
+
+priv fn put_ui_question(mut w: std.json.Writer, h: Hold, q: Question) {
+    w.key("input")
+    w.begin_object()
+    w.field_str("question", q.text)
+    if q.schema.len() > 0 { put_json(mut w, "schema", q.schema) } else { w.field_null("schema") }
+    w.field_str("tool", h.call.name)
+    w.end_object()
+}
+
+priv fn UiStream.write(mut s: UiStream, kind: str, part: u64, delta: str) -> str {
+    let out = s.speak()
+    if !(s.open is .Open { kind: now, part: at, .. } && now == kind && at == part) {
+        out.push(s.close_part())
+        s.parts += 1
+        let id: str = "t${s.parts}"
+        out.push(sse_event("$kind-start", { mut w => w.field_str("id", id) }))
+        s.open = .Open { kind: kind.clone(), part, id }
+    }
+    out.push(sse_event("$kind-delta", { mut w => {
+        w.field_str("id", "t${s.parts}")
+        w.field_str("delta", delta)
+    } }))
+    out
+}
+
+priv fn UiStream.speak(mut s: UiStream) -> str {
+    s.settled_last = false
+    if s.step && !s.model_done { return "" }
+    let out = s.end_step()
+    s.step = true
+    s.model_done = false
+    out.push(sse_event("start-step", { mut _w => () }))
+    out
+}
+
+priv fn UiStream.end_step(mut s: UiStream) -> str {
+    let out = s.close(false)
+    if s.step { out.push(sse_event("finish-step", { mut _w => () })) }
+    s.step = false
+    out
+}
+
+priv fn UiStream.close_part(mut s: UiStream) -> str {
+    match std.mem.replace(mut s.open, .Nothing) {
+        .Nothing => ""
+        .Open { kind, id, .. } => sse_event("$kind-end", { mut w => w.field_str("id", id) })
+    }
+}
+
+priv fn UiStream.close(mut s: UiStream, whole: bool) -> str {
+    let out = s.close_part()
+    for c in std.mem.replace(mut s.calls, []) {
+        let input = whole_input(c.input)
+        let good = whole && is_object(input)
+        if !whole { s.settled_last = true }
+        out.push(sse_event(if good { "tool-input-available" } else { "tool-input-error" }, { mut w => {
+            w.field_str("toolCallId", c.id)
+            w.field_str("toolName", c.name)
+            if good { put_json(mut w, "input", input) } else {
+                w.field_str("input", input)
+                w.field_str("errorText", if whole { "The input is not valid." } else { "The call was cut off." })
+            }
+        } }))
+    }
+    out
+}

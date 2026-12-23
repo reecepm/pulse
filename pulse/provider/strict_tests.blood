@@ -1,0 +1,66 @@
+namespace pulse
+
+fn strict(schema: str) -> bool fails { std.json.Bad } { can_be_strict(std.json.Cursor.new(schema))? }
+
+fn strict_member(schema: str) -> bool fails { std.json.Bad } {
+    strict("{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"x\":$schema},\"required\":[\"x\"]}")?
+}
+
+test "a closed object that requires every member is strict" {
+    assert strict(r#"{"type":"object","additionalProperties":false,"properties":{},"required":[]}"#)?
+    assert strict(r#"{"type":"object","additionalProperties":false,"properties":{"a":{"type":"string"},"b":{"type":["integer","null"]}},"required":["b","a"]}"#)?
+    assert strict_member(r#"{"type":"string","description":"A day.","format":"date","minLength":1}"#)?
+    assert strict_member(r#"{"enum":[{"allOf":1}]}"#)?
+}
+
+test "an open object, or one with a member it does not require, is not strict" {
+    assert !strict(r#"{"type":"object"}"#)?
+    assert !strict(r#"{"type":"object","additionalProperties":false}"#)?
+    assert !strict(r#"{"type":"object","properties":{},"required":[]}"#)?
+    assert !strict(r#"{"type":"object","additionalProperties":true,"properties":{},"required":[]}"#)?
+    assert !strict(r#"{"type":"object","additionalProperties":false,"properties":{"a":{"type":"string"}}}"#)?
+    assert !strict(r#"{"type":"object","additionalProperties":false,"properties":{"a":{"type":"string"}},"required":["b"]}"#)?
+    assert !strict(r#"{"type":"object","additionalProperties":false,"properties":{"a":{"type":"string"}},"required":["a","b"]}"#)?
+}
+
+test "one loose object anywhere inside makes the whole schema loose" {
+    let closed: str = r#"{"type":"object","additionalProperties":false,"properties":{"n":{"type":"number"}},"required":["n"]}"#
+    for (part, fits) in [(closed, true), (r#"{"type":"object"}"#, false), (r#"{"type":["object","null"]}"#, false), (r#"{"properties":{}}"#, false)] {
+        assert strict_member(part)? == fits
+        assert strict_member("{\"type\":\"array\",\"items\":$part}")? == fits
+        assert strict_member("{\"anyOf\":[{\"type\":\"null\"},$part]}")? == fits
+        assert strict("{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"x\":{\"$$ref\":\"#/$$defs/d\"}},\"required\":[\"x\"],\"$$defs\":{\"d\":$part}}")? == fits
+    }
+}
+
+test "a keyword that strict mode refuses makes the schema loose" {
+    for keyword in [
+        r#""allOf":[]"#, r#""oneOf":[]"#, r#""not":{}"#, r#""if":{}"#, r#""then":{}"#, r#""else":{}"#
+        r#""dependentRequired":{}"#, r#""dependentSchemas":{}"#, r#""patternProperties":{}"#, r#""uniqueItems":true"#
+        r#""default":"a""#, r#""format":"uri""#,
+    ] {
+        assert !strict_member("{\"type\":\"string\",$keyword}")?
+    }
+    assert !strict_member("{}")?
+    assert !strict_member(r#"{"type":"array"}"#)?
+}
+
+test "the root has to be an object and not a choice" {
+    assert !strict(r#"{"type":"string"}"#)?
+    assert !strict(r#"{"anyOf":[{"type":"object","additionalProperties":false,"properties":{},"required":[]}]}"#)?
+    assert !strict(r#"{"type":["object","null"],"additionalProperties":false,"properties":{},"required":[]}"#)?
+}
+
+test "a member may be named like a keyword" {
+    assert strict(r#"{"type":"object","additionalProperties":false,"properties":{"properties":{"type":"string"},"allOf":{"type":"string"},"required":{"type":"boolean"}},"required":["properties","allOf","required"]}"#)?
+}
+
+test "OpenAI and compatible hosts are told whether the schema is strict" {
+    let loose: str = r#"{"type":"object","additionalProperties":false,"properties":{"o":{"type":"object"}},"required":["o"]}"#
+    let closed: str = r#"{"type":"object","additionalProperties":false,"properties":{"o":{"type":"string"}},"required":["o"]}"#
+    let body = json_of(asking_for(openai("o", "k"), loose, closed)?)
+    assert body.contains(r#""name":"look","description":"Looks.","strict":false,"parameters":{"#)
+    assert body.contains(r#""name":"answer","strict":true,"schema":{"#)
+    assert json_of(asking_for(openai("o", "k"), closed, loose)?).contains(r#""name":"answer","strict":false"#)
+    assert json_of(asking_for(together("t", "k"), "", loose)?).contains(r#""name":"answer","strict":false"#)
+}

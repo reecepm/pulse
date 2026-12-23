@@ -1,0 +1,205 @@
+namespace pulse.curl
+
+test "a reply comes back whole, and the server gets the request as it was meant" {
+    provide { Curl, Client.Curl(Config {}), std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let l = listener()?
+        defer std.sys.Net.close_quiet(move l)
+        let req = http.ClientRequest.post(url_of(l, "/v1/say?n=1")?).with_header("x-test", "yes")?.with_text_body("héllo")
+        let (got, heard) = all {
+            http.Client.execute(req)?,
+            serve(l, [.Hear, .Say("HTTP/1.1 201 Created\r\nX-Two: b: c\r\nContent-Length: 4\r\n\r\nfine")]),
+        }
+        assert got.status == 201 && got.text()? == "fine" && got.header("x-two") == Option.Some("b: c")
+        assert heard.starts_with("POST /v1/say?n=1 HTTP/1.1\r\n") && heard.ends_with("\r\n\r\nhéllo")
+        assert std.text.contains(heard, "x-test: yes\r\n") && !std.text.contains(heard, "Expect")
+    }
+}
+
+test "a body names its type unless the caller did, and no body has none" {
+    provide { Curl, Client.Curl(Config {}), std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let l = listener()?
+        defer std.sys.Net.close_quiet(move l)
+        let base = http.ClientRequest.post(url_of(l, "/")?)
+        for (req, want) in [
+            (base.clone(), ""),
+            (base.clone().with_bytes_body([1, 2]), "content-type: application/octet-stream"),
+            (base.clone().with_json_body("{}"), "content-type: application/json"),
+            (base.clone().with_text_body("a"), "content-type: text/plain; charset=utf-8"),
+            (base.clone().with_text_body("a").with_header("content-type", "text/csv")?, "content-type: text/csv"),
+        ] {
+            let (_, heard) = all {
+                http.Client.execute(req)?,
+                serve(l, [.Hear, .Say("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")]),
+            }
+            let types = [line.clone() for line in heard.split("\r\n") if std.text.lower(line).starts_with("content-type")]
+            assert std.text.join(types, "|") == want
+        }
+    }
+}
+
+test "a stream is read while the server still writes it" {
+    provide { Curl, Client.Curl(Config {}), std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let l = listener()?
+        defer std.sys.Net.close_quiet(move l)
+        let req = http.ClientRequest.get(url_of(l, "/")?)
+        let ((got, end), _) = all { pieces(req, 2)?, serve(l, [.Hear, .Say(STREAM), .Say("one"), .Wait { ms: 300 }, .Say("two")]) }
+        assert got == ["on", "e", "tw", "o"] && end == "done"
+    }
+}
+
+test "only headers_ms limits the wait for the first byte" {
+    provide { Curl, Client.Curl(Config {}), std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let l = listener()?
+        defer std.sys.Net.close_quiet(move l)
+        let req = http.ClientRequest.post(url_of(l, "/think")?)
+        let (got, _) = all {
+            http.Client.execute(req.clone().with_timeout(within(5000, 100)))?,
+            serve(l, [.Hear, .Wait { ms: 500 }, .Say(reply("at last"))]),
+        }
+        assert got.text()? == "at last"
+        let from = std.sys.Clock.now()
+        let (late, _) = all {
+            try http.Client.execute(req.clone().with_timeout(within(200, 5000))),
+            serve(l, [.Hear, .Gone]),
+        }
+        assert why(late) == "POST ${req.url}: timed out during headers"
+        assert std.sys.Clock.now() - from < 1000000000
+    }
+}
+
+test "a stream that falls silent is given up after idle_ms" {
+    provide { Curl, Client.Curl(Config {}), std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let l = listener()?
+        defer std.sys.Net.close_quiet(move l)
+        let req = http.ClientRequest.get(url_of(l, "/")?).with_timeout(within(5000, 300))
+        let from = std.sys.Clock.now()
+        let ((got, end), _) = all {
+            pieces(req, 100)?,
+            serve(l, [.Hear, .Say(STREAM), .Say("a"), .Wait { ms: 200 }, .Say("b"), .Wait { ms: 200 }, .Say("c"), .Gone]),
+        }
+        assert got == ["a", "b", "c"] && end == "GET ${req.url}: timed out during idle"
+        assert std.sys.Clock.now() - from < 1500000000
+    }
+}
+
+test "a reader slower than idle_ms still gets what the server sent" {
+    provide { Curl, Client.Curl(Config {}), std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let l = listener()?
+        defer std.sys.Net.close_quiet(move l)
+        let req = http.ClientRequest.get(url_of(l, "/")?).with_timeout(within(5000, 150))
+        let (got, _) = all { after_a_nap(req)?, serve(l, [.Hear, .Say(STREAM), .Wait { ms: 100 }, .Say("late")]) }
+        assert got == b"late"
+    }
+}
+
+test "a limit on the whole ends a server that keeps talking" {
+    provide { Curl, Client.Curl(Config {}), std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let l = listener()?
+        defer std.sys.Net.close_quiet(move l)
+        let req = http.ClientRequest.get(url_of(l, "/")?).with_timeout(http.ClientTimeout { total_ms: 300, ..within(5000, 5000) })
+        let ((got, end), _) = all { pieces(req, 100)?, serve(l, [.Hear, .Say(STREAM), .Say("a"), .Wait { ms: 200 }, .Say("b"), .Gone]) }
+        assert got == ["a", "b"] && end == "GET ${req.url}: timed out during total"
+    }
+}
+
+test "a connection that breaks says whether the response had begun" {
+    provide { Curl, Client.Curl(Config {}), std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let l = listener()?
+        defer std.sys.Net.close_quiet(move l)
+        let req = http.ClientRequest.get(url_of(l, "/")?)
+        let (before, _) = all { try http.Client.execute(req), serve(l, [.Hear]) }
+        assert before is .Err(.Request { kind: .Transport { .. }, method: .Get, .. })
+        let (during, _) = all {
+            try http.Client.execute(req),
+            serve(l, [.Hear, .Say("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort")]),
+        }
+        assert during is .Err(.Request { kind: .BodyRead { .. }, method: .Get, .. })
+    }
+}
+
+test "a redirect is handed back and not followed" {
+    provide { Curl, Client.Curl(Config {}), std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let l = listener()?
+        defer std.sys.Net.close_quiet(move l)
+        let req = http.ClientRequest.get(url_of(l, "/")?)
+        let (got, _) = all {
+            http.Client.execute(req)?,
+            serve(l, [.Hear, .Say("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/\r\nContent-Length: 0\r\n\r\n")]),
+        }
+        assert got.status == 302 && got.header("location") == Option.Some("http://127.0.0.1:1/")
+    }
+}
+
+test "big bodies go both ways" {
+    provide { Curl, Client.Curl(Config {}), std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let l = listener()?
+        defer std.sys.Net.close_quiet(move l)
+        let big = std.text.repeat("0123456789abcdef", 200000)
+        let req = http.ClientRequest.post(url_of(l, "/")?).with_text_body(big)
+        let (got, heard) = all { http.Client.execute(req)?, serve(l, [.Hear, .Say(reply(big))]) }
+        assert got.text()? == big && heard.ends_with(big)
+    }
+}
+
+test "the next request uses the same connection" {
+    provide { Curl, Client.Curl(Config {}), std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let l = listener()?
+        defer std.sys.Net.close_quiet(move l)
+        let req = http.ClientRequest.get(url_of(l, "/")?).with_timeout(within(3000, 3000))
+        let (got, _) = all {
+            [http.Client.execute(req)?.text()?, http.Client.execute(req)?.text()?],
+            serve(l, [.Hear, .Say(reply("one")), .Hear, .Say(reply("two"))]),
+        }
+        assert got == ["one", "two"]
+    }
+}
+
+test "a cancelled scope closes the connection at once, before and during a response" {
+    provide { Curl, Client.Curl(Config {}), std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let l = listener()?
+        defer std.sys.Net.close_quiet(move l)
+        let req = http.ClientRequest.get(url_of(l, "/")?)
+        for begun in ["", "HTTP/1.1 200 OK\r\n\r\nhello"] {
+            let from = std.sys.Clock.now()
+            let (late, closed) = all { cut_off(req), gone_at(l, begun) }
+            assert late && closed - from >= 200000000 && closed - from < 1000000000
+        }
+    }
+}
+
+test "a batch keeps its order and its failures apart" {
+    provide { Curl, Client.Curl(Config {}), std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let l = listener()?
+        defer std.sys.Net.close_quiet(move l)
+        let req = http.ClientRequest.get(url_of(l, "/")?)
+        let reqs = [req.clone(), http.ClientRequest.get("http://example.invalid/"), req.clone(), req.clone().with_max_response_bytes(3)]
+        let (got, _) = all {
+            http.Client.execute_all(reqs, 1),
+            serve(l, [.Hear, .Say(reply("one")), .Hear, .Say(reply("two")), .Hear, .Say(reply("too long"))]),
+        }
+        assert got.len() == 4
+        assert got[0] is .Ok(r) && r.text()? == "one"
+        assert got[1] is .Err(.Request { kind: .Insecure, .. })
+        assert got[2] is .Ok(r) && r.text()? == "two"
+        assert got[3] is .Err(.Response { kind: .BodyTooLarge { max: 3, .. }, .. })
+    }
+}
+
+fn after_a_nap(req: http.ClientRequest) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { http.ClientError } {
+    let (_, _, body) = http.OpenedResponse.into_parts(http.Client.open(req)?)
+    defer http.Client.close_body_quiet(move body)
+    std.sys.Clock.sleep(std.time.millis(500))
+    http.Client.read_body(mut body, 100)?.data
+}
+
+fn cut_off(req: http.ClientRequest) -> bool needs { http.Client, std.tasks.Tasks } {
+    try {
+        with_timeout(std.time.millis(200)) { let _ = try http.Client.execute(req) }
+        false
+    } catch { std.tasks.Timeout { .. } => true }
+}
+
+fn gone_at(at: std.os.Fd, begun: str) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let _ = serve(at, [.Hear, .Say(begun.clone()), .Gone])
+    std.sys.Clock.now()
+}

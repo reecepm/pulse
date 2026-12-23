@@ -1,0 +1,199 @@
+namespace pulse
+
+@derive(Eq, Show)
+pub struct ToolSpec {
+    pub name: str
+    pub description: str
+    pub input_schema: str
+    /// Runs by itself in `pulse.run_parallel`, after the calls before it and before those after it.
+    pub alone: bool = false
+    /// Only when a call of it succeeds.
+    pub ends_run: bool = false
+    /// Stays out of the prompt until the provider's own tool search finds it. A provider that has
+    /// no such search gets the tool like any other.
+    pub deferred: bool = false
+    pub from_hosted_code: bool = false
+    /// Its result comes from elsewhere, such as the user's page. The run stops at a call of it, and
+    /// goes on after `Chat.respond` gave the result.
+    pub external: bool = false
+    /// Starts in `pulse.run_parallel` as soon as its arguments are whole, while the model still
+    /// writes the rest of its reply. When the reply then breaks off, the call has run and the chat
+    /// does not know it, so use this for a tool that only reads.
+    pub early: bool = false
+}
+
+pub struct ToolAttrs {
+    pub alone: bool = false
+    pub ends_run: bool = false
+    pub deferred: bool = false
+    pub from_hosted_code: bool = false
+    pub external: bool = false
+    pub early: bool = false
+}
+
+@derive(Eq, Show)
+pub struct BadCall { pub reason: str }
+
+/// For the model to read and react to.
+@derive(Eq, Show)
+pub struct ToolError {
+    pub message: str
+    pub question: Option<Question> = .None
+    /// With a question: what the tool wants to find in `ToolCall.memo` when it runs again.
+    pub memo: str = ""
+    /// Set by `McpClient.answer`: the scopes for `pulse.mcp_sign_in`, as far as the server names
+    /// them. The run stops with a `Hold` that has the same `sign_in`.
+    pub sign_in: Option<Vec<str>> = .None
+}
+
+/// `schema` is the JSON Schema of the answer, or `""` for any text.
+@derive(std.Json, Eq, Show)
+pub struct Question { pub text: str, pub schema: str = "" }
+
+/// Fail a tool call with this, so that the run stops and asks `question`. The tool then runs again
+/// from its start with the answer in `ToolCall.answers`.
+pub fn ask(question: str) -> ToolError { ToolError { message: question.clone(), question: .Some(Question { text: question.clone() }) } }
+
+/// The answer is the JSON of a `T`.
+pub fn ask_for<T: Schema>(question: str) -> ToolError {
+    ToolError { message: question.clone(), question: .Some(Question { text: question.clone(), schema: schema_of<T>() }) }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Output { pub text: str = "", pub files: Vec<File> = [] }
+
+pub trait ToolOutput { fn output(x: Self) -> Output }
+
+impl ToolOutput for str { fn output(x: Self) -> Output { Output { text: x.clone() } } }
+
+impl ToolOutput for Output { fn output(x: Self) -> Output { x.clone() } }
+
+/// `@derive(std.Json, pulse.Tools)` writes it for an enum. Each variant is a tool named in
+/// snake_case, and the doc comments on variants and fields are what the model reads.
+@deriver(pulse.derive_tools, attrs: pulse.ToolAttrs, uses: [pulse.internal.schema_field, pulse.internal.schema_open, pulse.internal.schema_close, pulse.internal.push_spec, pulse.internal.call_of, pulse.internal.unknown_tool, std.bytes.Bytes, std.bytes.Bytes.new])
+pub trait Tools {
+    fn write_specs(mut out: Vec<ToolSpec>)
+    fn from_call(name: str, input: str) -> Self from {} fails { BadCall }
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum NoTools { Never }
+
+impl Tools for NoTools {
+    fn write_specs(mut _out: Vec<ToolSpec>) {}
+    fn from_call(name: str, _input: str) -> Self fails { BadCall } { fail BadCall { reason: "There is no tool named $name." } }
+}
+
+/// A call of a tool that is known only while the program runs, such as one of an MCP server. Its
+/// definition goes in `Agent.tools`.
+@derive(std.Json, Eq, Show)
+pub struct AnyCall { pub name: str, pub input: str }
+
+impl Tools for AnyCall {
+    fn write_specs(mut _out: Vec<ToolSpec>) {}
+    fn from_call(name: str, input: str) -> Self fails { BadCall } {
+        let input = call_input(input)
+        if input.starts_with("{\"INVALID_JSON\"") { fail BadCall { reason: "The arguments are not a JSON object." } }
+        AnyCall { name: name.clone(), input }
+    }
+}
+
+/// The tools of an enum together with those in `Agent.tools`.
+@derive(std.Json, Eq, Show)
+pub enum KnownOrAny<T> { Known(T), Other(AnyCall) }
+
+impl<T: Tools> Tools for KnownOrAny<T> {
+    fn write_specs(mut out: Vec<ToolSpec>) { Tools.write_specs<T>(mut out) }
+    fn from_call(name: str, input: str) -> Self fails { BadCall } {
+        let known = specs_of<T>().any({ s => s.name == name })
+        if known { .Known(Tools.from_call<T>(name, input)?) } else { .Other(Tools.from_call<AnyCall>(name, input)?) }
+    }
+}
+
+pub fn specs_of<T: Tools>() -> Vec<ToolSpec> {
+    let out: Vec<ToolSpec> = []
+    Tools.write_specs<T>(mut out)
+    out
+}
+
+pub fn pulse.internal.push_spec(name: str, about: str, alone: bool, ends_run: bool, deferred: bool, from_hosted_code: bool, external: bool, early: bool, input: std.bytes.Bytes, mut out: Vec<ToolSpec>) {
+    out.push(ToolSpec { name: name.clone(), description: about.clone(), input_schema: input.to_str() ?? "", alone, ends_run, deferred, from_hosted_code, external, early })
+}
+
+pub fn pulse.internal.unknown_tool<T>(name: str) -> T from {} fails { BadCall } {
+    fail BadCall { reason: "There is no tool named `$name`." }
+}
+
+pub fn pulse.internal.call_of<T: std.Json>(variant: str, bare: bool, input: str) -> T from {} fails { BadCall } {
+    let args: str = if input.trim().len() == 0 { "{}" } else { input.clone() }
+    let text: str = if bare { "\"$variant\"" } else { "{\"$variant\":$args}" }
+    try { std.json.decode<T>(text)? } catch {
+        e => fail BadCall { reason: explain_bad(e) }
+    }
+}
+
+priv fn explain_bad(e: std.json.Bad) -> str {
+    let place: str = if e.field is .Some(f) { " in `$f`" } else { "" }
+    if e.found is .Missing { "Missing required argument$place." } else { "Expected ${e.expected}$place." }
+}
+
+priv fn tools_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let variants = match std.meta.def_info(s, s.target).shape {
+        .Enum { linear: false, variants } => variants
+        _ => fail std.meta.Refused { field: "", reason: "pulse.Tools derives on an enum with one variant per tool" }
+    }
+    let b = std.meta.builder(s)
+    let push_spec = std.meta.declared_use(s, "pulse.internal.push_spec")?
+    let call_of = std.meta.declared_use(s, "pulse.internal.call_of")?
+    let unknown = std.meta.declared_use(s, "pulse.internal.unknown_tool")?
+    let new_bytes = std.meta.declared_use(s, "std.bytes.Bytes.new")?
+    let bytes = std.meta.declared_use(s, "std.bytes.Bytes")?
+    let bytes_ty = std.meta.named_ty(mut b, bytes)
+    let specs: Vec<std.meta.Expr> = []
+    let arms: Vec<std.meta.MatchArm> = []
+    let out = std.meta.param(mut b, 0)
+    let input = std.meta.param(mut b, 1)
+    let target = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: s.target, args: [] })
+    for v in variants {
+        if v.doc.trim().len() == 0 {
+            fail std.meta.Refused { field: v.name.clone(), reason: "a tool needs a doc comment: it is what tells the model when to call it" }
+        }
+        let tool = std.text.camel_case(v.name, '_')
+        let doc = v.doc.trim()
+        let buf = std.meta.local(mut b, "buf")
+        let none = std.meta.str_lit(mut b, "")
+        let schema = object_stmts(mut b, s, v.fields, none, buf)?
+        let alone = std.meta.attr_bool(v.attrs, "alone")?
+        let ends_run = std.meta.attr_bool(v.attrs, "ends_run")?
+        let deferred = std.meta.attr_bool(v.attrs, "deferred")?
+        let from_hosted_code = std.meta.attr_bool(v.attrs, "from_hosted_code")?
+        let external = std.meta.attr_bool(v.attrs, "external")?
+        let early = std.meta.attr_bool(v.attrs, "early")?
+        let done = quote { $push_spec($tool, $doc, $alone, $ends_run, $deferred, $from_hosted_code, $external, $early, $buf, mut $out) }
+        let body = std.meta.block_stmts(mut b, [schema, done])
+        let fresh = quote { $new_bytes() }
+        specs.push(std.meta.let_expr(mut b, "buf", bytes_ty, fresh, body))
+        let bare = v.fields.len() == 0
+        let name = v.name.clone()
+        let pat = std.meta.str_pat(mut b, tool)
+        let call = quote { $call_of::<$target>($name, $bare, $input)? }
+        arms.push(std.meta.arm(mut b, pat, call))
+    }
+    let specs_body = std.meta.block_stmts(mut b, specs)
+    let wanted = std.meta.param(mut b, 0)
+    let any = std.meta.wild_pat(mut b)
+    let miss = quote { $unknown::<$target>($wanted)? }
+    arms.push(std.meta.arm(mut b, any, miss))
+    let call_body = std.meta.match_expr(mut b, wanted, arms)
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "write_specs", overflow: .Default, body: specs_body },
+        std.meta.ImplFn { name: "from_call", overflow: .Default, body: call_body },
+    ])
+}
+
+@budget(max_steps: 4000000)
+pub fn derive_tools(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { tools_plan(s)? } catch {
+        std.meta.Refused { field, reason } => .Refuse { field, reason }
+    }
+}

@@ -1,0 +1,254 @@
+namespace pulse
+
+/// `thread` names the chat. Check that the chat belongs to this user.
+pub struct AgUiInput {
+    pub thread: str
+    pub run: str
+    priv tools: Vec<ToolSpec> = []
+    priv resume: Vec<AgUiAnswer> = []
+    priv results: Vec<AgUiResult> = []
+    priv count: u64 = 0
+    priv users: u64 = 0
+    priv said: Option<Said> = .None
+}
+
+priv struct AgUiAnswer { id: str, cancelled: bool, payload: str }
+
+priv struct AgUiResult { id: str, text: str, files: Vec<File>, error: str }
+
+pub fn AgUiInput.read(body: str) -> AgUiInput fails { BadPost } {
+    try { read_ag_ui(body)? } catch {
+        std.json.Bad { .. } => fail BadPost { reason: "The body is not a run input of AG-UI." }
+        _ => ?
+    }
+}
+
+/// `own` is every other tool of the agent. A client's tool with the name of one of those is left
+/// out, because the client could make up its results.
+pub fn AgUiInput.tools_beside(i: AgUiInput, own: Vec<ToolSpec>) -> Vec<ToolSpec> { i.tools.filter({ t => !own.any({ o => o.name == t.name }) }) }
+
+/// When it fails, the chat is as it was.
+///
+/// Of all that the client sends, only the user's last message and the answers to `Chat.asking` are
+/// used, so it cannot make up what the model or a tool said. When it sends the user's last message
+/// once more, the reply to it is made again.
+pub fn Chat.take_ag_ui(mut c: Chat, input: AgUiInput) fails { BadPost } {
+    let next = c.clone()
+    let settled: u64 = 0
+    for h in c.asking() {
+        if h.external {
+            let .Some(i) = input.results.find_index({ r => r.id == h.call.id }) else { continue }
+            let r = input.results[i]
+            if r.error.len() > 0 { next.refuse(r.id, r.error) } else { next.answer_with(r.id, Output { text: r.text.clone(), files: r.files.clone() }) }
+        } else {
+            let .Some(i) = input.resume.find_index({ a => a.id == h.id }) else { continue }
+            settle_ag_ui(mut next, h, input.resume[i])?
+        }
+        settled += 1
+    }
+    if input.said is .Some(s) { take_said(mut next, Said { users_shown: input.users, again: true, ..s.clone() })? } else if settled == 0 {
+        fail if input.count == 0 && input.resume.len() == 0 { BadPost { reason: "There are no messages." } } else { stale_post() }
+    }
+    c = next
+}
+
+priv fn settle_ag_ui(mut c: Chat, h: Hold, a: AgUiAnswer) fails { BadPost } {
+    let went = if a.cancelled {
+        try c.deny(h.id, if h.question is .Some(_) { "The user did not answer." } else { NOT_ALLOWED.clone() })
+    } else {
+        try { apply_ag_ui(mut c, h, std.json.Cursor.new(a.payload))? } catch { std.json.Bad { .. } => fail BadPost { reason: "An answer does not fit its question." } }
+    }
+    if went is .Err(_) { fail stale_post() }
+}
+
+priv fn apply_ag_ui(mut c: Chat, h: Hold, payload: std.json.Cursor) -> Result<(), NotWaiting> fails { std.json.Bad } {
+    if h.question is .Some(_) { return try c.respond(h.id, answer_from(payload, h)?) }
+    if payload.field("approved")?.as_bool()? { return try c.approve(h.id) }
+    let why = label(payload, "reason")?
+    try c.deny(h.id, if why.len() > 0 { why } else { NOT_ALLOWED.clone() })
+}
+
+priv fn read_ag_ui(body: str) -> AgUiInput fails { std.json.Bad, BadPost } {
+    let c = std.json.Cursor.new(body)
+    let out = AgUiInput { thread: c.field("threadId")?.as_str()?, run: c.field("runId")?.as_str()? }
+    let messages = c.field("messages")?
+    while messages.next_elem()? is .Some(m) {
+        out.count += 1
+        out.said = .None
+        match m.field("role")?.as_str()? {
+            "user" => {
+                let (text, files) = ag_ui_content(m)?
+                out.users += 1
+                out.said = .Some(Said { text, files })
+            }
+            "tool" => {
+                let (text, files) = ag_ui_content(m)?
+                out.results.push(AgUiResult { id: m.field("toolCallId")?.as_str()?, text, files, error: label(m, "error")? })
+            }
+            _ => ()
+        }
+    }
+    if c.opt_field("tools")? is .Some(tools) {
+        while tools.next_elem()? is .Some(t) {
+            let input: str = if t.opt_field("parameters")? is .Some(p) && p.kind()? is .Object { std.text.from_utf8_lossy(p.raw()?) } else { r#"{"type":"object","properties":{}}"# }
+            out.tools.push(ToolSpec { name: t.field("name")?.as_str()?, description: label(t, "description")?, input_schema: input, external: true })
+        }
+    }
+    if c.opt_field("resume")? is .Some(resume) {
+        while resume.next_elem()? is .Some(r) {
+            let cancelled = match r.field("status")?.as_str()? {
+                "resolved" => false
+                "cancelled" => true
+                _ => fail BadPost { reason: "An answer is neither resolved nor cancelled." }
+            }
+            let payload: str = if r.opt_field("payload")? is .Some(p) { std.text.from_utf8_lossy(p.raw()?) } else { "" }
+            if payload != "" && std.json.Cursor.new(payload).kind()? is .Object && std.json.Cursor.new(payload).opt_field("editedArgs")? is .Some(_) {
+                fail BadPost { reason: "A call can be allowed or not, and cannot be changed." }
+            }
+            out.resume.push(AgUiAnswer { id: r.field("interruptId")?.as_str()?, cancelled, payload })
+        }
+    }
+    out
+}
+
+priv fn ag_ui_content(m: std.json.Cursor) -> (str, Vec<File>) fails { std.json.Bad } {
+    let content = m.field("content")?
+    let text: str = ""
+    let files: Vec<File> = []
+    if content.kind()? is .Str { return (content.as_str()?, files) }
+    while content.next_elem()? is .Some(p) {
+        let kind = label(p, "type")?
+        if kind == "text" { text.push(p.field("text")?.as_str()?) }
+        let .Some(s) = p.opt_field("source")? else { continue }
+        let media = label(s, "mimeType")?
+        if media == "" { media = match kind { "image" => "image/*", "audio" => "audio/*", "video" => "video/*", _ => "application/pdf" } }
+        match label(s, "type")? {
+            "data" => files.push(File { media_type: media, data: s.field("value")?.as_str()? })
+            "url" => files.push(File { media_type: media, url: s.field("value")?.as_str()? })
+            _ => ()
+        }
+    }
+    (text, files)
+}
+
+/// JSON, for a page that takes the messages without a stream. `AgUiStream.load` also tells what the
+/// chat waits for.
+pub fn Chat.ag_ui_messages(c: Chat) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    put_ag_ui_messages(mut w, c)
+    w.end_array()
+    w.finish()
+}
+
+priv fn put_ag_ui_messages(mut w: std.json.Writer, c: Chat) {
+    let turn: str = ""
+    let made: u64 = 0
+    for i in 0..c.messages.len() {
+        let m = c.messages[i]
+        if stands_in(c, i) { continue }
+        match m.role {
+            .System => ()
+            .User => {
+                made = 0
+                w.begin_object()
+                w.field_str("id", page_id(c, i))
+                w.field_str("role", "user")
+                put_ag_ui_said(mut w, m)
+                w.end_object()
+            }
+            .Assistant => {
+                made += 1
+                if made == 1 { turn = page_id(c, i) }
+                put_ag_ui_reply(mut w, m, ag_ui_id(turn, made))
+            }
+            .Tool => for p in m.parts {
+                let .Result { id, output, failed, .. } = p else { continue }
+                w.begin_object()
+                w.field_str("id", "result-$id")
+                w.field_str("role", "tool")
+                w.field_str("toolCallId", id)
+                w.field_str("content", output)
+                if failed { w.field_str("error", output) }
+                w.end_object()
+            }
+        }
+    }
+}
+
+priv fn put_ag_ui_said(mut w: std.json.Writer, m: Message) {
+    if !m.parts.any({ p => p is .File { .. } }) {
+        w.field_str("content", message_text(m))
+        return
+    }
+    w.key("content")
+    w.begin_array()
+    for p in m.parts {
+        match p {
+            .Text { text, .. } => {
+                w.begin_object()
+                w.field_str("type", "text")
+                w.field_str("text", text)
+                w.end_object()
+            }
+            .File { file } => {
+                let far = file.url.len() > 0
+                w.begin_object()
+                w.field_str("type", if file.media_type.starts_with("image/") { "image" } else if file.media_type.starts_with("audio/") { "audio" } else if file.media_type.starts_with("video/") { "video" } else { "document" })
+                w.key("source")
+                w.begin_object()
+                w.field_str("type", if far { "url" } else { "data" })
+                w.field_str("value", if far { file.url } else { file.data })
+                w.field_str("mimeType", file.media_type)
+                w.end_object()
+                w.end_object()
+            }
+            _ => ()
+        }
+    }
+    w.end_array()
+}
+
+priv fn put_ag_ui_thought(mut w: std.json.Writer, id: str, text: str) {
+    w.begin_object()
+    w.field_str("id", id)
+    w.field_str("role", "reasoning")
+    w.field_str("content", text)
+    w.end_object()
+}
+
+priv fn put_ag_ui_reply(mut w: std.json.Writer, m: Message, id: str) {
+    let thoughts: u64 = 0
+    let sources: Vec<Source> = []
+    for p in m.parts {
+        if p is .Text { sources: more, .. } { for s in more { if !sources.contains(s) { sources.push(s.clone()) } } }
+        if p is .Reasoning { text, .. } && text.len() > 0 {
+            thoughts += 1
+            put_ag_ui_thought(mut w, thought_id(id, thoughts), text)
+        }
+    }
+    let text = message_text(m)
+    w.begin_object()
+    w.field_str("id", id)
+    w.field_str("role", "assistant")
+    if text.len() > 0 { w.field_str("content", text) }
+    if m.parts.any({ p => p is .Call { .. } }) {
+        w.key("toolCalls")
+        w.begin_array()
+        for p in m.parts {
+            let .Call { id, name, input, .. } = p else { continue }
+            w.begin_object()
+            w.field_str("id", id)
+            w.field_str("type", "function")
+            w.key("function")
+            w.begin_object()
+            w.field_str("name", name)
+            w.field_str("arguments", whole_input(input))
+            w.end_object()
+            w.end_object()
+        }
+        w.end_array()
+    }
+    put_ag_ui_sources(mut w, sources)
+    w.end_object()
+}

@@ -1,0 +1,61 @@
+namespace pulse
+
+struct Script { bodies: Vec<Vec<str>>, sent: Vec<u64>, open: u64, most: u64, news: Vec<(u64, WireEvent)> }
+
+layer Wire.Scripted(move bodies: Vec<Vec<str>>): Wire {
+    let state: std.sync.Mutex<Script> = script(move bodies)
+    fn send(tag: u64, move _request: http.ClientRequest) {
+        state.with { mut s =>
+            s.open += 1
+            s.most = std.num.max<u64>(s.most, s.open)
+            assert s.most <= 2
+            let n = s.sent[tag]
+            s.sent[tag] = n + 1
+            if n < s.bodies[tag].len() {
+                s.news.push((tag, .Began { status: 200, headers: http.ClientHeaders.new() }))
+                s.news.push((tag, .Bytes(std.bytes.of_str(s.bodies[tag][n]))))
+                s.news.push((tag, .Ended))
+            } else {
+                s.news.push((tag, .Lost(http.ClientError.Request { method: .Post, url: "", kind: .Insecure })))
+            }
+        }
+    }
+    fn hear(_within_ms: u64) -> Vec<(u64, WireEvent)> {
+        state.with { mut s =>
+            s.open = 0
+            std.mem.replace(mut s.news, [])
+        }
+    }
+    fn drop(_tag: u64) {}
+}
+
+fn script(move bodies: Vec<Vec<str>>) -> std.sync.Mutex<Script> {
+    let sent: Vec<u64> = [0 for _ in 0..bodies.len()]
+    std.sync.Mutex.new(Script { bodies, sent, open: 0, most: 0, news: [] })
+}
+
+layer Clock.Awake: std.sys.Clock needs { std.sys.Clock } {
+    let read: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn now() -> u64 { read.with { mut n => { n += 1000000; n } } }
+    fn sleep(_d: std.time.Duration) { assert false }
+    ..
+}
+
+test "many chats run at once, each to its own end" {
+    let chats: Vec<Chat> = []
+    for _ in 0..4 {
+        let c = Chat.new()
+        c.user("Go.")
+        chats.push(c)
+    }
+    provide { Wire.Scripted([[calls("a", "roll_die", ""), says("four")], [], [says("two")], [says("cut")[0..300].clone()]]), std.sys.Clock.Fixed, Clock.Awake } {
+        let texts: Vec<str> = ["", "", "", ""]
+        let out = run_all(claude(), mut chats, 2, { i, e => if e is .Text { delta, .. } { texts[i].push(delta) } }, { (_: u64, _: Kit, _: ToolCall) -> Result<str, ToolError> => .Ok("4") })?
+        assert out[0] is .Ok(r) && r.text == "four" && r.steps == 2
+        assert out[1] is .Err(Failure { kind: .Network, retryable: false, .. })
+        assert out[2] is .Ok(r) && r.text == "two"
+        assert out[3] is .Err(Failure { kind: .Network, retryable: true, .. })
+        assert texts[0] == "four" && texts[2] == "two"
+        assert chats[0].messages.len() == 4 && chats[1].messages.len() == 1
+    }
+}

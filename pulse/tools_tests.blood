@@ -1,0 +1,74 @@
+namespace pulse
+
+@derive(std.Json, pulse.Tools, Eq, Show)
+enum Kit {
+    /// Current weather for a city.
+    GetWeather {
+        /// City name.
+        city: str
+        unit: Option<str> = .None
+    }
+    /// Rolls one die.
+    RollDie
+}
+
+@derive(std.Json, pulse.Tools)
+priv enum MarkedKit {
+    /// Has no mark.
+    Plain
+    /// Ends the run.
+    @pulse.Tools(alone: true, ends_run: true)
+    Finish
+    /// Can wait, and can be called by code.
+    @pulse.Tools(deferred: true, from_hosted_code: true)
+    Search
+    /// Runs in the page.
+    @pulse.Tools(external: true, early: true)
+    ShowMap
+}
+
+test "each variant is a tool that gets its name and its words from the source" {
+    let specs = specs_of<Kit>()
+    assert specs.map({ s => s.name.clone() }) == ["get_weather", "roll_die"]
+    assert specs.map({ s => s.description.clone() }) == ["Current weather for a city.", "Rolls one die."]
+    assert specs[0].input_schema == r#"{"type":"object","additionalProperties":false,"properties":{"city":{"type":"string","description":"City name."},"unit":{"type":"string"}},"required":["city"]}"#
+    assert specs[1].input_schema == r#"{"type":"object","additionalProperties":false,"properties":{},"required":[]}"#
+}
+
+test "a mark on a variant is a mark on its tool" {
+    let specs = specs_of<MarkedKit>()
+    assert specs[0] == ToolSpec { name: "plain", description: "Has no mark.", input_schema: specs[0].input_schema.clone() }
+    assert specs[1] == ToolSpec { name: "finish", description: "Ends the run.", input_schema: specs[0].input_schema.clone(), alone: true, ends_run: true }
+    assert specs[2] == ToolSpec { name: "search", description: "Can wait, and can be called by code.", input_schema: specs[0].input_schema.clone(), deferred: true, from_hosted_code: true }
+    assert specs[3] == ToolSpec { name: "show_map", description: "Runs in the page.", input_schema: specs[0].input_schema.clone(), external: true, early: true }
+}
+
+test "a call becomes its variant" {
+    assert Tools.from_call<Kit>("get_weather", r#"{"city":"Oslo","unit":"kelvin"}"#)? == Kit.GetWeather { city: "Oslo", unit: .Some("kelvin") }
+    assert Tools.from_call<Kit>("get_weather", r#"{"city":"Oslo"}"#)? == Kit.GetWeather { city: "Oslo", unit: .None }
+    for input in ["", " ", "{}"] { assert Tools.from_call<Kit>("roll_die", input)? == Kit.RollDie }
+}
+
+test "a call that does not fit tells the model what to change" {
+    assert (try Tools.from_call<Kit>("get_weather", "{}")) == .Err(BadCall { reason: "Missing required argument in `city`." })
+    assert (try Tools.from_call<Kit>("get_weather", r#"{"city":["Oslo"]}"#)) is .Err(BadCall { reason }) && reason.starts_with("Expected ") && reason.ends_with(" in `city`.")
+    assert (try Tools.from_call<Kit>("get_weather", r#"{"city":"Os"#)) is .Err(_)
+    assert (try Tools.from_call<Kit>("open_door", "{}")) == .Err(BadCall { reason: "There is no tool named `open_door`." })
+}
+
+test "known tools and tools of elsewhere go side by side" {
+    assert Tools.from_call<KnownOrAny<Kit>>("roll_die", "{}")? == KnownOrAny.Known(Kit.RollDie)
+    assert Tools.from_call<KnownOrAny<Kit>>("open_door", r#"{"to":"garden"}"#)? == KnownOrAny.Other(AnyCall { name: "open_door", input: r#"{"to":"garden"}"# })
+    assert (try Tools.from_call<KnownOrAny<Kit>>("get_weather", "{}")) is .Err(_)
+    assert (try Tools.from_call<AnyCall>("open_door", "[1]")) == .Err(BadCall { reason: "The arguments are not a JSON object." })
+}
+
+test "an agent without tools refuses every call" {
+    assert specs_of<NoTools>().len() == 0
+    assert (try Tools.from_call<NoTools>("roll_die", "{}")) is .Err(_)
+}
+
+test "a question carries the shape of its answer" {
+    assert ask("Which one?").question == .Some(Question { text: "Which one?" })
+    assert ask_for<bool>("Sure?").question == .Some(Question { text: "Sure?", schema: r#"{"type":"boolean"}"# })
+}

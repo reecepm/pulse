@@ -1,0 +1,229 @@
+namespace pulse
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum Role {
+    User
+    Assistant
+    Tool
+    System
+}
+
+/// Holds its bytes in `data`, as base64, or has a `url` that the provider fetches every time the
+/// conversation is sent.
+@derive(std.Json, Eq, Show)
+pub struct File {
+    /// Such as `image/png` or `application/pdf`.
+    pub media_type: str
+    pub data: str = ""
+    pub url: str = ""
+    pub name: str = ""
+}
+
+pub fn File.of(media_type: str, bytes: [u8]) -> File { File { media_type: media_type.clone(), data: std.enc.base64_str(bytes, .Standard) } }
+
+pub fn File.at(media_type: str, url: str) -> File { File { media_type: media_type.clone(), url: url.clone() } }
+
+pub fn File.bytes(f: File) -> Option<Vec<u8>> { (try std.enc.base64_decode_vec(std.bytes.of_str(f.data), .Standard)).ok() }
+
+/// The model can be wrong about it. A field the provider left out is empty.
+@derive(std.Json, Eq, Show)
+pub struct Source {
+    pub url: str = ""
+    pub title: str = ""
+    pub quote: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub enum Part {
+    /// `state`, here and below, is what the provider wants back with the part, kept as it came.
+    Text { text: str, state: str = "", sources: Vec<Source> = [] }
+    Reasoning { text: str, state: str = "" }
+    /// `input` is the JSON text as the model wrote it, which may not be valid.
+    Call { id: str, name: str, input: str, state: str = "" }
+    Result { id: str, name: str, output: str, failed: bool = false, files: Vec<File> = [] }
+    File { file: File }
+    /// A block only the provider that wrote it understands.
+    Raw { json: str }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Message {
+    pub role: Role
+    pub parts: Vec<Part>
+    /// Another provider is not sent the `state` and `Raw` parts of this one.
+    pub provider: str = ""
+    /// Of the whole chat up to and with this reply, as the provider counted them, or 0.
+    pub tokens: u64 = 0
+    /// Of the system prompt and the tools. Claude takes its reasoning back only with the same ones.
+    pub prompt_hash: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ToolCall {
+    pub id: str
+    pub name: str
+    pub input: str
+    /// The same each time this call runs, also in another process, so a payment service can take it
+    /// as an idempotency key. Two chats with the same `id` can share one.
+    pub key: str = ""
+    /// Oldest first.
+    pub answers: Vec<str> = []
+    /// What the tool left in `ToolError.memo` when it asked.
+    pub memo: str = ""
+}
+
+pub fn ToolCall.decode<T: Tools>(call: ToolCall) -> T fails { BadCall } {
+    Tools.from_call<T>(call.name, call.input)?
+}
+
+/// Whole after every step, so it can be stored at any point and continued by a new run.
+@derive(std.Json, Eq, Show)
+pub struct Chat {
+    pub messages: Vec<Message> = []
+    /// Part of `ToolCall.key`, so a chat that pays needs one of its own.
+    pub id: str = ""
+    pub holds: Vec<Hold> = []
+    pub compaction: Option<Compaction> = .None
+    /// How many messages `Chat.archive` took out.
+    pub archived: u64 = 0
+}
+
+pub fn Chat.new() -> Chat { Chat {} }
+
+pub fn Chat.named(id: str) -> Chat { Chat { id: id.clone() } }
+
+/// Tool calls still waiting are answered as not run, because a model refuses a history with
+/// unanswered calls.
+pub fn Chat.user(mut c: Chat, text: str) { c.user_with(text, []) }
+
+pub fn Chat.user_with(mut c: Chat, text: str, files: Vec<File>) {
+    for call in c.waiting() {
+        c.refuse(call.id, "The user replied before this ran.")
+    }
+    let parts: Vec<Part> = []
+    for f in files { parts.push(.File { file: f.clone() }) }
+    if text.len() > 0 || files.len() == 0 { parts.push(.Text { text: text.clone() }) }
+    c.messages.push(Message { role: .User, parts })
+}
+
+/// Costs less than a change to `Agent.system`, which loses the provider's prompt cache.
+pub fn Chat.system(mut c: Chat, text: str) {
+    c.messages.push(Message { role: .System, parts: [.Text { text: text.clone() }] })
+}
+
+pub fn Chat.waiting(c: Chat) -> Vec<ToolCall> {
+    let out: Vec<ToolCall> = []
+    let at = c.messages.len()
+    while at > 0 && c.messages[at - 1].role is .Tool | .System { at -= 1 }
+    if at == 0 || !(c.messages[at - 1].role is .Assistant) { return out }
+    for part in c.messages[at - 1].parts {
+        if part is .Call { id, name, input, .. } && !c.answered(at, id) {
+            let call = ToolCall { id: id.clone(), name: name.clone(), input: input.clone(), key: call_key(c.id, c.archived + at, id, input) }
+            for h in c.holds { if h.call.id == id { call = h.call.clone() } }
+            out.push(call)
+        }
+    }
+    out
+}
+
+priv fn call_key(chat: str, at: u64, id: str, input: str) -> str { fingerprint([chat.clone(), "$at", id.clone(), input.clone()]) }
+
+priv fn fingerprint(parts: Vec<str>) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(std.json.encode(parts)))
+    let text = std.enc.hex_32(digest)
+    text[0..32].clone()
+}
+
+priv fn Chat.answered(c: Chat, from: u64, want: str) -> bool {
+    for i in from..c.messages.len() {
+        for part in c.messages[i].parts {
+            if part is .Result { id, .. } && id == want { return true }
+        }
+    }
+    false
+}
+
+/// An `id` that is not waiting is ignored.
+pub fn Chat.answer(mut c: Chat, id: str, output: str) { c.settle(id, output, false, []) }
+
+pub fn Chat.answer_with(mut c: Chat, id: str, output: Output) { c.settle(id, output.text, false, output.files) }
+
+/// `why` is for the model to read.
+pub fn Chat.refuse(mut c: Chat, id: str, why: str) { c.settle(id, why, true, []) }
+
+priv fn Chat.settle(mut c: Chat, id: str, output: str, failed: bool, files: [File]) {
+    let name: Option<str> = .None
+    for call in c.waiting() {
+        if call.id == id { name = .Some(call.name.clone()) }
+    }
+    let .Some(name) = name else { return }
+    let said = output.clone()
+    for h in c.holds {
+        if h.call.id == id && h.edited { said = "A person changed the input before this ran. It ran with: ${h.call.input}\n$output" }
+    }
+    c.holds.retain({ h => h.call.id != id })
+    let result = Part.Result { id: id.clone(), name, output: said, failed, files: files.to_vec() }
+    let at = c.messages.len()
+    while !(c.messages[at - 1].role is .Assistant) { at -= 1 }
+    if at < c.messages.len() && c.messages[at].role is .Tool {
+        c.messages[at].parts.push(result)
+    } else {
+        c.messages.insert(at, Message { role: .Tool, parts: [result] }) ?? ()
+    }
+}
+
+/// `""` when the user or a tool spoke last.
+pub fn Chat.text(c: Chat) -> str {
+    let out: str = ""
+    let n = c.messages.len()
+    if n > 0 && c.messages[n - 1].role is .Assistant {
+        for part in c.messages[n - 1].parts {
+            if part is .Text { text, .. } { out.push(text) }
+        }
+    }
+    out
+}
+
+pub fn Chat.sources(c: Chat) -> Vec<Source> {
+    let out: Vec<Source> = []
+    let n = c.messages.len()
+    if n > 0 && c.messages[n - 1].role is .Assistant {
+        for part in c.messages[n - 1].parts {
+            if part is .Text { sources, .. } { for s in sources { if !out.contains(s) { out.push(s.clone()) } } }
+        }
+    }
+    out
+}
+
+/// In tokens. `input` includes `cache_read` and `cache_write`, and `output` includes `reasoning`.
+@derive(std.Json, Copy, Eq, Show)
+pub struct Usage {
+    pub input: u64 = 0
+    pub cache_read: u64 = 0
+    pub cache_write: u64 = 0
+    pub output: u64 = 0
+    pub reasoning: u64 = 0
+}
+
+pub fn Usage.plus(a: Usage, b: Usage) -> Usage {
+    Usage {
+        input: a.input + b.input
+        cache_read: a.cache_read + b.cache_read
+        cache_write: a.cache_write + b.cache_write
+        output: a.output + b.output
+        reasoning: a.reasoning + b.reasoning
+    }
+}
+
+/// Dollars per million tokens.
+@derive(std.Json, Copy, Eq, Show)
+pub struct Price { pub input: f64, pub cache_read: f64, pub cache_write: f64, pub output: f64 }
+
+pub fn Usage.cost(u: Usage, price: Price) -> f64 {
+    let cached = u.cache_read + u.cache_write
+    let fresh = if u.input > cached { u.input - cached } else { 0 }
+    (fresh.to_f64() * price.input
+        + u.cache_read.to_f64() * price.cache_read
+        + u.cache_write.to_f64() * price.cache_write
+        + u.output.to_f64() * price.output) / 1000000.0
+}

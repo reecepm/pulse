@@ -1,0 +1,232 @@
+namespace pulse
+
+priv fn gemini_media_open(p: Gemini, live: bool) -> std.json.Writer {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", p.model)
+    w.field_bool("stream", live)
+    w.field_bool("store", false)
+    w.key("input")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "user_input")
+    w.key("content")
+    w.begin_array()
+    w
+}
+
+priv fn gemini_media_post(p: Gemini, move w: std.json.Writer) -> http.ClientRequest fails { Failure } {
+    w.end_object()
+    let body = w.finish()
+    if p.extra.len() > 0 { body = try { overlaid(body, p.extra)? } catch { std.json.Bad { expected, .. } => fail unwritable(expected) } }
+    gemini_post(p, body)?
+}
+
+/// The same words are blocked again.
+priv fn gemini_final(move f: Failure) -> Failure {
+    if gemini_blocked(f.code) { Failure { kind: .Output, retryable: false, ..f } } else { f }
+}
+
+priv fn gemini_unfinished(i: std.json.Cursor) -> Option<Failure> fails { std.json.Bad } {
+    match i.str_or("status", "")? {
+        "completed" => .None
+        "failed" => .Some(gemini_final(gemini_error(i)?))
+        "" | "in_progress" | "queued" => .Some(broken("it ended while still in progress"))
+        status => .Some(Failure { kind: .Output, message: "Google ended the reply early with the status `$status`." })
+    }
+}
+
+impl ImageProvider for Gemini {
+    fn images_per_request(_p: Self) -> u64 { 1 }
+
+    fn request(p: Self, want: ImageRequest) -> http.ClientRequest fails { Failure } {
+        if want.size.len() > 0 { fail Failure { kind: .Rejected, message: "Gemini takes a ratio and no size in pixels." } }
+        if want.mask is .Some(_) { fail Failure { kind: .Rejected, message: "A mask works only with OpenAI. Describe the place in the prompt instead." } }
+        if want.media_type.len() > 0 && want.media_type != "image/png" && want.media_type != "image/jpeg" { fail Failure { kind: .Rejected, message: "Gemini draws PNG and JPEG, not ${want.media_type}." } }
+        let w = gemini_media_open(p, false)
+        gemini_text(mut w, want.prompt)
+        for f in want.images { gemini_file(mut w, f)? }
+        w.end_array()
+        w.end_object()
+        w.end_array()
+        w.key("response_format")
+        w.begin_object()
+        w.field_str("type", "image")
+        if want.media_type.len() > 0 { w.field_str("mime_type", want.media_type) }
+        if want.ratio.len() > 0 { w.field_str("aspect_ratio", want.ratio) }
+        w.end_object()
+        gemini_media_post(p, move w)?
+    }
+
+    fn read(_p: Self, _want: ImageRequest, body: [u8]) -> Images fails { Failure } {
+        try {
+            let i = std.json.Cursor.new(body)
+            if gemini_unfinished(i)? is .Some(f) { fail f }
+            let out = Images { files: [] }
+            if i.opt_field("usage")? is .Some(u) { gemini_usage(u, mut out.usage)? }
+            let steps = i.field("steps")?
+            while steps.next_elem()? is .Some(step) {
+                if step.str_or("type", "")? != "model_output" { continue }
+                let .Some(content) = step.opt_field("content")? else { continue }
+                while content.next_elem()? is .Some(x) {
+                    match x.str_or("type", "")? {
+                        "image" => out.files.push(File { media_type: x.str_or("mime_type", "image/png")?, data: x.str_or("data", "")?, url: x.str_or("uri", "")? })
+                        "text" => out.text.push(x.str_or("text", "")?)
+                        _ => ()
+                    }
+                }
+            }
+            if out.files.len() == 0 {
+                if out.text.len() == 0 { fail broken("it holds no picture") }
+                out.refused.push(out.text.clone())
+            }
+            out
+        } catch { std.json.Bad { expected, .. } => fail broken("expected $expected"), _ => ? }
+    }
+
+    fn refused(_p: Self, status: u16, headers: http.ClientHeaders, body: [u8]) -> Failure { gemini_final(copied_refusal("Gemini", status, headers, body)) }
+}
+
+impl SpeechProvider for Gemini {
+    fn request(p: Self, want: SpeechRequest) -> http.ClientRequest fails { Failure } {
+        if want.media_type.len() > 0 && want.media_type != "audio/wav" && want.media_type != "audio/pcm" { fail Failure { kind: .Rejected, message: "Gemini speaks WAV and PCM, not ${want.media_type}." } }
+        if want.speed > 0.0 { fail Failure { kind: .Rejected, message: "Gemini takes no speed. Say in `style` how fast to read." } }
+        let w = gemini_media_open(p, true)
+        w.begin_object()
+        w.field_str("type", "text")
+        w.field_str("text", want.text)
+        if want.style.len() > 0 {
+            w.key("annotations")
+            w.begin_array()
+            w.begin_object()
+            w.field_str("type", "speech_metadata")
+            w.field_str("style", want.style)
+            w.end_object()
+            w.end_array()
+        }
+        w.end_object()
+        w.end_array()
+        w.end_object()
+        w.end_array()
+        w.key("response_format")
+        w.begin_object()
+        w.field_str("type", "audio")
+        w.field_str("mime_type", "audio/l16")
+        w.end_object()
+        if want.voice.len() > 0 {
+            w.key("generation_config")
+            w.begin_object()
+            w.key("speech_config")
+            w.begin_array()
+            w.begin_object()
+            w.field_str("voice", want.voice)
+            w.end_object()
+            w.end_array()
+            w.end_object()
+        }
+        gemini_media_post(p, move w)?
+    }
+
+    fn began(_p: Self, _want: SpeechRequest, _headers: http.ClientHeaders, mut _out: SpeechDraft) {}
+
+    fn read(_p: Self, want: SpeechRequest, bytes: [u8], mut out: SpeechDraft) fails { Failure } {
+        for data in events_in(mut out.sse, bytes)? {
+            try { gemini_speech_event(std.bytes.of_str(data), want.media_type == "audio/pcm", mut out)? } catch { std.json.Bad { expected, .. } => fail broken("expected $expected"), _ => ? }
+            if out.done { return }
+        }
+    }
+
+    fn refused(_p: Self, status: u16, headers: http.ClientHeaders, body: [u8]) -> Failure { gemini_final(copied_refusal("Gemini", status, headers, body)) }
+}
+
+priv fn gemini_speech_event(data: [u8], bare: bool, mut out: SpeechDraft) fails { std.json.Bad, Failure } {
+    let c = std.json.Cursor.new(data)
+    match c.str_or("event_type", "")? {
+        "error" => fail gemini_final(gemini_error(c)?)
+        "interaction.completed" => {
+            let i = c.field("interaction")?
+            if gemini_unfinished(i)? is .Some(f) { fail f }
+            if i.opt_field("usage")? is .Some(u) { gemini_usage(u, mut out.usage)? }
+            out.done = true
+        }
+        "step.delta" => {
+            let d = c.field("delta")?
+            if d.str_or("type", "")? != "audio" { return }
+            let .Ok(samples) = try std.enc.base64_decode_vec(std.bytes.of_str(d.str_or("data", "")?), .Standard) else { fail broken("the audio is not base64") }
+            if samples.len() == 0 { return }
+            if out.media_type.len() == 0 {
+                let rate = d.u64_or("sample_rate", 24000)?
+                out.media_type = if bare { "audio/pcm;rate=$rate" } else { "audio/wav" }
+                if !bare { for b in wav_head(rate.to_u32()) { out.ready.push(b) } }
+            }
+            for b in samples { out.ready.push(b) }
+        }
+        _ => ()
+    }
+}
+
+impl TranscriptProvider for Gemini {
+    fn request(p: Self, want: TranscriptRequest, _live: bool) -> http.ClientRequest fails { Failure } {
+        if !want.audio.media_type.starts_with("audio/") { fail cannot_send(want.audio, "Gemini", "audio") }
+        let w = gemini_media_open(p, false)
+        gemini_file(mut w, want.audio)?
+        w.end_array()
+        w.end_object()
+        w.end_array()
+        if want.languages.len() + want.keywords.len() > 0 || want.timestamps || want.speakers {
+            w.key("generation_config")
+            w.begin_object()
+            w.key("transcription_config")
+            w.begin_object()
+            if want.languages.len() > 0 { put_strings(mut w, "language_codes", want.languages) }
+            if want.keywords.len() > 0 { put_strings(mut w, "custom_vocabulary", want.keywords) }
+            if want.timestamps || want.speakers {
+                w.key("mode")
+                w.begin_object()
+                w.field_str("type", "verbatim")
+                if want.timestamps { put_strings(mut w, "timestamp_granularities", ["word"]) }
+                if want.speakers { w.field_str("diarization_mode", "speaker") }
+                w.end_object()
+            }
+            w.end_object()
+            w.end_object()
+        }
+        gemini_media_post(p, move w)?
+    }
+
+    fn read(_p: Self, want: TranscriptRequest, _live: bool, bytes: [u8], mut out: TranscriptDraft) fails { Failure } {
+        if bytes.len() > 0 {
+            out.body.push_bytes(bytes)
+            return
+        }
+        try { gemini_transcript(std.json.Cursor.new(out.body), want.timestamps || want.speakers, mut out.text)? } catch { std.json.Bad { expected, .. } => fail broken("expected $expected"), _ => ? }
+        out.ready = out.text.text.clone()
+        out.done = true
+    }
+
+    fn refused(_p: Self, status: u16, headers: http.ClientHeaders, body: [u8]) -> Failure { gemini_final(copied_refusal("Gemini", status, headers, body)) }
+}
+
+priv fn gemini_transcript(i: std.json.Cursor, pieces: bool, mut out: Transcript) fails { std.json.Bad, Failure } {
+    if gemini_unfinished(i)? is .Some(f) { fail f }
+    if i.opt_field("usage")? is .Some(u) { gemini_usage(u, mut out.usage)? }
+    let steps = i.field("steps")?
+    while steps.next_elem()? is .Some(step) {
+        if step.str_or("type", "")? != "model_output" { continue }
+        let .Some(content) = step.opt_field("content")? else { continue }
+        while content.next_elem()? is .Some(x) {
+            out.text.push(x.str_or("text", "")?)
+            let .Some(notes) = x.opt_field("annotations")? else { continue }
+            while notes.next_elem()? is .Some(n) {
+                if n.str_or("type", "")? != "word_info" { continue }
+                let language = n.str_or("language_code", "")?
+                if language.len() > 0 && !out.languages.contains(language) { out.languages.push(language) }
+                if pieces {
+                    out.pieces.push(Utterance { text: n.str_or("text", "")?, start_ms: offset_ms(n.str_or("start_offset", "")?), end_ms: offset_ms(n.str_or("end_offset", "")?), speaker: n.str_or("speaker", "")? })
+                }
+            }
+        }
+    }
+}
+
+priv fn offset_ms(text: str) -> u64 { in_ms((try std.num.parse_f64(text.replace("s", ""))).ok() ?? 0.0) }

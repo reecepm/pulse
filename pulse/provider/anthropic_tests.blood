@@ -1,0 +1,298 @@
+namespace pulse
+
+fn opus() -> Anthropic { anthropic("claude-opus-5-6", "k") }
+
+fn claude_recording(name: str) -> str needs { std.sys.Fs } {
+    let body: Option<str> = try recording("anthropic-$name")
+    body ?? ""
+}
+
+fn claude_heard(name: str) -> (Vec<Event>, Chat) needs { std.sys.Fs } fails { Failure } {
+    let body = claude_recording(name)
+    let (events, chat) = replay(body, body.len())?
+    let (pieces, same) = replay(body, 1)?
+    assert events.len() > 0
+    assert events == pieces
+    assert chat == same
+    (events, chat)
+}
+
+fn claude_sent_back(chat: Chat) -> str fails { Failure } {
+    let next = chat.clone()
+    next.user("More.")
+    let body = body_for(opus(), next)?
+    let from = (body.find(r#"{"role":"assistant","content":"#) ?? 0) + 30
+    let to = body.find(r#"},{"role":"user","content":[{"type":"text","text":"More."}]}"#) ?? body.len()
+    body[from..to].clone()
+}
+
+fn claude_draft(name: str) -> Draft needs { std.sys.Fs } fails { Failure } {
+    let reply = Draft.new()
+    for line in claude_recording(name).split("\n\n") {
+        if line.len() > 6 { Provider.read(opus(), std.bytes.of_str(line[6..line.len()]), mut reply)? }
+    }
+    reply
+}
+
+fn claude_asked(move model: Anthropic, messages: Vec<Message>) -> http.ClientRequest fails { Failure } {
+    Provider.request(model, Request { system: "", messages, tools: [], choice: .Auto, output: "" })?
+}
+
+fn claude_trouble(data: str) -> Failure {
+    let reply = Draft.new()
+    let out = try Provider.read(opus(), std.bytes.of_str(data), mut reply)
+    if out is .Err(f) { f } else { Failure { kind: .Output, message: "nothing failed" } }
+}
+
+test "text arrives in pieces, with every prompt token counted" {
+    provide { std.sys.Host } {
+        let (events, chat) = claude_heard("text")?
+        assert events == [
+            .Text { part: 0, delta: "Lisbon is hilly" }
+            .Text { part: 0, delta: " — bring “good” shoes 🥾." }
+            .StepEnd { finish: .Stop, usage: Usage { input: 1521, cache_read: 1200, cache_write: 300, output: 17 } }
+        ]
+        assert chat.text() == "Lisbon is hilly — bring “good” shoes 🥾."
+        assert chat.messages[1].provider == "anthropic" && chat.messages[1].tokens == 1538
+    }
+}
+
+test "a call without arguments goes back with an empty object" {
+    provide { std.sys.Host } {
+        let (events, chat) = claude_heard("call")?
+        assert events[1] == .CallStart { part: 1, id: "toolu_01roll", name: "roll_die" }
+        assert events[2] == .StepEnd { finish: .ToolCalls, usage: Usage { input: 480, output: 38 } }
+        assert chat.waiting()[0].decode<Kit>()? == Kit.RollDie
+        chat.answer("toolu_01roll", "4")
+        assert body_for(opus(), chat)?.contains(r#"{"type":"tool_use","id":"toolu_01roll","name":"roll_die","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01roll","content":"4"}]}"#)
+    }
+}
+
+test "reasoning goes back with its signature, and hidden reasoning as it came" {
+    provide { std.sys.Host } {
+        let (events, chat) = claude_heard("reasoning")?
+        assert events[0] == .Reasoning { part: 0, delta: "Seventeen has no divisor" }
+        assert events[3] == .StepEnd { finish: .Stop, usage: Usage { input: 95, output: 61, reasoning: 44 } }
+        assert claude_sent_back(chat)? == r#"[{"type":"thinking","thinking":"Seventeen has no divisor up to four.","signature":"c2lnbmVkLWZvci10ZXN0cw=="},{"type":"redacted_thinking","data":"aGlkZGVuLWZvci10ZXN0cw=="},{"type":"text","text":"Yes, 17 is prime."}]"#
+    }
+}
+
+test "a web search names its sources, and goes back with its query, results and citations" {
+    provide { std.sys.Host } {
+        let (events, chat) = claude_heard("web-search")?
+        let first = Source { url: "https://harbour.example/1", title: "Harbour notes 1", quote: "First sailing 06:40, daily." }
+        let second = Source { url: "https://harbour.example/2", title: "Harbour notes 2", quote: "The 06:40 boat is the earliest." }
+        assert events[1] == .Source { part: 3, source: first.clone() }
+        assert chat.sources() == [first, second]
+        assert chat.text() == "I found the timetable. The first ferry leaves at 06:40."
+        let back = claude_sent_back(chat)?
+        assert back.contains(r#""input":{"query":"harbour ferry times"}"#)
+        assert back.contains(r#""encrypted_content":"cGFnZS01""#) && back.contains(r#""encrypted_content":"cGFnZS02""#)
+        assert back.contains(r#"{"type":"text","text":"The first ferry leaves at 06:40","citations":[{"type":"web_search_result_location","url":"https://harbour.example/1","title":"Harbour notes 1","encrypted_index":"aW5kZXgt1","cited_text":"First sailing 06:40, daily."},{"type":"web_search_result_location","url":"https://harbour.example/2""#)
+    }
+}
+
+test "a fetched page is a source by its title" {
+    provide { std.sys.Host } {
+        let (_, chat) = claude_heard("web-fetch")?
+        assert chat.sources() == [Source { title: "Harbour rules", quote: "Dogs travel free." }]
+        let back = claude_sent_back(chat)?
+        assert back.contains(r#""input":{"url":"https://harbour.example/rules"}"#)
+        assert back.contains(r#""data":"Dogs travel free. Bikes cost 2 euros.""#)
+    }
+}
+
+test "the machine that ran code is asked for again within the turn, and never sent as content" {
+    provide { std.sys.Host } {
+        let (_, chat) = claude_heard("code-execution")?
+        assert body_for(opus(), chat)?.contains(r#""container":"container_01test""#)
+        let back = claude_sent_back(chat)?
+        assert back.contains(r#""input":{"command": "seq 1 4 | paste -sd+ - | bc"}"#)
+        assert back.contains(r#""stdout":"10\n""#)
+        assert !back.contains("container_01test")
+    }
+}
+
+test "a result of a remote MCP server goes back beside its call" {
+    provide { std.sys.Host } {
+        let (_, chat) = claude_heard("mcp")?
+        assert chat.waiting().len() == 0
+        let back = claude_sent_back(chat)?
+        assert back.contains(r#""server_name":"harbour","input":{"pier":3}}"#)
+        assert back.contains(r#"{"type":"mcp_tool_result","tool_use_id":"mcptoolu_01test","is_error":false,"content":[{"type":"text","text":"Boat 12 at 14:05"}]}"#)
+    }
+}
+
+test "a summary that Anthropic wrote of the conversation goes back whole" {
+    provide { std.sys.Host } {
+        let (_, chat) = claude_heard("compaction")?
+        assert claude_sent_back(chat)? == r#"[{"type":"compaction","content":"They planned a boat trip."},{"type":"text","text":"Shall we book?"}]"#
+    }
+}
+
+test "a refusal says why and leaves nothing in the chat" {
+    provide { std.sys.Host } {
+        let (events, chat) = claude_heard("refusal")?
+        assert events == [.StepEnd { finish: .Refusal, usage: Usage { input: 33 } }]
+        assert chat.messages.len() == 1
+        assert claude_draft("refusal")?.why == "This request was declined by a safety check."
+        let (events, chat) = claude_heard("refusal-midway")?
+        assert events[0] is .Text { delta: "To begin with, ", .. } && events[1] is .StepEnd { finish: .Refusal, .. }
+        assert chat.messages.len() == 1
+        assert claude_draft("refusal-midway")?.why == ""
+    }
+}
+
+test "the reply of a run holds the reason of a refusal" {
+    provide { std.sys.Host } {
+        let body = claude_recording("refusal")
+        provide { http.Client.Stub(replies([body])), Steps.Counted, std.sys.Clock.Fixed } {
+            let chat = Chat.new()
+            chat.user("Go.")
+            let reply = run(claude(), mut chat, { _ => () }, { (_: Kit, _: ToolCall) -> Result<str, ToolError> => .Ok("") })?
+            assert reply.finish == .Refusal && reply.why == "This request was declined by a safety check."
+        }
+    }
+}
+
+test "when another model takes over, only what the API takes back from the first one stays" {
+    provide { std.sys.Host } {
+        let (_, chat) = claude_heard("fallback")?
+        assert chat.text() == "High tide is at noon."
+        assert chat.waiting().len() == 0
+        assert claude_sent_back(chat)? == r#"[{"type":"server_tool_use","id":"srvtoolu_01kept","name":"web_search","input":{"query":"tide tables"}},{"type":"web_search_tool_result","tool_use_id":"srvtoolu_01kept","content":[]},{"type":"text","text":"High tide is "},{"type":"fallback","from":{"model":"claude-opus-5-6"},"to":{"model":"claude-opus-5"},"trigger":{"type":"refusal","category":"bio"}},{"type":"thinking","thinking":"","signature":"c2Vjb25kLW1vZGVs"},{"type":"text","text":"at noon."}]"#
+    }
+}
+
+test "the tokens of the model that gave up are wasted, and those of the one that answered are not" {
+    provide { std.sys.Host } {
+        let reply = claude_draft("fallback")?
+        assert reply.usage == Usage { input: 610, output: 25 }
+        assert reply.wasted == Usage { input: 540, cache_read: 40, output: 70 }
+        assert claude_draft("web-search")?.wasted == Usage {}
+    }
+}
+
+test "a history with a change of model is sent with the header it needs" {
+    provide { std.sys.Host } {
+        let (_, chat) = claude_heard("fallback")?
+        let handed = claude_asked(opus(), chat.messages.clone())?
+        assert handed.headers.get("anthropic-beta") == .Some("server-side-fallback-2026-07-01")
+        assert handed.body is .Json(body) && !body.contains("fallbacks")
+        let (_, plain) = claude_heard("text")?
+        assert claude_asked(opus(), plain.messages.clone())?.headers.get("anthropic-beta") is .None
+    }
+}
+
+test "a fallback is asked for by name or left to Anthropic" {
+    let auto = claude_asked(Anthropic { fallback: .Auto, ..opus() }, [])?
+    assert auto.headers.get("anthropic-beta") == .Some("server-side-fallback-2026-07-01")
+    assert auto.body is .Json(body) && body.contains(r#""fallbacks":"default""#)
+    let named = claude_asked(Anthropic { fallback: .Models(["claude-opus-5", "claude-opus-4-8"]), ..opus() }, [])?
+    assert named.body is .Json(body) && body.contains(r#""fallbacks":[{"model":"claude-opus-5"},{"model":"claude-opus-4-8"}]"#)
+}
+
+test "an error in the middle of a stream can be tried again only when it can pass" {
+    assert claude_trouble(r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#) == Failure { kind: .Server, message: "Overloaded", retryable: true, status: 529, code: "overloaded_error" }
+    assert claude_trouble(r#"{"type":"error","error":{"type":"moon_phase_error","message":"No."}}"#) == Failure { kind: .Rejected, message: "No.", code: "moon_phase_error" }
+    assert claude_trouble(r#"{"type":"message_delta","delta":{"stop_reason":"schema_enforcement_failed"}}"#).kind == .Output
+}
+
+test "a model that breaks off before it said anything is asked again" {
+    provide { std.sys.Host } {
+        let bodies: Vec<str> = [claude_recording("overloaded"), claude_recording("text")]
+        provide { http.Client.Stub(replies(bodies)), Steps.Counted, std.sys.Clock.Fixed } {
+            assert text(opus(), "Go.")?.starts_with("Lisbon")
+            assert http.ClientStubCtrl.request_count() == 2
+        }
+    }
+}
+
+test "a stream that is not what the API promises is garbled, and can be tried again" {
+    for data in ["{", "[]", "{}", r#"{"type":"content_block_start","index":0}"#, r#"{"type":"content_block_stop","index":4}"#, r#"{"type":"message_stop"}"#] {
+        let f = claude_trouble(data)
+        assert f.kind == .Network && f.retryable
+    }
+    assert claude_trouble(r#"{"type":"an_event_of_next_year"}"#).message == "nothing failed"
+}
+
+test "a refused request is explained, and a spent budget is not tried again" {
+    let none = http.ClientHeaders.new()
+    let bad = Provider.refused(opus(), 400, none, b"{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"max_tokens: Field required\"}}")
+    assert bad == Failure { kind: .Rejected, message: "max_tokens: Field required", status: 400, code: "invalid_request_error" }
+    let spent = Provider.refused(opus(), 429, none, b"{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Limit reached.\",\"details\":{\"error_code\":\"enforced_spend_limit_reached\"}}}")
+    assert spent == Failure { kind: .Rejected, message: "Limit reached.", status: 429, code: "enforced_spend_limit_reached" }
+    let proxy = Provider.refused(opus(), 502, none, b"<h1>Bad gateway</h1>")
+    assert proxy.retryable && proxy.message == "Anthropic answered with status 502: <h1>Bad gateway</h1>"
+}
+
+test "headers of the user are sent, replace those of Pulse, and share the beta header" {
+    let model = Anthropic { fallback: .Auto, headers: [("x-team", "harbour"), ("Anthropic-Beta", "mcp-client-2025-11-20"), ("anthropic-version", "2023-06-01")], ..opus() }
+    let sent = claude_asked(model, [])?
+    assert sent.headers.get("x-team") == .Some("harbour")
+    assert sent.headers.get_all("anthropic-version") == ["2023-06-01"]
+    assert sent.headers.get_all("anthropic-beta") == ["mcp-client-2025-11-20,server-side-fallback-2026-07-01"]
+    let broken = try claude_asked(Anthropic { headers: [("x-team", "a\nb")], ..opus() }, [])
+    assert broken is .Err(Failure { kind: .Rejected, retryable: false, .. })
+}
+
+test "a member in extra takes the place of the one Pulse writes" {
+    let sent = claude_asked(Anthropic { extra: r#"{"max_tokens":9,"service_tier":"auto"}"#, ..opus() }, [])?
+    assert sent.body is .Json(body) && body.contains(r#""max_tokens":9"#) && !body.contains("64000") && body.contains(r#""service_tier":"auto""#)
+    let bad = try claude_asked(Anthropic { extra: "{", ..opus() }, [])
+    assert bad is .Err(Failure { kind: .Rejected, .. })
+}
+
+test "a reply with nothing for Claude is left out" {
+    let user = Message { role: .User, parts: [.Text { text: "Hi" }] }
+    let theirs = Message { role: .Assistant, parts: [.Reasoning { text: "Hm.", state: "theirs" }, .Raw("{\"type\":\"thing\"}"), .Text { text: "" }], provider: "elsewhere" }
+    let sent = claude_asked(opus(), [user.clone(), theirs, user.clone()])?
+    assert sent.body is .Json(body) && body.contains(r#""messages":[{"role":"user","content":[{"type":"text","text":"Hi"}]},{"role":"user","content":[{"type":"text","text":"Hi"}]}]"#)
+    let kept = claude_asked(opus(), [user, Message { role: .Assistant, parts: [.Text { text: "" }, .Text { text: "Yes" }], provider: "anthropic" }])?
+    assert kept.body is .Json(body) && body.contains(r#"{"role":"assistant","content":[{"type":"text","text":"Yes"}]}"#)
+}
+
+test "an instruction in the middle is sent as one where the API takes it, and to the user elsewhere" {
+    let chat = Chat.new()
+    chat.user("Hi")
+    chat.system("Be kind.")
+    assert body_for(opus(), chat)?.contains(r#"{"role":"system","content":[{"type":"text","text":"Be kind."}]}"#)
+    assert body_for(Anthropic { inline_system: true, ..opus() }, chat)?.contains(r#"{"role":"user","content":[{"type":"text","text":"<system-reminder>\nBe kind.\n</system-reminder>"}]}"#)
+}
+
+test "a name chooses the model, and an address where it runs" {
+    let near = any_model("anthropic/claude-opus-5-6", "k", "http://localhost:8080")?
+    let r = Provider.request(near, Request { system: "", messages: [], tools: [], choice: .Auto, output: "" })?
+    assert r.url == "http://localhost:8080/v1/messages"
+    for name in ["openai/a", "gemini/a", "openrouter/a/b"] {
+        let r = Provider.request(any_model(name, "k", "http://localhost:8080")?, Request { system: "", messages: [], tools: [], choice: .Auto, output: "" })?
+        assert r.url.starts_with("http://localhost:8080/")
+    }
+    let usual = any_model("anthropic/claude-opus-5-6", "k")?
+    assert usual is .Anthropic(m) && m.base_url == "https://api.anthropic.com"
+}
+
+fn thoughts_sent(chat: Chat, system: str, tools: Vec<ToolSpec>) -> (bool, bool, u64) fails { Failure, std.json.Bad } {
+    let body = anthropic_body(opus(), Request { system, messages: chat.messages, tools, choice: .Auto, output: "" })?
+    assert body.contains("Said one.") && body.contains("Said three.")
+    (body.contains("Thought one."), body.contains("Thought three."), body.split("redacted_thinking").len() - 1)
+}
+
+test "after a change of the system prompt or the tools, Claude gets the reasoning of later replies only" {
+    let look = ToolSpec { name: "look", description: "Looks.", input_schema: r#"{"type":"object"}"# }
+    let chat = Chat.new()
+    for (n, terms) in [("one", terms_of("Monday.", [look.clone()])), ("two", terms_of("Tuesday.", [look.clone()])), ("three", terms_of("Tuesday.", [look.clone()]))] {
+        chat.user("Go.")
+        chat.messages.push(Message { role: .Assistant, provider: "anthropic", prompt_hash: terms.clone(), parts: [.Reasoning { text: "Thought $n.", state: "sig" }, .Raw(r#"{"type":"redacted_thinking","data":"x"}"#), .Text { text: "Said $n." }] })
+    }
+    chat.user("Go.")
+    assert thoughts_sent(chat, "Tuesday.", [look.clone()])? == (false, true, 2)
+    assert thoughts_sent(chat, "Monday.", [look.clone()])? == (false, false, 0)
+    assert thoughts_sent(chat, "Tuesday.", [])? == (false, false, 0)
+    assert thoughts_sent(chat, "Tuesday.", [ToolSpec { description: "Looks well.", ..look.clone() }])? == (false, false, 0)
+}
+
+test "a reply knows the terms it was written under" {
+    let (_, chat) = replay(says("Hello."), 4096)?
+    assert chat.messages[1].prompt_hash == terms_of("Be brief.", specs_of<Kit>())
+}

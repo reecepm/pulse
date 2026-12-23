@@ -1,0 +1,101 @@
+namespace pulse
+
+/// A generated picture can be tens of megabytes as base64.
+priv const MOST_BYTES: u64 = 268435456
+
+priv fn ask_once<R>(request: http.ClientRequest, retries: u64, refused: (u16, http.ClientHeaders, [u8]) -> Failure, read: [u8] -> Result<R, Failure>) -> R needs { http.Client, std.sys.Clock } fails { Failure } {
+    let out: Option<R> = .None
+    ask_many([request.clone()], 1, retries, { (s: u16, h: http.ClientHeaders, b: [u8]) -> Result<bool, Failure> => .Err(refused(s, h, b)) }, { (_: u64, b: [u8]) -> Result<bool, Failure> => match read(b) {
+        .Ok(r) => { out = .Some(r); .Ok(true) }
+        .Err(f) => .Err(f)
+    } })?
+    let .Some(r) = move out else { fail broken("nothing came back") }
+    r
+}
+
+priv fn ask_many(requests: [http.ClientRequest], at_once: u64, retries: u64, refused: (u16, http.ClientHeaders, [u8]) -> Result<bool, Failure>, read: (u64, [u8]) -> Result<bool, Failure>) needs { http.Client, std.sys.Clock } fails { Failure } {
+    let left: Vec<u64> = [i for i in 0..requests.len()]
+    let seed = std.sys.Clock.now()
+    let tried: u64 = 0
+    loop {
+        let sent: Vec<http.ClientRequest> = []
+        for i in left { sent.push(requests[i].clone().with_timeout(PATIENT).with_max_response_bytes(MOST_BYTES)) }
+        let got: Vec<Result<http.ClientResponse, http.ClientError>> = if sent.len() == 1 { [try http.Client.execute(sent[0])] } else { http.Client.execute_all(sent, at_once) }
+        let again: Vec<u64> = []
+        let wait_ms: u64 = 0
+        for n in 0..got.len() {
+            let went: Result<bool, Failure> = match got[n] {
+                .Ok(r) => if r.status >= 200 && r.status < 300 { read(left[n], r.body) } else { refused(r.status, r.headers, r.body) }
+                .Err(e) => .Err(network_failure(e))
+            }
+            if went is .Err(why) {
+                if tried >= retries { fail why }
+                let .Some(ms) = retry_wait(why, tried, mut seed) else { fail why }
+                wait_ms = std.num.max<u64>(wait_ms, ms)
+                again.push(left[n])
+            }
+        }
+        if again.len() == 0 { return }
+        left = again
+        tried += 1
+        std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+    }
+}
+
+@derive(Copy)
+priv enum Took { Nothing, Shown, Whole }
+
+priv fn follow(request: http.ClientRequest, retries: u64, refused: (u16, http.ClientHeaders, [u8]) -> Failure, take: (Option<http.ClientHeaders>, [u8]) -> Result<Took, Failure>) needs { http.Client, std.sys.Clock } fails { Failure } {
+    let ready = request.clone().with_timeout(PATIENT).with_max_response_bytes(MOST_BYTES)
+    let seed = std.sys.Clock.now()
+    let tried: u64 = 0
+    let shown = false
+    loop {
+        let went = try follow_once(ready, mut shown, refused, take)
+        let .Err(why) = went else { return }
+        if shown || tried >= retries { fail why }
+        let .Some(wait_ms) = retry_wait(why, tried, mut seed) else { fail why }
+        tried += 1
+        std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+    }
+}
+
+priv fn follow_once(request: http.ClientRequest, mut shown: bool, refused: (u16, http.ClientHeaders, [u8]) -> Failure, take: (Option<http.ClientHeaders>, [u8]) -> Result<Took, Failure>) needs { http.Client } fails { Failure } {
+    let sent = try http.Client.open(request)
+    let opened = match move sent {
+        .Ok(o) => move o
+        .Err(e) => fail network_failure(e)
+    }
+    let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body)
+    let good = status >= 200 && status < 300
+    let refusal = std.bytes.Bytes.new()
+    if good { let _ = take(.Some(headers.clone()), []) }
+    loop {
+        let got = try http.Client.read_body(mut body, http.CLIENT_READ_CHUNK_BYTES)
+        let chunk = match got {
+            .Ok(c) => c
+            .Err(e) => fail network_failure(e)
+        }
+        if !good {
+            if refusal.len() < 65536 { refusal.push_bytes(chunk.data) }
+            if chunk.done { fail refused(status, headers, refusal) }
+            continue
+        }
+        if chunk.data.len() > 0 {
+            match took(take(.None, chunk.data))? {
+                .Whole => return
+                .Shown => shown = true
+                .Nothing => ()
+            }
+        }
+        if chunk.done {
+            if took(take(.None, []))? is .Whole { return }
+            fail broken("the connection closed early")
+        }
+    }
+}
+
+priv fn took(r: Result<Took, Failure>) -> Took fails { Failure } {
+    match r { .Ok(t) => t, .Err(f) => fail f.clone() }
+}

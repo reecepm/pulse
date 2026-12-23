@@ -1,0 +1,135 @@
+namespace pulse
+
+@derive(std.Json, pulse.Tools)
+enum Trip {
+    /// The weather in a city.
+    Forecast { city: str }
+    /// Reserves a room.
+    Reserve { room: str }
+    /// Asks which day.
+    Day
+    /// Asks how many people come.
+    Party
+    /// Where the user is.
+    @pulse.Tools(external: true)
+    Position
+}
+
+fn trip_call(call: Trip, info: ToolCall) -> Result<str, ToolError> {
+    match call {
+        .Forecast { city } => if city == "Atlantis" { .Err(ToolError { message: "No such city." }) } else { .Ok("Sun in $city") }
+        .Reserve { room } => .Ok("Reserved $room.")
+        .Day => if info.answers.len() == 0 { .Err(ask("Which day?")) } else { .Ok("On ${info.answers[0]}.") }
+        .Party => if info.answers.len() == 0 { .Err(ToolError { message: "", question: .Some(Question { text: "How many?", schema: "{\"type\":\"object\",\n\"properties\":{}}" }) }) } else { .Ok("For ${info.answers[0]}.") }
+        .Position => .Ok("never")
+    }
+}
+
+fn trip(mut chat: Chat, bodies: Vec<str>, on_event: Event -> ()) -> Reply fails { Failure } {
+    provide { http.Client.Stub(replies(bodies)), Steps.Counted, std.sys.Clock.Fixed } {
+        run_checked(claude(), mut chat, on_event, { t: Trip => if t is .Reserve { room } { .Ask { why: "Reserve $room?" } } else { .Go } }, { (c: Trip, i: ToolCall) -> Result<str, ToolError> => trip_call(c, i) })?
+    }
+}
+
+fn trip_chat(bodies: Vec<str>) -> Chat fails { Failure } {
+    let chat = Chat.named("trip")
+    chat.user("Go.")
+    let _ = trip(mut chat, bodies, { _ => () })?
+    chat
+}
+
+fn asks_for(wanted: Vec<(str, str, str)>) -> str {
+    let lines: Vec<str> = [r#"{"type":"message_start","message":{"usage":{"input_tokens":20,"output_tokens":1}}}"#]
+    let i: u64 = 0
+    for (id, name, input) in wanted {
+        lines.push("{\"type\":\"content_block_start\",\"index\":$i,\"content_block\":{\"type\":\"tool_use\",\"id\":\"$id\",\"name\":\"$name\",\"input\":{}}}")
+        lines.push("{\"type\":\"content_block_delta\",\"index\":$i,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":${std.json.encode(input)}}}")
+        lines.push("{\"type\":\"content_block_stop\",\"index\":$i}")
+        i += 1
+    }
+    lines.push(r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":7}}"#)
+    lines.push(r#"{"type":"message_stop"}"#)
+    events_of(lines)
+}
+
+fn sent_events(stream: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in stream.split("\n") { if line.len() > 0 { out.push(if line.starts_with("data: ") { line[6..line.len()].clone() } else { "BROKEN $line" }) } }
+    out
+}
+
+fn is_sound(stream: str) -> bool { !stream.contains("\r") && !sent_events(stream).any({ e => e.starts_with("BROKEN") }) }
+
+fn long_talk(n: u64) -> Chat {
+    let chat = Chat.new()
+    for i in 1..n + 1 {
+        chat.user("question $i")
+        chat.messages.push(Message { role: .Assistant, parts: [.Text { text: "answer $i" }] })
+    }
+    chat
+}
+
+test "going back forgets what came after, and what waited" {
+    let chat = trip_chat([calls("t1", "reserve", r#"{"room":"12"}"#)])?
+    assert chat.asking().len() == 1
+    chat.back_to(1)
+    assert chat.messages.len() == 1 && chat.holds.len() == 0
+    chat.back_to(9)
+    assert chat.messages.len() == 1
+}
+
+test "going back keeps a summary of what stays, and drops one of what is gone" {
+    let chat = long_talk(4)
+    chat.compaction = .Some(Compaction { summarised_before: 4, summary: "Two questions.", results_cleared_before: 7, message_count: 8 })
+    let near = chat.clone()
+    near.back_to(6)
+    assert near.compaction == .Some(Compaction { summarised_before: 4, summary: "Two questions.", results_cleared_before: 6, message_count: 6 })
+    chat.back_to(2)
+    assert chat.compaction == .None && chat.messages.len() == 2
+}
+
+test "going back behind a newer summary returns to the one that stands for the archive" {
+    let chat = long_talk(5)
+    chat.compaction = .Some(Compaction { summarised_before: 5, summary: "First notes.", kept_question: .Some(4), message_count: 6 })
+    assert chat.archive().len() == 5
+    let archived = chat.messages.clone()
+    assert archived.len() == 7 && archived[1] == Message { role: .User, parts: [.Text { text: "question 3" }] }
+    chat.compaction = .Some(Compaction { summarised_before: 6, summary: "Second notes.", message_count: 7, archived_before: 2 })
+    chat.back_to(4)
+    assert chat.compaction == .Some(Compaction { summarised_before: 2, summary: "First notes.", kept_question: .Some(1), message_count: 4, archived_before: 2 })
+    let body = body_for(anthropic("claude-opus-5-6", "k"), chat)?
+    assert body.contains("First notes.") && !body.contains("Second notes.") && body.split("question 3").len() == 2
+    chat.back_to(1)
+    assert chat.compaction == .Some(Compaction { summarised_before: 1, summary: "First notes.", message_count: 1, archived_before: 1 })
+    chat.back_to(0)
+    assert chat.compaction == .None
+}
+
+test "line breaks inside JSON never end the line of an event" {
+    let chat = trip_chat([calls("t1", "party", "{\r\n}")])?
+    let json: str = "[1,\r\n2,\r3,\n4]"
+    let object: str = "{\"a\":\r\n1}"
+    let input = AgUiInput.read(r#"{"threadId":"trip","runId":"run-1","messages":[]}"#)?
+    let reply = Reply { text: "", finish: .Waiting, usage: Usage {}, wasted: Usage {}, steps: 1 }
+    let ui = UiStream.new(chat)
+    let ag = AgUiStream.new(chat, input)
+    let events: Vec<Event> = [
+        .Text { part: 0, delta: "one\r\ntwo\n" }
+        .CallStart { part: 1, id: "t9", name: "forecast" }
+        .CallInput { part: 1, delta: object.clone() }
+        .StepEnd { finish: .ToolCalls, usage: Usage {} }
+        .CallResult { id: "t9", name: "forecast", output: object, failed: false }
+    ]
+    let first: str = "${ui.start()}${ui.data("list", json)}"
+    let second: str = "${ag.start()}${ag.data("list", json)}"
+    for e in events {
+        first.push(ui.event(e))
+        second.push(ag.event(e))
+    }
+    first.push(ui.finish(chat, reply))
+    second.push(ag.finish(chat, reply))
+    second.push(ag.load(chat))
+    assert is_sound(first) && is_sound(second)
+    assert first.contains(r#""delta":"one\r\ntwo\n""#) && second.contains(r#""delta":"one\r\ntwo\n""#)
+    assert first.contains(r#""data":[1,  2, 3, 4]"#) && second.contains(r#""value":[1,  2, 3, 4]"#)
+}

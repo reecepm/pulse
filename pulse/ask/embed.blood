@@ -1,0 +1,149 @@
+namespace pulse
+
+@derive(Copy, Eq, Show)
+pub enum EmbedFor {
+    Anything
+    Query
+    Document
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Embedded {
+    /// One for each text, in their order, all of the same length.
+    pub vectors: Vec<Vec<f32>>
+    pub usage: Usage = Usage {}
+}
+
+pub trait Embedder {
+    /// The most texts and the most bytes that one request holds. 0 means that there is no limit.
+    fn request_limits(p: Self) -> (u64, u64)
+    /// `size` is how many numbers a vector has, or 0 for what the model likes.
+    fn request(p: Self, texts: [str], purpose: EmbedFor, size: u64) -> http.ClientRequest fails { Failure }
+    fn read(p: Self, body: [u8]) -> Embedded fails { Failure }
+    fn refused(p: Self, status: u16, headers: http.ClientHeaders, body: [u8]) -> Failure
+}
+
+pub fn embed<M: Embedder>(model: M, texts: [str], purpose: EmbedFor = .Anything, size: u64 = 0) -> Embedded needs { http.Client, std.sys.Clock } fails { Failure } {
+    let (most, bytes) = Embedder.request_limits(model)
+    let requests: Vec<http.ClientRequest> = []
+    let starts: Vec<u64> = []
+    let from: u64 = 0
+    let weight: u64 = 0
+    for i in 0..texts.len() {
+        if i > from && ((most > 0 && i - from >= most) || (bytes > 0 && weight + texts[i].len() > bytes)) {
+            requests.push(Embedder.request(model, texts[from..i], purpose, size)?)
+            starts.push(from)
+            from = i
+            weight = 0
+        }
+        weight += texts[i].len()
+    }
+    if texts.len() == 0 { return Embedded { vectors: [] } }
+    requests.push(Embedder.request(model, texts[from..texts.len()], purpose, size)?)
+    starts.push(from)
+    starts.push(texts.len())
+    let parts: Vec<Vec<Vec<f32>>> = [[] for _ in 0..requests.len()]
+    let usage = Usage {}
+    ask_many(requests, 4, 2, { (s: u16, h: http.ClientHeaders, b: [u8]) -> Result<bool, Failure> => .Err(Embedder.refused(model, s, h, b)) }, { (n: u64, b: [u8]) -> Result<bool, Failure> =>
+        let found = try Embedder.read(model, b)
+        match found {
+            .Ok(got) => {
+                usage = usage.plus(got.usage)
+                let sent = starts[n + 1] - starts[n]
+                if got.vectors.len() != sent { return .Err(broken("it has ${got.vectors.len()} vectors for $sent texts")) }
+                parts[n] = got.vectors
+                .Ok(true)
+            }
+            .Err(f) => .Err(f)
+        }
+    })?
+    let vectors: Vec<Vec<f32>> = []
+    for part in move parts { for v in move part { vectors.push(v) } }
+    for v in vectors { if v.len() == 0 || v.len() != vectors[0].len() { fail Failure { kind: .Output, message: "The model gave vectors of different lengths." } } }
+    Embedded { vectors, usage }
+}
+
+/// Vectors of different lengths give 0.
+pub fn cosine(a: [f32], b: [f32]) -> f64 {
+    if a.len() != b.len() { return 0.0 }
+    let both = 0.0
+    let one = 0.0
+    let other = 0.0
+    for i in 0..a.len() {
+        let x = a[i].to_f64()
+        let y = b[i].to_f64()
+        both += x * y
+        one += x * x
+        other += y * y
+    }
+    if one == 0.0 || other == 0.0 { return 0.0 }
+    std.f64.max(-1.0, std.f64.min(1.0, both / (std.f64.sqrt(one) * std.f64.sqrt(other))))
+}
+
+/// `index` is the document's place in the list that was given.
+@derive(std.Json, Copy, Eq, Show)
+pub struct Ranked { pub index: u64, pub score: f64 }
+
+@derive(std.Json, Eq, Show)
+pub struct Ranking {
+    /// Best first.
+    pub items: Vec<Ranked>
+    pub usage: Usage = Usage {}
+}
+
+pub trait Ranker {
+    fn request(p: Self, query: str, documents: [str], most: u64) -> http.ClientRequest fails { Failure }
+    fn read(p: Self, body: [u8]) -> Ranking fails { Failure }
+    fn refused(p: Self, status: u16, headers: http.ClientHeaders, body: [u8]) -> Failure
+}
+
+/// All of them when `most` is 0.
+pub fn rerank<M: Ranker>(model: M, query: str, documents: [str], most: u64 = 0) -> Ranking needs { http.Client, std.sys.Clock } fails { Failure } {
+    if documents.len() == 0 { return Ranking { items: [] } }
+    let want = if most == 0 || most > documents.len() { documents.len() } else { most }
+    let request = Ranker.request(model, query, documents, want)?
+    let got = ask_once(request, 2, { (s: u16, h: http.ClientHeaders, b: [u8]) -> Failure => Ranker.refused(model, s, h, b) }, { b: [u8] => try Ranker.read(model, b) })?
+    for i in 0..got.items.len() {
+        if got.items[i].index >= documents.len() || got.items[0..i].any({ x => x.index == got.items[i].index }) {
+            fail Failure { kind: .Output, message: "The ranking names a document twice, or one that does not exist." }
+        }
+    }
+    got.items.sort_by { (a: Ranked, b: Ranked) -> Ordering => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal } }
+    got
+}
+
+priv fn ranked(list: std.json.Cursor, score: str) -> Vec<Ranked> fails { std.json.Bad } {
+    let out: Vec<Ranked> = []
+    let c = list
+    while c.next_elem()? is .Some(x) { out.push(Ranked { index: x.field("index")?.as_u64()?, score: x.field(score)?.as_f64()? }) }
+    out
+}
+
+priv fn indexed_vectors(list: std.json.Cursor) -> Vec<Vec<f32>> fails { std.json.Bad, Failure } {
+    let out: Vec<Vec<f32>> = []
+    let c = list
+    while c.next_elem()? is .Some(x) {
+        if x.u64_or("index", out.len())? != out.len() { fail broken("its vectors are out of order") }
+        let v = x.field("embedding")?
+        out.push(if v.kind()? is .Str { packed_floats(v.as_str()?)? } else { floats(v)? })
+    }
+    out
+}
+
+priv fn floats(list: std.json.Cursor) -> Vec<f32> fails { std.json.Bad } {
+    let out: Vec<f32> = []
+    let c = list
+    while c.next_elem()? is .Some(x) { out.push(x.as_f64()?.to_f32()) }
+    out
+}
+
+priv fn packed_floats(text: str) -> Vec<f32> fails { Failure } {
+    let .Ok(bytes) = try std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard) else { fail broken("a vector is not base64") }
+    if bytes.len() % 4 != 0 { fail broken("a vector ends in the middle of a number") }
+    let out: Vec<f32> = []
+    for i in 0..bytes.len() / 4 {
+        let at = i * 4
+        out.push(std.f32.from_bits(bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8) | (bytes[at + 2].to_u32() << 16) | (bytes[at + 3].to_u32() << 24)))
+    }
+    out
+}

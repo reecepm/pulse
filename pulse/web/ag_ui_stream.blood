@@ -1,0 +1,281 @@
+namespace pulse
+
+/// Beside `content-type: text/event-stream`.
+pub const AG_UI_STREAM_HEADERS: Vec<(str, str)> = [("cache-control", "no-cache"), ("x-accel-buffering", "no")]
+
+/// Each function returns the text to write to the response, which can be `""`.
+pub struct AgUiStream {
+    priv thread: str
+    priv run: str
+    priv turn: str
+    priv made: u64
+    priv steps: u64 = 0
+    priv step: bool = false
+    priv text: bool = false
+    priv thought: Option<(u64, str)> = .None
+    priv thoughts: u64 = 0
+    priv sources: Vec<Source> = []
+    priv calls: Vec<OpenCall> = []
+    priv begun: Vec<str> = []
+    priv settled: str = ""
+}
+
+/// Call `Chat.take_ag_ui` first.
+pub fn AgUiStream.new(chat: Chat, input: AgUiInput) -> AgUiStream {
+    let settled: str = ""
+    for p in results_since(chat) {
+        if p is .Result { id, output, failed, .. } && !input.results.any({ r => r.id == id }) { settled.push(ag_ui_result(id, output, failed)) }
+    }
+    AgUiStream { thread: input.thread.clone(), run: input.run.clone(), turn: page_id(chat, turn_start(chat)), made: made_in_turn(chat), settled }
+}
+
+priv fn made_in_turn(c: Chat) -> u64 {
+    let n: u64 = 0
+    for i in turn_start(c)..c.messages.len() { if c.messages[i].role is .Assistant { n += 1 } }
+    n
+}
+
+priv fn ag_ui_id(turn: str, n: u64) -> str { if n <= 1 { turn.clone() } else { "$turn-$n" } }
+
+/// Write this first.
+pub fn AgUiStream.start(s: AgUiStream) -> str { "${s.boundary("RUN_STARTED", { mut w => w.field_str("protocolVersion", "1.0") })}${s.settled}" }
+
+/// The whole stream for a page that is loaded again.
+pub fn AgUiStream.load(s: AgUiStream, chat: Chat) -> str {
+    let started = s.boundary("RUN_STARTED", { mut w => w.field_str("protocolVersion", "1.0") })
+    "$started${ag_ui_snapshot(chat, [])}${s.finished(chat, if chat.asking().len() > 0 { .Waiting } else { .Stop })}"
+}
+
+pub fn AgUiStream.event(mut s: AgUiStream, e: Event) -> str {
+    match e {
+        .Text { delta, .. } => {
+            let out = s.open_text()
+            out.push(ag_ui_delta("TEXT_MESSAGE_CONTENT", "messageId", s.id(), delta))
+            out
+        }
+        .Reasoning { part, delta } => {
+            let out = s.open_thought(part)
+            if s.thought is .Some((_, id)) { out.push(ag_ui_delta("REASONING_MESSAGE_CONTENT", "messageId", id, delta)) }
+            out
+        }
+        .CallStart { part, id, name } => {
+            let out = s.speak()
+            out.push(s.close_message())
+            out.push(sse_event("TOOL_CALL_START", { mut w => {
+                w.field_str("toolCallId", id)
+                w.field_str("toolCallName", name)
+                w.field_str("parentMessageId", s.id())
+            } }))
+            s.calls.push(OpenCall { part, id: id.clone(), name: name.clone() })
+            s.begun.push(id.clone())
+            out
+        }
+        .CallInput { part, delta } => {
+            let .Some(i) = s.calls.find_index({ c => c.part == part }) else { return "" }
+            s.calls[i].input.push(delta)
+            ag_ui_delta("TOOL_CALL_ARGS", "toolCallId", s.calls[i].id, delta)
+        }
+        .Source { source, .. } => {
+            let out = s.open_text()
+            if !s.sources.contains(source) { s.sources.push(source.clone()) }
+            out
+        }
+        .StepEnd { .. } => s.close()
+        .CallResult { id, output, failed, .. } => ag_ui_result(id, output, failed)
+        .Retry { .. } => ""
+    }
+}
+
+/// Replaces what the client got with `chat` as it is stored. See `LogEntry.Restart`.
+pub fn AgUiStream.restart(mut s: AgUiStream, chat: Chat) -> str {
+    // A client keeps reasoning that is not in the snapshot, so what is taken back is sent empty.
+    let blank: Vec<str> = if s.step { [thought_id(s.id(), i + 1) for i in 0..s.thoughts] } else { [] }
+    let out = s.close()
+    s.made = made_in_turn(chat)
+    out.push(ag_ui_snapshot(chat, blank))
+    out
+}
+
+/// Reaches the page as an event of type `CUSTOM`. `json` is any JSON.
+pub fn AgUiStream.data(s: AgUiStream, name: str, json: str) -> str {
+    sse_event("CUSTOM", { mut w => {
+        w.field_str("name", name)
+        put_json(mut w, "value", json)
+    } })
+}
+
+/// For a run that did not fail. One that a person has to answer ends as interrupted, and an answer
+/// is `{approved, reason}` for a call and any value for a question.
+pub fn AgUiStream.finish(mut s: AgUiStream, chat: Chat, reply: Reply) -> str { "${s.close()}${s.finished(chat, reply.finish)}" }
+
+/// `text` is what the user reads, so keep `Failure.message` for your own log.
+pub fn AgUiStream.fail(s: AgUiStream, text: str = "Something went wrong.") -> str { sse_event("RUN_ERROR", { mut w => w.field_str("message", text) }) }
+
+pub fn AgUiStream.abort(mut s: AgUiStream) -> str {
+    let out = s.close()
+    out.push(s.boundary("RUN_FINISHED", { mut w => put_cancelled(mut w) }))
+    out
+}
+
+priv fn put_cancelled(mut w: std.json.Writer) {
+    w.key("outcome")
+    w.begin_object()
+    w.field_str("type", "cancelled")
+    w.end_object()
+}
+
+priv fn AgUiStream.boundary(s: AgUiStream, kind: str, fill: (mut std.json.Writer) -> ()) -> str {
+    sse_event(kind, { mut w => {
+        w.field_str("threadId", s.thread)
+        w.field_str("runId", s.run)
+        fill(mut w)
+    } })
+}
+
+priv fn AgUiStream.finished(s: AgUiStream, chat: Chat, finish: Finish) -> str {
+    let asks = chat.asking()
+    let people = asks.filter({ h => !h.external })
+    let pending: Vec<str> = [h.call.id.clone() for h in asks if h.external && s.begun.contains(h.call.id)]
+    s.boundary("RUN_FINISHED", { mut w => {
+        if !(finish is .Stop | .Paused | .Waiting) {
+            put_cancelled(mut w)
+        } else {
+            w.key("outcome")
+            w.begin_object()
+            w.field_str("type", if people.len() > 0 { "interrupt" } else { "success" })
+            if people.len() > 0 {
+                w.key("interrupts")
+                w.begin_array()
+                for h in people { put_interrupt(mut w, h) }
+                w.end_array()
+            } else if pending.len() > 0 { put_strings(mut w, "pendingToolCallIds", pending) }
+            w.end_object()
+        }
+        w.key("metadata")
+        w.begin_object()
+        w.field_str("finishReason", finish_word(finish))
+        w.end_object()
+    } })
+}
+
+priv const APPROVAL_SCHEMA: str = r#"{"type":"object","properties":{"approved":{"type":"boolean"},"reason":{"type":"string"}},"required":["approved"]}"#
+
+priv fn put_interrupt(mut w: std.json.Writer, h: Hold) {
+    let schema: str = if h.question is .Some(q) { q.schema.clone() } else { APPROVAL_SCHEMA.clone() }
+    w.begin_object()
+    w.field_str("id", h.id)
+    w.field_str("reason", if h.question is .Some(_) { "input_required" } else { "tool_call" })
+    if h.why.len() > 0 { w.field_str("message", h.why) }
+    w.field_str("toolCallId", h.call.id)
+    if is_object(schema) { put_json(mut w, "responseSchema", schema) }
+    w.end_object()
+}
+
+priv fn ag_ui_delta(kind: str, of: str, id: str, delta: str) -> str {
+    sse_event(kind, { mut w => {
+        w.field_str(of, id)
+        w.field_str("delta", delta)
+    } })
+}
+
+priv fn ag_ui_ends(kind: str, id: str) -> str { sse_event(kind, { mut w => w.field_str("messageId", id) }) }
+
+priv fn ag_ui_result(id: str, output: str, failed: bool) -> str {
+    sse_event("TOOL_CALL_RESULT", { mut w => {
+        w.field_str("messageId", "result-$id")
+        w.field_str("toolCallId", id)
+        w.field_str("content", output)
+        if failed {
+            w.key("metadata")
+            w.begin_object()
+            w.field_bool("failed", true)
+            w.end_object()
+        }
+    } })
+}
+
+priv fn AgUiStream.id(s: AgUiStream) -> str { ag_ui_id(s.turn, s.made) }
+
+priv fn AgUiStream.speak(mut s: AgUiStream) -> str {
+    if s.step { return "" }
+    s.step = true
+    s.steps += 1
+    s.made += 1
+    s.sources = []
+    s.thoughts = 0
+    sse_event("STEP_STARTED", { mut w => w.field_str("stepName", "step-${s.steps}") })
+}
+
+priv fn AgUiStream.open_text(mut s: AgUiStream) -> str {
+    let out = s.speak()
+    if s.text { return out }
+    out.push(s.close_message())
+    s.text = true
+    out.push(sse_event("TEXT_MESSAGE_START", { mut w => {
+        w.field_str("messageId", s.id())
+        w.field_str("role", "assistant")
+    } }))
+    out
+}
+
+priv fn AgUiStream.open_thought(mut s: AgUiStream, part: u64) -> str {
+    let out = s.speak()
+    if s.thought is .Some((now, _)) && now == part { return out }
+    out.push(s.close_message())
+    s.thoughts += 1
+    let id = thought_id(s.id(), s.thoughts)
+    out.push(ag_ui_ends("REASONING_START", id))
+    out.push(sse_event("REASONING_MESSAGE_START", { mut w => {
+        w.field_str("messageId", id)
+        w.field_str("role", "reasoning")
+    } }))
+    s.thought = .Some((part, id))
+    out
+}
+
+priv fn thought_id(message: str, n: u64) -> str { "$message-thought-$n" }
+
+priv fn AgUiStream.close_message(mut s: AgUiStream) -> str {
+    let out: str = ""
+    if s.text {
+        out.push(sse_event("TEXT_MESSAGE_END", { mut w => {
+            w.field_str("messageId", s.id())
+            put_ag_ui_sources(mut w, s.sources)
+        } }))
+    }
+    s.text = false
+    if std.mem.replace(mut s.thought, .None) is .Some((_, id)) {
+        out.push(ag_ui_ends("REASONING_MESSAGE_END", id))
+        out.push(ag_ui_ends("REASONING_END", id))
+    }
+    out
+}
+
+priv fn AgUiStream.close(mut s: AgUiStream) -> str {
+    let out = s.close_message()
+    for c in std.mem.replace(mut s.calls, []) {
+        if c.input.trim().len() == 0 { out.push(ag_ui_delta("TOOL_CALL_ARGS", "toolCallId", c.id, "{}")) }
+        out.push(sse_event("TOOL_CALL_END", { mut w => w.field_str("toolCallId", c.id) }))
+    }
+    if s.step { out.push(sse_event("STEP_FINISHED", { mut w => w.field_str("stepName", "step-${s.steps}") })) }
+    s.step = false
+    out
+}
+
+priv fn put_ag_ui_sources(mut w: std.json.Writer, sources: Vec<Source>) {
+    if sources.len() == 0 { return }
+    w.key("metadata")
+    w.begin_object()
+    w.field("sources", sources)
+    w.end_object()
+}
+
+priv fn ag_ui_snapshot(c: Chat, blank: Vec<str>) -> str {
+    sse_event("MESSAGES_SNAPSHOT", { mut w => {
+        w.key("messages")
+        w.begin_array()
+        put_ag_ui_messages(mut w, c)
+        for id in blank { put_ag_ui_thought(mut w, id, "") }
+        w.end_array()
+    } })
+}

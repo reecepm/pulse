@@ -1,0 +1,74 @@
+namespace pulse
+
+pub fn text<M: Provider + std.Clone>(model: M, prompt: str) -> str needs { http.Client, std.sys.Clock } fails { Failure } {
+    stream(model, prompt, { _ => () })?
+}
+
+pub fn stream<M: Provider + std.Clone>(model: M, prompt: str, on_text: str -> ()) -> str needs { http.Client, std.sys.Clock } fails { Failure } {
+    let chat = Chat.new()
+    chat.user(prompt)
+    let r = Run.new<NoTools>()
+    drive(mut r, Agent { model: model.clone() }, mut chat, { e => if e is .Text { delta, .. } { on_text(delta) } })?.whole()?
+}
+
+pub fn object<T: std.Json + Schema, M: Provider + std.Clone>(model: M, prompt: str) -> T needs { http.Client, std.sys.Clock } fails { Failure } {
+    let chat = Chat.new()
+    chat.user(prompt)
+    let r = Run.returning<NoTools, T>()
+    let reply = drive(mut r, Agent { model: model.clone() }, mut chat, { _ => () })?
+    reply.decode<T>()?
+}
+
+/// A part is given once every field without a default has arrived, so give a field a default to see
+/// it sooner.
+pub fn object_live<T: std.Json + Schema, M: Provider + std.Clone>(model: M, prompt: str, on_part: T -> ()) -> T needs { http.Client, std.sys.Clock } fails { Failure } {
+    let chat = Chat.new()
+    chat.user(prompt)
+    let r = Run.returning<NoTools, T>()
+    let text: str = ""
+    let shown: str = ""
+    let reply = drive(mut r, Agent { model: model.clone() }, mut chat, { e => if e is .Text { delta, .. } {
+        text.push(delta)
+        let now = whole_json(text)
+        if now != shown {
+            let part = try read_answer<T>(now)
+            if part is .Ok(p) { on_part(p) }
+            shown = now
+        }
+    } })?
+    reply.decode<T>()?
+}
+
+/// Fails when the model refused or ran out of tokens before the end.
+pub fn Reply.whole(reply: Reply) -> str fails { Failure } {
+    match reply.finish {
+        .Refusal => fail Failure { kind: .Output, message: if reply.why.len() > 0 { "The model refused to answer: ${reply.why}" } else { "The model refused to answer." } }
+        .Length => fail Failure { kind: .Output, message: "The model ran out of tokens before its answer was whole." }
+        _ => reply.text.clone()
+    }
+}
+
+/// For a run made with `Run.returning`.
+pub fn Reply.decode<T: std.Json + Schema>(reply: Reply) -> T fails { Failure } {
+    let text = reply.whole()?
+    try { read_answer<T>(text)? } catch {
+        e => fail Failure { kind: .Output, message: explain_bad(e) }
+    }
+}
+
+priv fn drive<M: Provider>(mut r: Run<NoTools>, agent: Agent<M>, mut chat: Chat, on_event: Event -> ()) -> Reply needs { http.Client, std.sys.Clock } fails { Failure } {
+    match r.advance(agent, mut chat, on_event)? {
+        .Over(reply) => reply
+        .Calls(_) => fail Failure { kind: .Output, message: "The model called a tool, and it was given none." }
+    }
+}
+
+/// Connects before there is anything to ask, so that the first request is faster. It sends no key,
+/// costs nothing, and does nothing when it fails.
+pub fn warm_up<M: Provider>(model: M) needs { http.Client } {
+    let asked = try Provider.request(model, Request { system: "", messages: [], tools: [], choice: .Auto, output: "" })
+    let .Ok(r) = asked else { return }
+    let start = (r.url.find("://") ?? return) + 3
+    let end = start + (r.url[start..r.url.len()].find("/") ?? r.url.len() - start)
+    let _ = try http.Client.execute(http.ClientRequest.new(.Get, "${r.url[0..end]}/").with_timeout(http.ClientTimeout { connect_ms: 5000, headers_ms: 5000, total_ms: 5000, idle_ms: 5000 }))
+}

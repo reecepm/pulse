@@ -1,0 +1,92 @@
+namespace pulse
+
+fn flash() -> Gemini { gemini("gemini-test", "k") }
+
+test "Gemini's text streams, and its signature goes back" {
+    provide { std.sys.Host } {
+        let (events, chat) = both_ways(flash(), "gemini-text")?
+        assert events == [
+            .Text { part: 1, delta: "Moss grows " }
+            .Text { part: 1, delta: "on the shady side." }
+            ending(.Stop, Usage { input: 9, cache_read: 2, output: 29, reasoning: 21 })
+        ]
+        chat.user("Why?")
+        let r = Provider.request(flash(), Request { system: "Be brief.", messages: chat.messages, tools: [], choice: .Auto, output: "" })?
+        assert r.url == "https://generativelanguage.googleapis.com/v1beta/interactions"
+        assert r.headers.get("x-goog-api-key") is .Some(key) && key == "k"
+        assert json_of(r) == r#"{"model":"gemini-test","stream":true,"store":false,"system_instruction":"Be brief.","input":[{"type":"user_input","content":[{"type":"text","text":"Go."}]},{"type":"thought","signature":"signed-thought-01==","summary":[]},{"type":"model_output","content":[{"type":"text","text":"Moss grows on the shady side."}]},{"type":"user_input","content":[{"type":"text","text":"Why?"}]}]}"#
+    }
+}
+
+test "Gemini's calls go back with their signatures, and results with the tool's name" {
+    provide { std.sys.Host } {
+        let (events, chat) = both_ways(flash(), "gemini-calls")?
+        assert events[0] == .Reasoning { part: 0, delta: "**Weather** " }
+        assert events[events.len() - 1] == ending(.ToolCalls, Usage { input: 33, output: 56, reasoning: 40 })
+        assert chat.waiting()[0].input == r#"{"city":"Lisbon"}"#
+        chat.answer("fn02a", "Sunny.")
+        chat.refuse("fn02b", "No dice.")
+        assert body_for(flash(), chat)?.contains(r#"{"type":"thought","signature":"signed-thought-02==","summary":[{"type":"text","text":"**Weather** Ask the tool."}]},{"type":"function_call","id":"fn02a","name":"get_weather","arguments":{"city":"Lisbon"}},{"type":"function_call","id":"fn02b","name":"roll_die","arguments":{},"signature":"signed-call-02=="},{"type":"function_result","call_id":"fn02a","name":"get_weather","result":[{"type":"text","text":"Sunny."}]},{"type":"function_result","call_id":"fn02b","name":"roll_die","is_error":true,"result":[{"type":"text","text":"No dice."}]}"#)
+        assert !body_for(astra(), chat)?.contains("signed-")
+    }
+}
+
+test "Gemini's search names its sources once each, and goes back put together" {
+    provide { std.sys.Host } {
+        let (events, chat) = both_ways(flash(), "gemini-search")?
+        assert written(events) == "The last ferry leaves at 22:15."
+        assert events[events.len() - 1] == ending(.Stop, Usage { input: 138, output: 39, reasoning: 25 })
+        assert chat.messages[1].parts[2] is .Text { sources, .. } && sources == [
+            Source { url: "https://quillport.example/ferry", title: "quillport.example" }
+            Source { url: "https://ferries.example/late", title: "ferries.example" }
+        ]
+        chat.user("And the first?")
+        assert body_for(flash(), chat)?.contains(r#"{"id":"gs03","type":"google_search_call","signature":"signed-search-03==","arguments":{"queries":["quillport ferry times"]}},{"call_id":"gs03","type":"google_search_result","signature":"signed-result-03==","is_error":false}"#)
+    }
+}
+
+test "a block by Gemini is a refusal with Google's words" {
+    provide { std.sys.Host } {
+        let (events, chat) = both_ways(flash(), "gemini-blocked")?
+        assert events == [ending(.Refusal, Usage {})]
+        assert chat.messages.len() == 1
+        assert draft_of(flash(), stream_of("gemini-blocked"))?.why == "The prompt asks for prohibited content."
+    }
+    let late = draft_of(flash(), events_of([r#"{"event_type":"interaction.completed","interaction":{"status":"failed","error":{"code":"safety","message":"Not safe."}}}"#]))?
+    assert late.finish is .Some(.Refusal) && late.why == "Not safe."
+}
+
+test "every documented block of Gemini counts as one, and no other error does" {
+    for code in ["safety", "recitation", "language", "prohibited_content", "spii", "blocklist", "image_safety", "image_prohibited_content", "image_recitation", "image_other", "content_blocked"] { assert gemini_blocked(code) }
+    for code in ["no_image", "malformed_function_call", "api_error", ""] { assert !gemini_blocked(code) }
+}
+
+test "an error in the middle of Gemini's stream says whether to try again" {
+    let busy = try draft_of(flash(), events_of([r#"{"event_type":"error","error":{"code":"service_unavailable","message":"Busy."}}"#]))
+    assert busy is .Err(f) && f.kind == .Server && f.retryable
+    let early = try draft_of(flash(), events_of([r#"{"event_type":"interaction.completed","interaction":{"status":"in_progress"}}"#]))
+    assert early is .Err(f) && f.kind == .Network && f.retryable
+}
+
+test "Vertex AI takes the token first and runs everywhere unless told otherwise" {
+    let r = asking_for(vertex("gemini-test", "t", "my-project"), "", "")?
+    assert r.url == "https://aiplatform.googleapis.com/v1beta1/projects/my-project/locations/global/interactions"
+    assert r.headers.get("authorization") is .Some(key) && key == "Bearer t"
+    assert r.headers.get("x-goog-api-key") is .None
+    assert asking_for(vertex("gemini-test", "t", "my-project", "eu"), "", "")?.url.starts_with("https://aiplatform.eu.rep.googleapis.com/v1beta1/projects/my-project/locations/eu/")
+}
+
+test "an empty reply of the assistant is not sent to Gemini" {
+    let chat = Chat.new()
+    chat.user("Go.")
+    chat.messages.push(Message { role: .Assistant, provider: "openai", parts: [.Text { text: "" }, .Reasoning { text: "hm", state: "s" }, .Raw("{}")] })
+    chat.user("More.")
+    assert body_for(flash(), chat)?.contains(r#""input":[{"type":"user_input","content":[{"type":"text","text":"Go."}]},{"type":"user_input","content":[{"type":"text","text":"More."}]}]"#)
+}
+
+test "Gemini's settings go into the request" {
+    let body = json_of(asking_for(Gemini { effort: .Some(.Max), show_reasoning: true, max_tokens: .Some(99), hosted: [pulse.gemini.web_search()], ..flash() }, "", r#"{"type":"object"}"#)?)
+    assert body.contains(r#""generation_config":{"max_output_tokens":99,"thinking_level":"xhigh","thinking_summaries":"auto"}"#)
+    assert body.contains(r#""response_format":{"type":"text","mime_type":"application/json","schema":{"type":"object"}}"#)
+    assert body.contains(r#""tools":[{"type":"google_search"}]"#)
+}

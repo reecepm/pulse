@@ -1,0 +1,139 @@
+namespace pulse
+
+@derive(Eq, Show)
+pub enum Verdict {
+    Go
+    /// `why` is for that person. `terms` is what they agree to beside the input, such as the
+    /// account the money goes to: when it changes, they are asked again.
+    Ask { why: str, terms: str = "" }
+    /// `why` is for the model.
+    Deny { why: str }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Hold {
+    /// Stands for this call with this input, these terms and this question, so a late "yes" can
+    /// never approve something else.
+    pub id: str
+    pub call: ToolCall
+    pub why: str
+    pub terms: str = ""
+    /// `Chat.respond` settles this and `Chat.approve` does not.
+    pub question: Option<Question> = .None
+    /// The scopes to allow, as far as the server names them. After the sign-in, `Chat.approve`
+    /// makes the call again.
+    pub sign_in: Option<Vec<str>> = .None
+    /// A settled hold stays until its call has a result.
+    pub open: bool = true
+    pub agreed: bool = false
+    pub edited: bool = false
+    pub external: bool = false
+}
+
+@derive(Eq, Show)
+pub struct NotWaiting { pub id: str }
+
+/// While one call is held, none of the reply runs, and the list is empty. The check runs again when
+/// the run goes on, so a call that was approved can still be denied.
+pub fn Chat.review<T: Tools>(mut c: Chat, calls: [ToolCall], on_check: T -> Verdict) -> Vec<ToolCall> {
+    let ready: Vec<ToolCall> = []
+    let stuck = false
+    for call in calls {
+        let wanted = try call.decode<T>()
+        let verdict: Verdict = match wanted {
+            .Err(e) => .Deny { why: e.reason.clone() }
+            .Ok(w) => on_check(w)
+        }
+        match verdict {
+            .Go => ready.push(call.clone())
+            .Deny { why } => c.refuse(call.id, why)
+            .Ask { why, terms } => {
+                let agreed = c.holds.any({ h => h.call.id == call.id && h.agreed && h.terms == terms })
+                if agreed { ready.push(call.clone()); continue }
+                stuck = true
+                let edited = c.holds.any({ h => h.call.id == call.id && h.edited })
+                let id = fingerprint([call.key.clone(), call.input.clone(), terms.clone(), ""])
+                c.holds.retain({ h => h.call.id != call.id })
+                c.holds.push(Hold { id, call: call.clone(), why, terms, edited })
+            }
+        }
+    }
+    if stuck { [] } else { ready }
+}
+
+pub fn Chat.asking(c: Chat) -> Vec<Hold> { c.holds.filter({ h => h.open }) }
+
+priv fn Chat.hold_at(c: Chat, id: str) -> u64 fails { NotWaiting } {
+    for i in 0..c.holds.len() { if c.holds[i].id == id && c.holds[i].open { return i } }
+    fail NotWaiting { id: id.clone() }
+}
+
+pub fn Chat.approve(mut c: Chat, hold: str) fails { NotWaiting } {
+    let i = c.hold_at(hold)?
+    if c.holds[i].question is .Some(_) || c.holds[i].external { fail NotWaiting { id: hold.clone() } }
+    c.holds[i].open = false
+    if c.holds[i].sign_in is .None { c.holds[i].agreed = true }
+}
+
+/// `input` is JSON. The model is told that it was changed.
+pub fn Chat.approve_as(mut c: Chat, hold: str, input: str) fails { NotWaiting } {
+    c.approve(hold)?
+    for i in 0..c.holds.len() {
+        if c.holds[i].id == hold {
+            c.holds[i].call.input = input.clone()
+            c.holds[i].edited = true
+        }
+    }
+}
+
+/// `why` is for the model. Works for a question too.
+pub fn Chat.deny(mut c: Chat, hold: str, why: str) fails { NotWaiting } {
+    let i = c.hold_at(hold)?
+    let id = c.holds[i].call.id.clone()
+    c.refuse(id, why)
+}
+
+/// The tool runs again with the answer when the run goes on. For an `external` tool, `answer` is
+/// the result.
+pub fn Chat.respond(mut c: Chat, hold: str, answer: str) fails { NotWaiting } {
+    let i = c.hold_at(hold)?
+    if c.holds[i].external {
+        let id = c.holds[i].call.id.clone()
+        c.answer(id, answer)
+        return
+    }
+    if c.holds[i].question is .None { fail NotWaiting { id: hold.clone() } }
+    c.holds[i].call.answers.push(answer.clone())
+    c.holds[i].open = false
+}
+
+priv fn record<R: ToolOutput>(mut c: Chat, call: ToolCall, result: Result<R, ToolError>) {
+    let e = match result {
+        .Ok(r) => { c.answer_with(call.id, ToolOutput.output(r)); return }
+        .Err(e) => e.clone()
+    }
+    if e.question is .None && e.sign_in is .None { c.refuse(call.id, e.message); return }
+    let why: str = if e.question is .Some(q) { q.text.clone() } else { e.message.clone() }
+    let memo: str = if e.question is .Some(_) || e.memo.len() > 0 { e.memo.clone() } else { call.memo.clone() }
+    let id = fingerprint([call.key.clone(), call.input.clone(), why.clone(), "${call.answers.len()}"])
+    let h = Hold { id, call: ToolCall { memo, ..call.clone() }, why, question: e.question.clone(), sign_in: e.sign_in.clone() }
+    for old in c.holds {
+        if old.call.id == call.id { h = Hold { terms: old.terms.clone(), agreed: old.agreed, edited: old.edited, ..h } }
+    }
+    c.holds.retain({ h => h.call.id != call.id })
+    c.holds.push(h)
+}
+
+priv fn hold_external<T: Tools>(mut c: Chat, offer: Vec<ToolSpec>, calls: [ToolCall]) {
+    for call in calls {
+        if !offer.any({ t => t.external && t.name == call.name }) || c.holds.any({ h => h.call.id == call.id }) { continue }
+        let wanted = try call.decode<T>()
+        match wanted {
+            .Err(e) => c.refuse(call.id, e.reason)
+            .Ok(_) => {
+                let id = fingerprint([call.key.clone(), call.input.clone(), "outside"])
+                c.holds.push(Hold { id, call: call.clone(), why: "", external: true })
+            }
+        }
+    }
+}

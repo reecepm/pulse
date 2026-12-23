@@ -1,0 +1,81 @@
+namespace pulse.curl
+
+enum Step {
+    Hear
+    Say(str)
+    Wait { ms: u64 }
+    Gone
+}
+
+fn listener() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 64 })?
+}
+
+fn serve(at: std.os.Fd, steps: Vec<Step>) -> str needs { std.sys.Net, std.sys.Clock } {
+    let fd = std.sys.Net.accept(at) ?? return "nobody came"
+    let out = play(fd, steps)
+    std.sys.Net.close_quiet(move fd)
+    out
+}
+
+fn play(fd: std.os.Fd, steps: Vec<Step>) -> str needs { std.sys.Net, std.sys.Clock } {
+    let heard: str = ""
+    for s in steps {
+        match s {
+            .Hear => heard.push(hear_request(fd))
+            .Say(text) => { let _ = try std.sys.Net.send(fd, text) }
+            .Wait { ms } => std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+            .Gone => {
+                let rest = std.bytes.Bytes.new()
+                while (std.sys.Net.recv_upto(fd, mut rest, 4096) ?? 0) > 0 {}
+            }
+        }
+    }
+    heard
+}
+
+fn hear_request(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    let scanned: u64 = 0
+    let end: u64 = 0
+    let size: u64 = std.u64.MAX
+    while got.len() < size {
+        if (std.sys.Net.recv_upto(fd, mut got, 65536) ?? 0) == 0 { break }
+        if end > 0 { continue }
+        end = http.scan_head(got.view_of(), mut scanned) ?? continue
+        size = try { end + http.parse_head(got.view_of(), end)?.content_length } catch { http.Rejected { .. } => 0 }
+    }
+    got.to_str() ?? "not text"
+}
+
+fn reply(body: str) -> str { "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n$body" }
+
+const STREAM: str = "HTTP/1.1 200 OK\r\n\r\n"
+
+fn url_of(at: std.os.Fd, path: str) -> str needs { std.sys.Net } fails { std.sys.IoError } { "http://127.0.0.1:${std.sys.Net.local_port(at)?}$path" }
+
+fn within(headers_ms: u64, idle_ms: u64) -> http.ClientTimeout { http.ClientTimeout { connect_ms: 5000, headers_ms, idle_ms, total_ms: 0 } }
+
+fn why<T>(r: Result<T, http.ClientError>) -> str {
+    match r {
+        .Ok(_) => "no failure"
+        .Err(e) => e.describe()
+    }
+}
+
+fn pieces(req: http.ClientRequest, max: u64) -> (Vec<str>, str) needs { http.Client } fails { http.ClientError } {
+    let (_, _, body) = http.OpenedResponse.into_parts(http.Client.open(req)?)
+    defer http.Client.close_body_quiet(move body)
+    let out: Vec<str> = []
+    let end = loop {
+        let got = try http.Client.read_body(mut body, max)
+        match got {
+            .Err(e) => break e.describe()
+            .Ok(c) => {
+                if c.data.len() > 0 { out.push(std.text.from_utf8_lossy(c.data)) }
+                if c.done { break "done" }
+            }
+        }
+    }
+    (out, end)
+}

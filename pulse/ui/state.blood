@@ -1,0 +1,211 @@
+namespace pulse.ui
+
+@derive(std.Json, Eq, Show)
+pub enum Status {
+    Ready
+    /// Work is under way and there is nothing new to show, such as before the first word and
+    /// while a tool runs.
+    Waiting
+    Streaming
+    /// At least one call waits for a decision. The user can also write, which drops those calls.
+    Asking
+    Failed { why: str }
+}
+
+/// A source takes it with `ChatState.next_order` and carries it out.
+@derive(Eq, Show)
+pub enum Order {
+    Load
+    Say { text: str, files: Vec<pulse.File> }
+    /// Make the last reply again, or go on after a failure.
+    Again
+    Resume { answers: Vec<Answer> }
+    Stop
+}
+
+@derive(Eq, Show)
+pub struct Answer {
+    pub ask: Ask
+    /// `Call.id`.
+    pub call: str
+    pub choice: Choice
+}
+
+@derive(Eq, Show)
+pub enum Choice {
+    Approve
+    Deny { why: str }
+    Respond { answer: str }
+}
+
+@derive(Eq, Show)
+pub enum News {
+    Event(pulse.Event)
+    Chat { messages: Vec<Message> }
+    /// `asks` names each call that waits, by its id. With `external` every other call without a
+    /// result waits for the app to run it.
+    Over { asks: Vec<(str, Ask)>, external: bool = false }
+    /// With `stale` a new try begins by loading the chat.
+    Failed { why: str, stale: bool = false }
+}
+
+/// The user's side calls `send`, `approve`, `stop` and so on, and a source calls `next_order` and
+/// `take`. `Line` and `Remote` are such sources.
+pub struct ChatState {
+    pub messages: Vec<Message> = []
+    pub status: Status = .Ready
+    priv places: Vec<(u64, u64)> = []
+    priv orders: Vec<Order> = []
+    priv answers: Vec<Answer> = []
+    priv last: Order = .Load
+}
+
+pub fn ChatState.new() -> ChatState { ChatState {} }
+
+pub fn ChatState.busy(s: ChatState) -> bool { s.status is .Waiting | .Streaming }
+
+pub fn ChatState.asking(s: ChatState) -> Vec<Call> {
+    let out: Vec<Call> = []
+    for m in s.messages {
+        for p in m.parts { if p is .Call(c) && c.state is .Asking(_) { out.push(c.clone()) } }
+    }
+    out
+}
+
+/// Call it once when the window opens.
+pub fn ChatState.load(mut s: ChatState) { if !s.busy() { s.begin(.Load) } }
+
+/// Returns `false` and does nothing while work is under way, so keep the draft then.
+pub fn ChatState.send(mut s: ChatState, text: str) -> bool { s.send_with(text, []) }
+
+pub fn ChatState.send_with(mut s: ChatState, text: str, files: Vec<pulse.File>) -> bool {
+    if s.busy() || (text.trim().len() == 0 && files.len() == 0) { return false }
+    drop_open(mut s.messages)
+    let parts: Vec<Part> = [.File { file: f.clone() } for f in files]
+    if text.len() > 0 { parts.push(.Text { text: text.clone() }) }
+    s.messages.push(Message { role: .User, parts })
+    s.begin(.Say { text: text.clone(), files: files.clone() })
+    true
+}
+
+/// `ask` is `Ask.id`. One that does not wait is ignored. The work goes on when nothing else waits
+/// for a decision.
+pub fn ChatState.approve(mut s: ChatState, ask: str) { s.decide(ask, .Approve) }
+
+/// The model reads `why`.
+pub fn ChatState.deny(mut s: ChatState, ask: str, why: str = "") { s.decide(ask, .Deny { why: why.clone() }) }
+
+/// Also gives the result of a call that the app ran.
+pub fn ChatState.respond(mut s: ChatState, ask: str, answer: str) { s.decide(ask, .Respond { answer: answer.clone() }) }
+
+/// What was already shown stays.
+pub fn ChatState.stop(mut s: ChatState) {
+    if !s.busy() { return }
+    drop_open(mut s.messages)
+    s.status = .Ready
+    s.orders.push(.Stop)
+}
+
+/// When nothing failed, the last reply is made again.
+pub fn ChatState.retry(mut s: ChatState) {
+    if s.busy() || s.status is .Asking { return }
+    if s.status is .Failed { .. } && s.last is .Load | .Resume { .. } { s.begin(s.last.clone()); return }
+    let at = s.messages.len()
+    while at > 0 && !(s.messages[at - 1].role is .User) { at -= 1 }
+    if at == 0 { return }
+    s.messages.truncate(at)
+    s.begin(.Again)
+}
+
+pub fn ChatState.next_order(mut s: ChatState) -> Option<Order> { (try s.orders.remove(0)).ok() }
+
+/// News that come while nothing is under way are ignored.
+pub fn ChatState.take(mut s: ChatState, news: News) {
+    if !s.busy() { return }
+    match news {
+        .Event(e) => s.event(e)
+        .Chat { messages } => { s.messages = messages.clone(); s.places = [] }
+        .Over { asks, external } => {
+            let all = asks.clone()
+            if external { for id in open_calls(s.messages) { if !asks.any({ a => a.0 == id }) { all.push((id.clone(), Ask { id: id.clone(), kind: .External })) } } }
+            hold(mut s.messages, all)
+            s.places = []
+            s.status = if s.asking().len() > 0 { .Asking } else { .Ready }
+        }
+        .Failed { why, stale } => {
+            drop_open(mut s.messages)
+            if stale { s.last = .Load }
+            s.status = .Failed { why: why.clone() }
+        }
+    }
+}
+
+priv fn ChatState.begin(mut s: ChatState, move order: Order) {
+    s.places = []
+    s.answers = []
+    s.status = .Waiting
+    s.last = order.clone()
+    s.orders.push(move order)
+}
+
+priv fn ChatState.decide(mut s: ChatState, ask: str, choice: Choice) {
+    if !(s.status is .Asking) { return }
+    let .Some(call) = s.asking().find({ c => c.state is .Asking(a) && a.id == ask && fits(a.kind, choice) }) else { return }
+    let .Asking(asked) = call.state else { return }
+    s.answers.push(Answer { ask: asked.clone(), call: call.id.clone(), choice: choice.clone() })
+    set_call(mut s.messages, call.id, .Pending)
+    if s.asking().len() == 0 { s.begin(.Resume { answers: s.answers.clone() }) }
+}
+
+priv fn fits(kind: AskKind, choice: Choice) -> bool {
+    match choice {
+        .Approve => kind is .Approval
+        .Deny { .. } => true
+        .Respond { .. } => !(kind is .Approval)
+    }
+}
+
+priv fn ChatState.event(mut s: ChatState, e: pulse.Event) {
+    match e {
+        .Text { part, delta } => s.write(part, .Text { text: "" }, delta)
+        .Reasoning { part, delta } => s.write(part, .Reasoning { text: "" }, delta)
+        .Source { part, source } => {
+            let (m, p) = s.place(part, .Text { text: "" })
+            let .Text { text, sources } = s.messages[m].parts[p] else { return }
+            if sources.contains(source) { return }
+            let all = sources.clone()
+            all.push(source.clone())
+            s.messages[m].parts[p] = .Text { text: text.clone(), sources: all }
+        }
+        .CallStart { part, id, name } => { let _ = s.place(part, .Call(Call { id: id.clone(), name: name.clone() })) }
+        .CallInput { part, delta } => s.write(part, .Call(Call { id: "", name: "" }), delta)
+        .CallResult { id, output, failed, .. } => settle(mut s.messages, id, output, failed)
+        .StepEnd { .. } => {
+            for id in open_calls(s.messages) { set_call(mut s.messages, id, .Pending) }
+            s.places = []
+            s.status = .Waiting
+        }
+        .Retry { .. } => ()
+    }
+}
+
+priv fn ChatState.write(mut s: ChatState, part: u64, fresh: Part, delta: str) {
+    let (m, p) = s.place(part, fresh)
+    let grown: Part = match std.mem.replace(mut s.messages[m].parts[p], .Reasoning { text: "" }) {
+        .Text { text, sources } => { let t = move text; t.push(delta); .Text { text: move t, sources: move sources } }
+        .Reasoning { text } => { let t = move text; t.push(delta); .Reasoning { text: move t } }
+        .Call(call) => { let c = move call; c.input.push(delta); .Call(move c) }
+        .File { file } => .File { file: move file }
+    }
+    s.messages[m].parts[p] = move grown
+}
+
+priv fn ChatState.place(mut s: ChatState, part: u64, fresh: Part) -> (u64, u64) {
+    s.status = .Streaming
+    if !model_spoke_last(s.messages) { s.messages.push(Message { role: .Assistant }) }
+    let m = s.messages.len() - 1
+    if s.places.find({ p => p.0 == part }) is .Some((_, p)) { return (m, p) }
+    s.messages[m].parts.push(fresh.clone())
+    s.places.push((part, s.messages[m].parts.len() - 1))
+    (m, s.messages[m].parts.len() - 1)
+}
