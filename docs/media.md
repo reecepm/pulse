@@ -88,7 +88,7 @@ question, keep the texts whose vectors are close, then let a reranking model put
 ## Images, speech and transcripts
 
 ```blood
-    let lamp = pulse.image(pulse.openai("gpt-image-2.5", key), pulse.ImageRequest { prompt: "A brass lamp.", ratio: "16:9" })?
+    let lamp = pulse.image(pulse.openai("gpt-image-2.5-flare", key), pulse.ImageRequest { prompt: "A brass lamp.", ratio: "16:9" })?
     let hello = pulse.speak(pulse.openai("gpt-4o-mini-tts", key), pulse.SpeechRequest { text: "Hello.", voice: "marin" })?
     let heard = pulse.transcribe(pulse.gemini("gemini-4-argon", key), pulse.TranscriptRequest { audio: call, speakers: true })?
 ```

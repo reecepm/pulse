@@ -6,8 +6,10 @@ set -eu
 cd "$(dirname "$0")/../.."
 port="${1:-8080}"
 site=.blood/garden
-commit=2d107f137191b2c89b36998034017627a48fbf34
+commit=$(sed -n 's/^ *commit: "\(.*\)"$/\1/p' package.lock | head -1)
+if [ "$(cat "$site/commit" 2>/dev/null)" != "$commit" ]; then rm -rf "$site"; fi
 mkdir -p "$site"
+echo "$commit" > "$site/commit"
 
 get() {
   if [ -n "${BLOOD_SRC:-}" ]; then

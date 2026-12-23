@@ -274,6 +274,9 @@ Without this a run has no total limit. By default a model may be silent for ten 
 and for five minutes between bytes. Change this with `Agent.timeout`. Cancelling the surrounding `std.tasks`
 scope also stops a run.
 
+After a stop, the chat keeps the finished steps and drops the reply that was being written, so the model does not
+know that you stopped it. It can start the same task again when the user writes next.
+
 ## Cost
 
 `Usage` counts input, cached input, output and reasoning tokens in the same way for every provider.

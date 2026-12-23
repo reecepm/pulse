@@ -30,6 +30,25 @@
     if (e.key !== 'Enter' || e.isComposing || e.target.tagName !== 'INPUT') return
     [...access.querySelectorAll('button')].find(b => b.ariaLabel === 'Send')?.click()
   })
+
+  // `render.js` squeezes a long text onto one line: https://github.com/anomalyco/blood/issues/2266
+  const paint = CanvasRenderingContext2D.prototype.fillText
+  CanvasRenderingContext2D.prototype.fillText = function (text, x, y, width) {
+    const fits = !text.includes('\n') && this.measureText(text).width <= width * 1.15
+    if (fits || !(width > 200)) return paint.call(this, text, x, y, width)
+    const lines = []
+    for (const paragraph of text.split('\n')) {
+      let line = ''
+      for (const word of paragraph.split(' ')) {
+        const longer = line ? `${line} ${word}` : word
+        if (line && this.measureText(longer).width > width) { lines.push(line); line = word } else line = longer
+      }
+      lines.push(line)
+    }
+    const { fontBoundingBoxAscent: up, fontBoundingBoxDescent: down } = this.measureText('')
+    const top = y - (lines.length - 1) * (up + down) / 2
+    lines.forEach((line, i) => paint.call(this, line, x, top + i * (up + down), width))
+  }
 </script>
 <script type="module" src="/chat.js"></script>
 <script type="module" src="/host.js"></script>

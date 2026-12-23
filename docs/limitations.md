@@ -82,6 +82,7 @@ What Pulse does not do, where its security ends, and behaviour that may surprise
 | Limitation | What to do |
 |---|---|
 | Blood 0.0.20 cannot build a program that opens a window on Linux ([issue 229](https://github.com/anomalyco/blood/issues/229)) | Build it on macOS |
+| Blood UI squeezes a long text onto one line in the browser ([issue 2266](https://github.com/anomalyco/blood/issues/2266)) | Copy the `fillText` part of [`examples/web/index.html`](../examples/web/index.html) |
 | Blood's `http.App` cannot stream a response | Write to the socket, as `examples/chat` does |
 | Pulse has no users or sign-in | Check who owns a chat before you load it |
 | After `Chat.archive`, an outdated page can still add to the chat | Do not archive a chat while pages still post to it |
