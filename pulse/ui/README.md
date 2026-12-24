@@ -19,7 +19,7 @@ The state is the same in all three, so one `draw` function works for all of them
 Add these to the `deps` of the [manifest](../../README.md#use-pulse-in-your-project):
 
 ```text
-Dep { name: "pulse.ui", source: .Git { url: "https://github.com/reecepm/pulse", tag: "v0.1.0", path: "pulse/ui" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+Dep { name: "pulse.ui", source: .Git { url: "https://github.com/reecepm/pulse", tag: "v0.1.1", path: "pulse/ui" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
 Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
 Dep { name: "ui.app", source: .Blood, allow_ffi: true }
 ```

@@ -8,6 +8,7 @@
 // kind 6: the request ran out of time; number is an `enum phase`.
 // The data of kinds 4 to 6 is the method, a space, the URL, a line feed and then why.
 #define _GNU_SOURCE
+#define CURL_DISABLE_DEPRECATION
 #include <arpa/inet.h>
 #include <curl/curl.h>
 #include <errno.h>
@@ -248,11 +249,8 @@ int32_t pulse_curl_send(uint64_t handle, uint64_t tag, const uint8_t *method, si
     int local = is_loopback((const char *)url), plain = w->allow_http || local;
 #define SET(option, value) do { if (!bad) bad = curl_easy_setopt(e, option, value); } while (0)
     SET(CURLOPT_URL, (const char *)url);
-#if LIBCURL_VERSION_NUM >= 0x075500
-    SET(CURLOPT_PROTOCOLS_STR, plain ? "https,http" : "https");
-#else
+    // Its successor would stop a program built with libcurl 7.85 from running with an older one.
     SET(CURLOPT_PROTOCOLS, (long)(plain ? CURLPROTO_HTTPS | CURLPROTO_HTTP : CURLPROTO_HTTPS));
-#endif
     if (local) SET(CURLOPT_PROXY, "");
     SET(CURLOPT_SSLVERSION, (long)CURL_SSLVERSION_TLSv1_2);
     SET(CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_2TLS);
@@ -307,7 +305,7 @@ int64_t pulse_curl_hear(uint64_t handle, uint64_t within_ms) {
     size_t watched = w->fds_len;
     while (watched && w->fds[watched - 1].fd < 0) watched--;
     int ready = poll(w->fds, (nfds_t)watched, (int)wait);
-    CURLMcode bad = ready < 0 && errno != EINTR ? CURLM_UNRECOVERABLE_POLL : CURLM_OK;
+    CURLMcode bad = ready < 0 && errno != EINTR ? CURLM_INTERNAL_ERROR : CURLM_OK;
     for (size_t fd = 0; !bad && ready > 0 && fd < watched; fd++) {
         short got = w->fds[fd].fd < 0 ? 0 : w->fds[fd].revents;
         if (!got) continue;

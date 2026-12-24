@@ -69,7 +69,8 @@ If you delete the `.RollDie` line, the compiler stops you:
 ## Run it
 
 Pulse needs Blood 0.0.20 and libcurl. macOS includes libcurl. On Debian and Ubuntu, run
-`apt install libcurl4-openssl-dev`.
+`apt install libcurl4-openssl-dev`. Ubuntu 22.04 comes with Clang 14, which is too old for Blood, so install Clang 16
+there from [apt.llvm.org](https://apt.llvm.org).
 
 Clone this repository, set `ANTHROPIC_API_KEY`, and run:
 
@@ -89,8 +90,8 @@ Package {
     version: "0.1.0"
     entry: "agent.main"
     deps: [
-        Dep { name: "pulse", source: .Git { url: "https://github.com/reecepm/pulse", tag: "v0.1.0", path: "pulse" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
-        Dep { name: "pulse.curl", source: .Git { url: "https://github.com/reecepm/pulse", tag: "v0.1.0", path: "pulse/curl" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "pulse", source: .Git { url: "https://github.com/reecepm/pulse", tag: "v0.1.1", path: "pulse" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "pulse.curl", source: .Git { url: "https://github.com/reecepm/pulse", tag: "v0.1.1", path: "pulse/curl" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     grants: [
@@ -210,7 +211,7 @@ python3 bench/mock/check.py          # runs an agent against mock providers, nee
 ```
 
 `blood test` needs Node.js, but no network and no API key. Blood 0.0.20 cannot link the one test of
-`examples/desktop` on Debian 13, or on any Linux that has the Wayland headers.
+`examples/desktop` on some Linux systems, such as Debian 13 and Ubuntu 22.04.
 
 In Blood, a folder with a `package.blood` is a package, and its path is its name. The other folders only group
 files. All files in `pulse/` share the namespace `pulse`, apart from the two packages inside it.

@@ -3,7 +3,7 @@ namespace pulse
 priv const MCP_NOW: str = "2026-07-28"
 priv const MCP_BEFORE: str = "2025-11-25"
 priv const MCP_OLD: Vec<str> = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
-priv const MCP_SELF: str = r#"{"name":"pulse","version":"0.1.0"}"#
+priv const MCP_SELF: str = r#"{"name":"pulse","version":"0.1.1"}"#
 
 /// Only a server of today gives these: headers that do not match, a capability that is missing, and
 /// a version it does not know.
