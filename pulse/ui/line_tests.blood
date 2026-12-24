@@ -81,7 +81,8 @@ test "while the model is silent the window goes on, and a stop closes the connec
             assert http.ClientStubCtrl.open_body_count() == 0
             line.close()
             let chat = other.join_ok()
-            assert chat.messages.len() == 3 && !chat.messages.any({ m => m.role is .Assistant && m.parts == [.Text { text: "One two" }] })
+            assert chat.messages.map({ m => m.role }) == [pulse.Role.User, .Assistant, .System, .User, .Assistant]
+            assert shown(chat) == s.messages
         }
     }
 }
@@ -96,7 +97,10 @@ test "closing the window in the middle of a reply ends the other thread" {
             let _ = s.send("Count.")
             settle_until(line, mut s, { s => s.status is .Streaming })
             line.close()
-            assert other.join_ok().messages.len() == 1
+            let chat = other.join_ok()
+            assert chat.messages.len() == 1 && shown(chat) == s.messages
+            rewind(mut chat)
+            assert shown(chat).len() == 1
         }
         assert http.ClientStubCtrl.open_body_count() == 0
     }

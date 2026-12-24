@@ -142,6 +142,7 @@ priv fn Line.turn_over(line: Line) -> u64 {
 }
 
 priv fn rewind(mut chat: pulse.Chat) {
+    chat.stopped = .None
     if chat.messages.len() == 0 || !(chat.messages[chat.messages.len() - 1].role is .Assistant) || chat.waiting().len() > 0 { return }
     let at = chat.messages.len()
     while at > 0 && !(chat.messages[at - 1].role is .User) { at -= 1 }

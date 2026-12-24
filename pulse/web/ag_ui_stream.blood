@@ -94,7 +94,7 @@ pub fn AgUiStream.restart(mut s: AgUiStream, chat: Chat) -> str {
     let blank: Vec<str> = if s.step { [thought_id(s.id(), i + 1) for i in 0..s.thoughts] } else { [] }
     let out = s.close()
     s.made = made_in_turn(chat)
-    out.push(ag_ui_snapshot(chat, blank))
+    out.push(ag_ui_snapshot(Chat { stopped: .None, ..chat.clone() }, blank))
     out
 }
 

@@ -255,6 +255,15 @@ priv fn draft_parts(move d: Draft, finish: Finish) -> Vec<Part> {
     out
 }
 
+priv fn draft_so_far(move d: Draft) -> Vec<Part> {
+    let out: Vec<Part> = []
+    for b in move d.blocks {
+        let Block { kind, text, sources, .. } = b
+        if kind is .Text && text.trim().len() > 0 { out.push(.Text { text, sources }) }
+    }
+    out
+}
+
 /// The provider would most likely write the same again, at the same price, so this is final.
 pub fn bad_reply(why: str) -> Failure { Failure { kind: .Network, message: "The reply could not be read: $why." } }
 

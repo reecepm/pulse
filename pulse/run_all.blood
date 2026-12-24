@@ -56,7 +56,9 @@ priv fn run_many<T: Tools, R: ToolOutput, M: Provider>(agent: Agent<M>, mut chat
         if left == 0 { break }
         if std.tasks.scope_cancelled() {
             for i in 0..runs.len() {
-                if out[i] is .None { out[i] = .Some(.Err(with_cost(runs[i], cancelled()))) }
+                if !(out[i] is .None) { continue }
+                out[i] = .Some(.Err(with_cost(runs[i], cancelled())))
+                mark_stopped(mut chats[i], std.mem.replace(mut runs[i].draft, Draft.new()))
             }
             break
         }

@@ -15,6 +15,7 @@ pub fn talk<M: VoiceProvider + std.Clone>(model: M, voice: Voice, mut chat: Chat
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Failure }
 {
     for call in chat.waiting() { settle_call(mut chat, call.id, "The conversation went on before this ran.", true, []) }
+    tell_stopped(mut chat)
     let before: Vec<Message> = if chat.compaction is .Some(s) { compacted(s, chat.messages) } else { chat.messages.clone() }
     let first = VoiceProvider.start(model, voice, before.len() > 0)?
     let past = VoiceProvider.history(model, before)?

@@ -3,24 +3,30 @@ namespace web
 
 struct Place { site: str, note: str, agent: pulse.Agent<pulse.Anthropic> }
 
-struct Stored { chat: pulse.Chat, posts: u64 = 0 }
+struct Stored { chat: pulse.Chat, posts: u64 = 0, running: bool = false }
 
 fn begin(stored: std.sync.Mutex<Stored>, chat: pulse.Chat) -> u64 {
     stored.with { mut s => {
         s.chat = chat.clone()
         s.posts += 1
+        s.running = true
         s.posts
     } }
 }
 
+/// The user can write again before the server has noticed that they stopped the last reply.
+fn current(stored: std.sync.Mutex<Stored>) -> pulse.Chat {
+    stored.with { mut s => if s.running { pulse.Chat { stopped: .Some([]), ..s.chat.clone() } } else { s.chat.clone() } }
+}
+
 /// A tool that ran is kept, also when the page has gone, unless a newer post has come.
-fn store(stored: std.sync.Mutex<Stored>, post: u64, chat: pulse.Chat) { stored.with { mut s => if s.posts == post { s.chat = chat.clone() } } }
+fn store(stored: std.sync.Mutex<Stored>, post: u64, chat: pulse.Chat) { stored.with { mut s => if s.posts == post { s.chat = chat.clone(); s.running = false } } }
 
 fn serve(place: Place, stored: std.sync.Mutex<Stored>, fd: std.os.Fd, request: local.Request) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.tasks.Tasks } {
     let local.Request { method, path, body } = request
     if method == .Get { return file(place, fd, path) }
     let input = try { pulse.AgUiInput.read(body)? } catch { e => return local.reply(fd, 400, "text/plain", e.reason) }
-    let chat = stored.with { mut s => s.chat.clone() }
+    let chat = current(stored)
     let loads = path == "/chat/load"
     if !loads && (try chat.take_ag_ui(input)) is .Err(e) { return local.reply(fd, if e.stale { 409 } else { 400 }, "text/plain", e.reason) }
     local.begin_stream(fd, pulse.AG_UI_STREAM_HEADERS)

@@ -274,8 +274,16 @@ Without this a run has no total limit. By default a model may be silent for ten 
 and for five minutes between bytes. Change this with `Agent.timeout`. Cancelling the surrounding `std.tasks`
 scope also stops a run.
 
-After a stop, the chat keeps the finished steps and drops the reply that was being written, so the model does not
-know that you stopped it. It can start the same task again when the user writes next.
+A stopped run fails with `.Cancelled`. The chat keeps the finished steps, and `Chat.stopped` holds the text that the
+model had written so far. What happens to that text depends on what you do next:
+
+- `Chat.user` puts it into the history, with a note that tells the model not to go on with the stopped reply unless
+  the user asks for that.
+- Another run without a new message drops it and makes the reply again.
+
+`Chat.stopped` is part of the chat, so store the chat after a stop too. A server may load the chat for a new message
+before the stopped run has stored it. Then set `Chat.stopped` to `.Some([])` yourself, as
+[`examples/web`](../examples/web/main.blood) does.
 
 ## Cost
 

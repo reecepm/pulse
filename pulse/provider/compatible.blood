@@ -151,7 +151,8 @@ priv fn chat_body(p: Compatible, r: Request) -> str fails { std.json.Bad, Failur
         let seen: Vec<Part> = []
         for part in m.parts {
             match part {
-                .Text { text, .. } => chat_message(mut w, if m.role is .System { "system" } else { "user" }, text)
+                // Some hosts refuse a system message that is not the first one.
+                .Text { text, .. } => chat_message(mut w, "user", if m.role is .System { reminder(text) } else { text.clone() })
                 .Result { id, name, output, failed, files } => {
                     w.begin_object()
                     w.field_str("role", "tool")

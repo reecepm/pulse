@@ -75,6 +75,11 @@ pub fn shown(chat: pulse.Chat) -> Vec<Message> {
             }
         }
     }
+    if chat.stopped is .Some(written) && written.len() > 0 {
+        if !model_spoke_last(out) { out.push(Message { role: .Assistant }) }
+        let at = out.len() - 1
+        for p in drawn(written) { out[at].parts.push(p.clone()) }
+    }
     hold(mut out, asks_of(chat))
     out
 }

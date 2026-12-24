@@ -88,6 +88,10 @@ pub struct Chat {
     pub compaction: Option<Compaction> = .None
     /// How many messages `Chat.archive` took out.
     pub archived: u64 = 0
+    /// Set when a run was stopped: what the model had written of its reply. `Chat.user` moves it into
+    /// `messages`, with a note that tells the model about the stop. Another run without a new message
+    /// drops it and makes the reply again.
+    pub stopped: Option<Vec<Part>> = .None
 }
 
 pub fn Chat.new() -> Chat { Chat {} }
@@ -102,15 +106,40 @@ pub fn Chat.user_with(mut c: Chat, text: str, files: Vec<File>) {
     for call in c.waiting() {
         settle_call(mut c, call.id, "The user replied before this ran.", true, [])
     }
+    tell_stopped(mut c)
     let parts: Vec<Part> = []
     for f in files { parts.push(.File { file: f.clone() }) }
     if text.len() > 0 || files.len() == 0 { parts.push(.Text { text: text.clone() }) }
     c.messages.push(Message { role: .User, parts })
 }
 
+priv const STOPPED: str = "The run was stopped before this reply was done. Go on with that reply only if the user asks for it."
+
 /// Costs less than a change to `Agent.system`, which loses the provider's prompt cache.
 pub fn Chat.system(mut c: Chat, text: str) {
     c.messages.push(Message { role: .System, parts: [.Text { text: text.clone() }] })
+}
+
+priv fn is_answered(c: Chat) -> bool {
+    let n = c.messages.len()
+    n > 0 && c.messages[n - 1].role is .Assistant && !(c.messages[n - 1].finish is .Some(.Paused)) && c.waiting().len() == 0
+}
+
+priv fn tell_stopped(mut c: Chat) {
+    let .Some(written) = std.mem.replace(mut c.stopped, .None) else { return }
+    if written.len() > 0 { c.messages.push(Message { role: .Assistant, parts: written }) }
+    c.system(STOPPED)
+}
+
+priv fn mark_stopped(mut c: Chat, move draft: Draft) {
+    if c.messages.len() > 0 && !is_answered(c) { c.stopped = .Some(draft_so_far(move draft)) }
+}
+
+/// The chat as a page shows it, with what was written before a stop.
+priv fn with_stopped(c: Chat) -> Chat {
+    let out = c.clone()
+    if std.mem.replace(mut out.stopped, .None) is .Some(written) && written.len() > 0 { out.messages.push(Message { role: .Assistant, parts: written }) }
+    out
 }
 
 pub fn Chat.waiting(c: Chat) -> Vec<ToolCall> {

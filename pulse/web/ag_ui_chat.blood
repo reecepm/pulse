@@ -51,6 +51,7 @@ pub fn Chat.take_ag_ui(mut c: Chat, input: AgUiInput) fails { BadPost } {
         if input.count == 0 && input.resume.len() == 0 { fail BadPost { reason: "There are no messages." } }
         let repeated = (input.resume.len() > 0 || input.results.len() > 0) && c.holds.len() == 0 && broke_off(c)
         if !repeated { fail stale_post() }
+        next.stopped = .None
     }
     c = next
 }
@@ -144,7 +145,8 @@ pub fn Chat.ag_ui_messages(c: Chat) -> str {
     w.finish()
 }
 
-priv fn put_ag_ui_messages(mut w: std.json.Writer, c: Chat) {
+priv fn put_ag_ui_messages(mut w: std.json.Writer, chat: Chat) {
+    let c = with_stopped(chat)
     let turn: str = ""
     let made: u64 = 0
     for i in 0..c.messages.len() {

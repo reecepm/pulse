@@ -1,0 +1,233 @@
+namespace pulse
+
+layer Reads.Stopped: http.Client needs { http.Client } {
+    let reads: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn read_body(mut handle: http.BodyHandle, max: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        if reads.fetch_add(1, .SeqCst) == 1 { fail http.ClientError.Request { method: .Post, url: "", kind: .Cancelled } }
+        http.Client.read_body(mut handle, max)?
+    }
+    ..
+}
+
+priv fn begun(text: str) -> str { says(text).split("data: {\"type\":\"content_block_stop\"")[0].clone() }
+
+priv fn asked(text: str) -> Chat {
+    let chat = Chat.new()
+    chat.user(text)
+    chat
+}
+
+priv fn feed_and_stop(mut chat: Chat, body: str) -> Failure fails { Failure } {
+    let agent = claude()
+    let run = Run.new<Kit>()
+    assert run.next(agent, mut chat)? is .Send(_)
+    run.began(200, http.ClientHeaders.new())
+    run.feed(agent, std.bytes.of_str(body))
+    run.lost(http.ClientError.Request { method: .Post, url: "", kind: .Cancelled })
+    loop {
+        let went = try run.next(agent, mut chat)
+        if move went is .Err(f) { break f }
+    }
+}
+
+priv const HALF: Vec<Part> = [.Text { text: "One two" }]
+
+priv fn half_then_asked() -> Vec<Message> {
+    [
+        Message { role: .User, parts: [.Text { text: "Count." }] }
+        Message { role: .Assistant, parts: HALF }
+        Message { role: .System, parts: [.Text { text: STOPPED.clone() }] }
+        Message { role: .User, parts: [.Text { text: "Last one?" }] }
+    ]
+}
+
+test "a stopped reply stays as far as it came, and the next message tells the model" {
+    for way in [Way.Plain, Way.Checked, Way.Parallel, Way.Own] {
+        let ran: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        provide { http.Client.Stub(replies([says("One two")]).with_chunk_size(begun("One two").len())), Steps.Counted, Reads.Stopped, std.sys.Clock.Fixed, Clock.Ticking, std.tasks.PoolTasks, Wire.Direct } {
+            let chat = asked("Count.")
+            assert (try go(way, claude(), mut chat, ran, { _ => () })) is .Err(Failure { kind: .Cancelled, .. })
+            assert chat.messages.len() == 1 && chat.stopped == .Some(HALF)
+            chat.user("Last one?")
+            assert chat.stopped is .None && chat.messages == half_then_asked()
+        }
+    }
+}
+
+test "many chats that are stopped each keep what they had" {
+    let chats: Vec<Chat> = [asked("Count."), asked("Count."), Chat.new()]
+    provide { Wire.Endless([[begun("One two")], [begun("")], []]), std.sys.Clock.Fixed, Clock.Ticking, std.tasks.PoolTasks } {
+        let out: Vec<Result<Reply, Failure>> = scope {
+            let stop = std.tasks.scope_token()
+            run_all(claude(), mut chats, 2, { _, e => if e is .Text { .. } { stop.cancel() } }, { (_: u64, _: Kit, _: ToolCall) -> Result<str, ToolError> => .Ok("4") })?
+        }
+        assert out[0] is .Err(Failure { kind: .Cancelled, .. }) && out[1] is .Err(Failure { kind: .Cancelled, .. })
+    }
+    assert chats[0].stopped == .Some(HALF) && chats[1].stopped == .Some([]) && chats[2].stopped is .None
+    chats[0].user("Last one?")
+    assert chats[0].messages == half_then_asked()
+}
+
+test "every provider sends the half reply and the note in their order" {
+    let chat = asked("Count.")
+    let _ = feed_and_stop(mut chat, begun("One two"))?
+    chat.user("Last one?")
+    for body in [body_for(anthropic("m", "k"), chat)?, body_for(mistral("m", "k"), chat)?, body_for(openai("m", "k"), chat)?, body_for(gemini("m", "k"), chat)?, body_for(openrouter("m", "k"), chat)?] {
+        let at = body.find("One two") ?? 0
+        let note = body.find("The run was stopped") ?? 0
+        assert at > 0 && note > at && (body.find("Last one?") ?? 0) > note
+    }
+}
+
+test "another run without a new message makes a stopped reply again" {
+    let chat = asked("Count.")
+    let before = body_for(anthropic("m", "k"), chat)?
+    let _ = feed_and_stop(mut chat, begun("One two"))?
+    assert std.json.decode<Chat>(std.json.encode(chat))? == chat
+    assert body_for(anthropic("m", "k"), chat)? == before
+    provide { http.Client.Stub(replies([says("One two three.")])), Steps.Counted, std.sys.Clock.Fixed } {
+        assert run(claude(), mut chat, { _ => () }, { (_: Kit, _: ToolCall) -> Result<str, ToolError> => .Ok("4") })?.text == "One two three."
+    }
+    assert chat.stopped is .None && chat.messages.len() == 2
+}
+
+test "of a stopped reply only the words stay" {
+    let chat = asked("Go.")
+    let whole = calls("a", "roll_die", "")
+    let _ = feed_and_stop(mut chat, whole.split("data: {\"type\":\"message_delta\"")[0])?
+    assert chat.stopped == .Some([])
+    let _ = feed_and_stop(mut chat, begun("\n\n"))?
+    assert chat.stopped == .Some([])
+    chat.user("Well?")
+    assert chat.messages.len() == 3 && chat.messages[1].role is .System
+}
+
+test "a stop after a tool ran keeps its result, and a call that did not run is answered" {
+    for way in WAYS {
+        let ran: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        provide { http.Client.Stub(replies([wants_all([("stop", "{}"), ("balance", "{}")])])), Steps.Counted, std.sys.Clock.Fixed, Clock.Ticking, std.tasks.PoolTasks, Wire.Direct } {
+            let chat = asked("Go.")
+            assert (try go(way, claude(), mut chat, ran, { _ => () })) is .Err(_)
+            assert chat.stopped == .Some([])
+            chat.user("Well?")
+            assert chat.messages.map({ m => m.role }) == [Role.User, .Assistant, .Tool, .System, .User]
+            assert chat.messages[2].parts.len() == 2 && chat.waiting().len() == 0
+        }
+    }
+}
+
+test "only a stop marks the chat, and only when a reply was due" {
+    let chat = asked("Go.")
+    provide { http.Client.Stub(replies([begun("One two")])), Steps.Counted, std.sys.Clock.Fixed } {
+        assert (try run(claude(), mut chat, { _ => () }, { (_: Kit, _: ToolCall) -> Result<str, ToolError> => .Ok("4") })) is .Err(Failure { kind: .Network, .. })
+    }
+    assert chat.stopped is .None
+    let (_, done) = replay(says("One."), 64)?
+    for before in [done, Chat.new()] {
+        let chat = before.clone()
+        provide { std.tasks.PoolTasks } {
+            let went: Result<Step, Failure> = scope {
+                std.tasks.scope_token().cancel()
+                let run = Run.new<Kit>()
+                try run.next(claude(), mut chat)
+            }
+            assert went is .Err(Failure { kind: .Cancelled, .. }) && chat == before
+        }
+    }
+}
+
+priv fn stopped_after_tool() -> Chat fails { Failure } {
+    let c = trip_chat([asks_for([("t1", "forecast", r#"{"city":"Porto"}"#)]), says("Done.")])?
+    c.messages.truncate(3)
+    c.stopped = .Some(HALF)
+    c
+}
+
+test "a page that is loaded again shows a stopped reply, and the ids stay when the chat goes on" {
+    let c = stopped_after_tool()?
+    for shown in [c.ui_messages(), c.ag_ui_messages()] { assert shown.split("One two").len() == 2 }
+    let next = c.clone()
+    next.user("Last one?")
+    assert next.ag_ui_messages().starts_with(c.ag_ui_messages()[0..c.ag_ui_messages().len() - 1])
+    assert next.ui_messages().split("One two").len() == 2 && !next.ui_messages().contains("The run was stopped")
+}
+
+test "another try after a stop goes on behind the tools and drops the half reply" {
+    let ui = stopped_after_tool()?
+    let out = ui.take_ui("{\"trigger\":\"regenerate-message\",\"messages\":[${ui_said("Go.")}]}")?.start()
+    let ag = stopped_after_tool()?
+    let shown = ag_turn(mut ag, ag_body(ag_says("Go.")), [says("Done.")])?
+    assert ui.stopped is .None && ui.messages.len() == 3 && out.contains("Porto") && !out.contains("One two")
+    assert ag.stopped is .None && ag.messages.len() == 4 && !shown.any({ e => e.contains("One two") })
+}
+
+test "the same answers once more drop the half reply" {
+    let c = trip_chat([calls("t1", "reserve", r#"{"room":"12"}"#)])?
+    let yes = ag_resume(c.asking()[0].id.text, "resolved", r#"{"approved":true}"#)
+    settle_call(mut c, "t1", "Reserved 12.", false, [])
+    c.stopped = .Some(HALF)
+    ag_post(mut c, yes)?
+    assert c.stopped is .None && c.messages.len() == 3
+}
+
+test "going back forgets a stopped reply" {
+    let c = asked("Count.")
+    c.stopped = .Some(HALF)
+    c.back_to(1)
+    assert c.messages.len() == 1 && c.stopped is .None
+}
+
+priv fn roles_in(body: str) -> str {
+    let roles: Vec<str> = []
+    for piece in body.split("\"role\":\"")[1..] { roles.push(piece.split("\"")[0].clone()) }
+    std.text.join(roles, " ")
+}
+
+test "a host that takes a system message only at the start is sent the note as a reminder" {
+    let chat = asked("Count.")
+    let _ = feed_and_stop(mut chat, begun("One two"))?
+    chat.user("Last one?")
+    let body = body_for(mistral("m", "k"), chat)?
+    assert roles_in(body) == "system user assistant user user" && body.contains("<system-reminder>")
+    let after_tool = trip_chat([asks_for([("t1", "forecast", r#"{"city":"Porto"}"#)]), says("Done.")])?
+    after_tool.messages.truncate(3)
+    after_tool.stopped = .Some([])
+    after_tool.user("Last one?")
+    assert roles_in(body_for(mistral("m", "k"), after_tool)?) == "system user assistant tool user user"
+}
+
+test "a run that ends or waits without the model drops the mark" {
+    for (last, finish) in [(("finish", r#"{"answer":"42"}"#), Finish.Stop), (("book", "{}"), Finish.Waiting)] {
+        let ran: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        provide { http.Client.Stub(replies([wants_all([("stop", "{}"), last.clone()])])), Steps.Counted, std.sys.Clock.Fixed, Clock.Ticking, std.tasks.PoolTasks, Wire.Direct } {
+            let chat = asked("Go.")
+            assert (try go(.Plain, claude(), mut chat, ran, { _ => () })) is .Err(_) && chat.stopped == .Some([])
+            assert go(.Plain, claude(), mut chat, ran, { _ => () })?.finish == finish && chat.stopped is .None
+        }
+    }
+}
+
+test "a stop while the chat is summarised marks it too" {
+    let chat = long_talk(200)
+    chat.user("Go.")
+    provide { http.Client.Stub(replies([says("One two")]).with_chunk_size(begun("One two").len())), Steps.Counted, Reads.Stopped, std.sys.Clock.Fixed } {
+        assert (try chat.compact(Limits { max_tokens: 200 }, claude().model)) is .Err(Failure { kind: .Cancelled, .. })
+    }
+    assert chat.stopped == .Some([]) && chat.compaction is .None
+}
+
+test "a spoken conversation is told what was stopped before it" {
+    let chat = asked("Count.")
+    chat.stopped = .Some(HALF)
+    provide { std.sys.Host, http.LiteralLookup } {
+        assert (try { talk(OpenAI { base_url: "http://192.0.2.1:1", ..openai("m", "k") }, Voice {}, mut chat)?.hang_up() }) is .Err(_)
+    }
+    assert chat.stopped is .None && chat.messages == half_then_asked()[0..3]
+}
+
+test "AG-UI: a run that begins again after a stop does not show the half reply" {
+    let chat = asked("Go.")
+    let page = AgUiStream.new(chat, AgUiInput.read(ag_body(""))?)
+    chat.stopped = .Some(HALF)
+    assert !page.restart(chat).contains("One two")
+}

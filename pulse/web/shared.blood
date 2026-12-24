@@ -8,6 +8,7 @@ priv fn stale_post() -> BadPost { BadPost { reason: "The page shows an old state
 
 /// Forgets everything from message `at` on.
 pub fn Chat.back_to(mut c: Chat, at: u64) {
+    c.stopped = .None
     if at >= c.messages.len() { return }
     c.messages.truncate(at)
     c.holds = []
@@ -63,7 +64,10 @@ priv fn take_said(mut c: Chat, s: Said) fails { BadPost } {
         let at = users[s.users_shown - 1]
         let repeated = s.users_shown == users.len() && said_same(c.messages[at], s) && (s.again || at + 1 == c.messages.len())
         if !repeated && !s.edited { fail stale_post() }
-        if repeated && s.again && broke_off(c) { return }
+        if repeated && s.again && broke_off(c) {
+            c.stopped = .None
+            return
+        }
         c.back_to(at)
     }
     c.user_with(s.text, s.files)

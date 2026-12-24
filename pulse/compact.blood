@@ -154,7 +154,9 @@ pub fn Chat.compact<M: Provider + std.Clone>(mut c: Chat, limits: Limits, writer
     talk.user("Write notes about this conversation.\n\n$old")
     let r = Run.new<NoTools>()
     r.unheard = true
-    let reply = drive(mut r, Agent { model: writer.clone(), system: SUMMARY_PROMPT.clone() }, mut talk, { _ => () })?
+    let went = try drive(mut r, Agent { model: writer.clone(), system: SUMMARY_PROMPT.clone() }, mut talk, { _ => () })
+    if went is .Err(f) && f.kind is .Cancelled { mark_stopped(mut c, Draft.new()) }
+    let reply = went?
     if !(reply.finish is .Stop) || reply.text.trim().len() == 0 {
         fail Failure { kind: .Output, message: "The summary did not come to its end, so the conversation was left as it is.", usage: reply.usage.plus(reply.wasted) }
     }

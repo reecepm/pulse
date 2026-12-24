@@ -2,7 +2,8 @@ namespace pulse
 
 /// JSON, for a page that is loaded again. Each reply is one message, with everything up to the next
 /// one of the user.
-pub fn Chat.ui_messages(c: Chat) -> str {
+pub fn Chat.ui_messages(chat: Chat) -> str {
+    let c = with_stopped(chat)
     let asks = c.asking()
     let w = std.json.Writer.new()
     w.begin_array()
@@ -122,7 +123,10 @@ pub fn Chat.take_ui(mut c: Chat, body: str) -> UiStream fails { BadPost } {
             // The page shows only the first message, or sends only its last one.
             if said_same(c.messages[users[users.len() - 1]], post.said) { shown = users.len() } else if !said_same(c.messages[users[0]], post.said) { fail stale_post() }
         }
-        if shown == users.len() && broke_off(c) { return replaying(c) }
+        if shown == users.len() && broke_off(c) {
+            c.stopped = .None
+            return replaying(c)
+        }
         c.back_to(users[shown - 1] + 1)
     } else if post.role == "user" {
         let shown = if post.count > 1 || post.edited { post.users } else { 0 }
